@@ -32,6 +32,18 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
       - name: Verify tag matches manifest versions
         shell: pwsh
         run: |
@@ -58,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist-release | Out-Null
-          $installers = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe"
+          $installers = Get-ChildItem "target/release/bundle/nsis/*.exe"
           if (-not $installers) { throw "No NSIS installer produced" }
           foreach ($file in $installers) {
             Copy-Item $file.FullName "dist-release/$($file.Name)"
