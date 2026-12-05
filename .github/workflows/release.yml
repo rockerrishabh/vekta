@@ -18,16 +18,6 @@ jobs:
       - name: Checkout tagged commit
         uses: actions/checkout@v7
 
-      - name: Verify tag matches manifest versions
-        shell: pwsh
-        run: |
-          cargo run -p xtask -- check-versions
-          $tagVer = "${{ github.ref_name }}".TrimStart("v")
-          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($tagVer -ne $pkgVer) {
-            throw "Git tag version '$tagVer' does not match package.json version '$pkgVer'"
-          }
-
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
 
@@ -41,6 +31,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      - name: Verify tag matches manifest versions
+        shell: pwsh
+        run: |
+          cargo run -p xtask -- check-versions
+          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($tagVer -ne $pkgVer) {
+            throw "Git tag version '$tagVer' does not match package.json version '$pkgVer'"
+          }
 
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
