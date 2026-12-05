@@ -6,6 +6,7 @@
     "src-tauri/target/**",
     "src/wasm-pkg/**",
     "src/generated/**",
+    "schemas/**",
     "pnpm-lock.yaml"
   ]
 }

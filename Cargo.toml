@@ -1,17 +1,11 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/vekta-core",
-    "crates/vekta-render",
-    "crates/vekta-wasm",
-    "src-tauri",
-    "xtask",
-]
+members = ["crates/vekta-core", "crates/vekta-render", "crates/vekta-wasm", "src-tauri", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 authors = ["Rishabh Kumar"]
 repository = "https://github.com/rockerrishabh/vekta"
@@ -26,10 +20,7 @@ sha2 = "0.11.3"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 vello = { version = "0.12.0", default-features = false, features = ["wgpu"] }
-vello_cpu = { version = "0.4.0", default-features = false, features = [
-    "std",
-    "u8_pipeline",
-] }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "u8_pipeline"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"

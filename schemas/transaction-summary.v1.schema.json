@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TransactionSummary",
+  "description": "Summary returned after an atomic transaction succeeds.",
+  "type": "object",
+  "properties": {
+    "base_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "created_nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NodeId"
+      }
+    },
+    "deleted_nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NodeId"
+      }
+    },
+    "label": {
+      "type": "string"
+    },
+    "modified_nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NodeId"
+      }
+    },
+    "resulting_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "transaction_id": {
+      "$ref": "#/$defs/TransactionId"
+    }
+  },
+  "required": [
+    "transaction_id",
+    "base_revision",
+    "resulting_revision",
+    "label",
+    "created_nodes",
+    "modified_nodes",
+    "deleted_nodes"
+  ],
+  "$defs": {
+    "NodeId": {
+      "description": "Stable identifier for any node in the scene graph.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "TransactionId": {
+      "description": "Unique identifier for a committed editor transaction.",
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

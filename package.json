@@ -1,7 +1,7 @@
 {
   "name": "vekta",
-  "private": true,
   "version": "0.1.0",
+  "private": true,
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
@@ -33,6 +33,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
     "@tauri-apps/cli": "2.13.0",
+    "@types/node": "^26.6.11",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "6.3.1",

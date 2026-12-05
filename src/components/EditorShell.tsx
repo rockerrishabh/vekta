@@ -1,0 +1,1007 @@
+import {
+  Cpu,
+  FilePlus2,
+  FolderOpen,
+  Gpu,
+  Layers,
+  MousePointer2,
+  Redo2,
+  Save,
+  SaveAll,
+  Square,
+  Trash2,
+  Undo2,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  type ActiveBackend,
+  EditorCanvas,
+  type RendererPreference,
+} from "@/components/EditorCanvas";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import type { EditorCommand, Transaction } from "@/generated/editor-command";
+import type { EditorViewState } from "@/generated/editor-view";
+import { CURATED_SWATCHES, hexToRgba, rgbaToHex } from "@/lib/color";
+import {
+  armCloseGuardNative,
+  confirmCloseWindowNative,
+  isTauriRuntime,
+  onCloseRequestedNative,
+  openVektaDocumentNative,
+  type PendingRecoveryPayload,
+  pickOpenVektaPath,
+  pickSaveVektaPath,
+  recoveryAppendRecordsNative,
+  recoveryCheckPendingNative,
+  recoveryInitSnapshotNative,
+  recoveryRetireDocumentNative,
+  saveVektaDocumentNative,
+  setWindowTitleNative,
+} from "@/lib/tauri-bridge";
+import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
+
+type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
+
+export function EditorShell() {
+  const [engine, setEngine] = useState<VektaWasmEngine | null>(null);
+  const [view, setView] = useState<EditorViewState | null>(null);
+  const [tool, setTool] = useState<"select" | "rectangle">("select");
+  const [renderPref, setRenderPref] = useState<RendererPreference>("auto");
+  const [activeBackend, setActiveBackend] = useState<ActiveBackend>("initializing");
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+
+  const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
+  const [createdAtUnixMs, setCreatedAtUnixMs] = useState<number | null>(null);
+  const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+
+  const [dirtyGuardIntent, setDirtyGuardIntent] = useState<PendingIntent | null>(null);
+  const [pendingRecovery, setPendingRecovery] = useState<PendingRecoveryPayload | null>(null);
+
+  const recoveryQueueRunningRef = useRef(false);
+  const recoveryFlushNeededRef = useRef(false);
+  const engineRef = useRef<VektaWasmEngine | null>(null);
+  const currentFilePathRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    currentFilePathRef.current = currentFilePath;
+  }, [currentFilePath]);
+
+  const syncViewFromEngine = useCallback((eng: VektaWasmEngine) => {
+    const parsed = JSON.parse(eng.view_state_json()) as EditorViewState;
+    setView(parsed);
+    setRecoveryPendingCount(eng.pending_journal_count());
+    return parsed;
+  }, []);
+
+  const flushRecoveryQueue = useCallback(async () => {
+    const eng = engineRef.current;
+    if (!eng || !isTauriRuntime()) return;
+    if (recoveryQueueRunningRef.current) {
+      recoveryFlushNeededRef.current = true;
+      return;
+    }
+    recoveryQueueRunningRef.current = true;
+    try {
+      do {
+        recoveryFlushNeededRef.current = false;
+        const recordsJson = eng.unacked_journal_records_json();
+        const records = JSON.parse(recordsJson) as unknown[];
+        if (records.length === 0) break;
+
+        const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+        const ackedRevision = await recoveryAppendRecordsNative(
+          currentView.document_id,
+          recordsJson,
+        );
+        eng.ack_journal_revision(BigInt(ackedRevision));
+        setRecoveryPendingCount(eng.pending_journal_count());
+        setRecoveryError(null);
+      } while (recoveryFlushNeededRef.current);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRecoveryError(msg);
+      setRecoveryPendingCount(eng.pending_journal_count());
+    } finally {
+      recoveryQueueRunningRef.current = false;
+    }
+  }, []);
+
+  const initNativeRecoverySnapshot = useCallback(
+    async (eng: VektaWasmEngine, filePath: string | null) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const snapshotJson = eng.export_snapshot_json(filePath);
+        await recoveryInitSnapshotNative(snapshotJson);
+        setRecoveryError(null);
+      } catch (err) {
+        setRecoveryError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [],
+  );
+
+  // Initialize WASM engine and check crash recovery on mount
+  useEffect(() => {
+    let disposed = false;
+    async function boot() {
+      await initWasm();
+      if (disposed) return;
+      const eng = new VektaWasmEngine();
+      engineRef.current = eng;
+      setEngine(eng);
+      syncViewFromEngine(eng);
+
+      await armCloseGuardNative(true);
+      const pending = await recoveryCheckPendingNative().catch(() => null);
+      if (disposed) return;
+
+      if (pending) {
+        setPendingRecovery(pending);
+      } else {
+        await initNativeRecoverySnapshot(eng, null);
+      }
+    }
+    void boot();
+    return () => {
+      disposed = true;
+    };
+  }, [initNativeRecoverySnapshot, syncViewFromEngine]);
+
+  // Keep native window title synced with filename + dirty marker
+  useEffect(() => {
+    if (!view) return;
+    const prefix = view.dirty ? "* " : "";
+    const title = `${prefix}${view.title} — Vekta`;
+    void setWindowTitleNative(title);
+  }, [view]);
+
+  const refreshViewState = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    syncViewFromEngine(eng);
+  }, [syncViewFromEngine]);
+
+  const handleTransactionCommitted = useCallback(() => {
+    refreshViewState();
+    void flushRecoveryQueue();
+  }, [flushRecoveryQueue, refreshViewState]);
+
+  const runCommands = useCallback(
+    (label: string, commands: EditorCommand[]) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+      const tx: Transaction = {
+        schema_version: 1,
+        transaction_id: crypto.randomUUID(),
+        base_revision: currentView.revision,
+        label,
+        commands,
+      };
+      try {
+        eng.apply_transaction_json(JSON.stringify(tx));
+        setStatusError(null);
+        handleTransactionCommitted();
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [handleTransactionCommitted],
+  );
+
+  const handleUndo = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    try {
+      eng.undo();
+      setStatusError(null);
+      handleTransactionCommitted();
+    } catch {
+      // Nothing to undo
+    }
+  }, [handleTransactionCommitted]);
+
+  const handleRedo = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    try {
+      eng.redo();
+      setStatusError(null);
+      handleTransactionCommitted();
+    } catch {
+      // Nothing to redo
+    }
+  }, [handleTransactionCommitted]);
+
+  const handleSelectTool = useCallback((next: "select" | "rectangle") => {
+    setTool(next);
+    engineRef.current?.set_tool(next);
+  }, []);
+
+  const performSave = useCallback(
+    async (forceSaveAs: boolean): Promise<boolean> => {
+      const eng = engineRef.current;
+      if (!eng) return false;
+      const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+
+      let targetPath = forceSaveAs ? null : currentFilePathRef.current;
+      if (!targetPath) {
+        targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
+        if (!targetPath) {
+          // Canceled file picker leaves current document & undo history intact.
+          return false;
+        }
+      }
+
+      try {
+        const docJson = eng.export_document_json();
+        const snapJson = eng.export_snapshot_json(targetPath);
+        const saved = await saveVektaDocumentNative({
+          path: targetPath,
+          documentJson: docJson,
+          snapshotJson: snapJson,
+          existingCreatedAt: forceSaveAs ? null : createdAtUnixMs,
+        });
+        eng.mark_saved(saved.title);
+        eng.ack_journal_revision(BigInt(saved.saved_revision));
+        setCurrentFilePath(saved.path);
+        setCreatedAtUnixMs(saved.created_at_unix_ms);
+        setStatusError(null);
+        setRecoveryError(null);
+        syncViewFromEngine(eng);
+        return true;
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [createdAtUnixMs, syncViewFromEngine],
+  );
+
+  const executeNewSession = useCallback(async () => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+    eng.new_untitled();
+    setCurrentFilePath(null);
+    setCreatedAtUnixMs(null);
+    setStatusError(null);
+    syncViewFromEngine(eng);
+    await recoveryRetireDocumentNative(prevDocId).catch(() => {});
+    await initNativeRecoverySnapshot(eng, null);
+  }, [initNativeRecoverySnapshot, syncViewFromEngine]);
+
+  const executeOpenSession = useCallback(async () => {
+    const eng = engineRef.current;
+    if (!eng) return;
+
+    const chosenPath = await pickOpenVektaPath();
+    if (!chosenPath) {
+      // Canceled picker leaves current document & undo history intact.
+      return;
+    }
+
+    try {
+      // Validate target before replacing the current session.
+      const loaded = await openVektaDocumentNative(chosenPath);
+      const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+      eng.load_document_json(loaded.document_json, true);
+      setCurrentFilePath(loaded.path);
+      setCreatedAtUnixMs(loaded.created_at_unix_ms);
+      setStatusError(null);
+      syncViewFromEngine(eng);
+      await recoveryRetireDocumentNative(prevDocId).catch(() => {});
+      await initNativeRecoverySnapshot(eng, loaded.path);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, [initNativeRecoverySnapshot, syncViewFromEngine]);
+
+  const executeCloseApp = useCallback(async () => {
+    const eng = engineRef.current;
+    if (eng) {
+      const docId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+      await recoveryRetireDocumentNative(docId).catch(() => {});
+    }
+    await confirmCloseWindowNative();
+  }, []);
+
+  const runIntentWithDirtyCheck = useCallback(
+    async (intent: PendingIntent) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+      if (currentView.dirty) {
+        setDirtyGuardIntent(intent);
+        return;
+      }
+      if (intent.kind === "new") await executeNewSession();
+      if (intent.kind === "open") await executeOpenSession();
+      if (intent.kind === "close") await executeCloseApp();
+    },
+    [executeCloseApp, executeNewSession, executeOpenSession],
+  );
+
+  // Listen to native close button
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void onCloseRequestedNative(() => {
+      void runIntentWithDirtyCheck({ kind: "close" });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [runIntentWithDirtyCheck]);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditingInput =
+        target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (mod && ((e.key.toLowerCase() === "z" && e.shiftKey) || e.key.toLowerCase() === "y")) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void performSave(e.shiftKey);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void runIntentWithDirtyCheck({ kind: "open" });
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        void runIntentWithDirtyCheck({ kind: "new" });
+        return;
+      }
+
+      if (isEditingInput) return;
+
+      if (e.key.toLowerCase() === "v") {
+        handleSelectTool("select");
+      } else if (e.key.toLowerCase() === "r") {
+        handleSelectTool("rectangle");
+      } else if (e.key === "Escape") {
+        const canceled = engineRef.current?.cancel_gesture() ?? false;
+        if (!canceled) {
+          engineRef.current?.select_node(null);
+          refreshViewState();
+        }
+      } else if ((e.key === "Delete" || e.key === "Backspace") && view?.selection.length) {
+        e.preventDefault();
+        runCommands("Delete Rectangle", [{ type: "delete_nodes", node_ids: view.selection }]);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    handleRedo,
+    handleSelectTool,
+    handleUndo,
+    performSave,
+    refreshViewState,
+    runCommands,
+    runIntentWithDirtyCheck,
+    view?.selection,
+  ]);
+
+  const handleDirtyGuardAction = async (choice: "save" | "discard" | "cancel") => {
+    const intent = dirtyGuardIntent;
+    if (!intent) return;
+    if (choice === "cancel") {
+      setDirtyGuardIntent(null);
+      return;
+    }
+    if (choice === "save") {
+      const saved = await performSave(false);
+      if (!saved) {
+        // Canceled or failed save leaves current document & history intact.
+        setDirtyGuardIntent(null);
+        return;
+      }
+    }
+    setDirtyGuardIntent(null);
+    if (intent.kind === "new") await executeNewSession();
+    if (intent.kind === "open") await executeOpenSession();
+    if (intent.kind === "close") await executeCloseApp();
+  };
+
+  const handleRecoverSession = async (recover: boolean) => {
+    const eng = engineRef.current;
+    const bundle = pendingRecovery;
+    if (!eng || !bundle) return;
+
+    if (recover) {
+      try {
+        eng.load_recovery_json(bundle.bundle_json);
+        setCurrentFilePath(bundle.file_path);
+        setPendingRecovery(null);
+        syncViewFromEngine(eng);
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+        setPendingRecovery(null);
+      }
+    } else {
+      await recoveryRetireDocumentNative(bundle.document_id).catch(() => {});
+      setPendingRecovery(null);
+      await initNativeRecoverySnapshot(eng, null);
+    }
+  };
+
+  const toggleRendererBackend = () => {
+    setRenderPref((prev) => (prev === "cpu" ? "gpu" : "cpu"));
+  };
+
+  if (!engine || !view) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-zinc-950 text-xs text-zinc-400">
+        Initializing Vekta engine...
+      </div>
+    );
+  }
+
+  const selectedRect = view.selected_rect ?? null;
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      <div className="flex h-screen w-screen flex-col bg-background text-foreground">
+        {/* Top Studio Toolbar */}
+        <header className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-3">
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 pr-2">
+              <div className="flex h-6 w-6 items-center justify-center rounded bg-linear-to-br from-indigo-500 to-sky-400 text-[11px] font-bold text-zinc-950">
+                V
+              </div>
+              <span className="text-xs font-semibold tracking-tight">Vekta</span>
+            </div>
+
+            <div className="h-4 w-px bg-border" />
+
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void runIntentWithDirtyCheck({ kind: "new" })}
+            >
+              <FilePlus2 />
+              New
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void runIntentWithDirtyCheck({ kind: "open" })}
+            >
+              <FolderOpen />
+              Open
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void performSave(false)}>
+              <Save />
+              Save
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void performSave(true)}>
+              <SaveAll />
+              Save As
+            </Button>
+
+            <div className="h-4 w-px bg-border" />
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={!view.can_undo}
+                  onClick={handleUndo}
+                  aria-label="Undo"
+                >
+                  <Undo2 />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {view.undo_label ? `Undo ${view.undo_label} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={!view.can_redo}
+                  onClick={handleRedo}
+                  aria-label="Redo"
+                >
+                  <Redo2 />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {view.redo_label ? `Redo ${view.redo_label} (Ctrl+Shift+Z)` : "Redo (Ctrl+Shift+Z)"}
+              </TooltipContent>
+            </Tooltip>
+          </div>
+
+          {/* Center Document Title & Dirty Marker */}
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-medium text-zinc-200">{view.title}</span>
+            {view.dirty && (
+              <span
+                className="inline-block h-2 w-2 rounded-full bg-amber-400"
+                title="Unsaved changes"
+              />
+            )}
+            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+              r{view.revision}
+            </span>
+          </div>
+
+          {/* Right Status: Renderer Backend + Recovery Status */}
+          <div className="flex items-center gap-2">
+            {recoveryError || recoveryPendingCount > 0 ? (
+              <span
+                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300"
+                title={recoveryError ?? "Recovery journal write pending"}
+              >
+                Recovery pending ({recoveryPendingCount})
+              </span>
+            ) : (
+              <span className="text-[11px] text-zinc-500">Recovery synced</span>
+            )}
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="outline" size="sm" onClick={toggleRendererBackend}>
+                  {activeBackend === "gpu" ? <Gpu /> : <Cpu />}
+                  {activeBackend === "gpu"
+                    ? "vello_gpu"
+                    : activeBackend === "cpu"
+                      ? "vello_cpu (Fallback)"
+                      : "Initializing..."}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {fallbackReason
+                  ? `Using CPU fallback (${fallbackReason}). Click to retry GPU.`
+                  : "Click to switch between vello_gpu (WebGPU) and forced vello_cpu fallback."}
+              </TooltipContent>
+            </Tooltip>
+          </div>
+        </header>
+
+        {statusError && (
+          <div className="flex items-center justify-between border-b border-destructive/40 bg-destructive/15 px-3 py-1.5 text-xs text-red-200">
+            <span>{statusError}</span>
+            <button
+              type="button"
+              className="text-[11px] underline hover:text-white cursor-pointer"
+              onClick={() => setStatusError(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Main Studio Workspace */}
+        <div className="flex min-h-0 flex-1">
+          {/* Minimal M01 Tool Strip */}
+          <aside className="flex w-11 shrink-0 flex-col items-center gap-1.5 border-r border-border bg-card py-2">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={tool === "select" ? "activeTool" : "ghost"}
+                  size="icon"
+                  onClick={() => handleSelectTool("select")}
+                  aria-label="Select Tool"
+                >
+                  <MousePointer2 />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Select (V)</TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={tool === "rectangle" ? "activeTool" : "ghost"}
+                  size="icon"
+                  onClick={() => handleSelectTool("rectangle")}
+                  aria-label="Rectangle Tool"
+                >
+                  <Square />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Rectangle (R)</TooltipContent>
+            </Tooltip>
+          </aside>
+
+          {/* Left Layers Panel (Derived from Rust Scene State) */}
+          <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-card">
+            <div className="flex h-8 items-center justify-between border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <Layers className="size-3.5" />
+                Layers
+              </span>
+              <span>{view.layers.length}</span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-1.5">
+              <div className="mb-1 rounded px-2 py-1 text-[11px] font-medium text-zinc-400">
+                {view.page_name}
+              </div>
+              {view.layers.length === 0 ? (
+                <div className="px-2 py-3 text-[11px] text-zinc-500">
+                  No shapes yet. Choose Rectangle (R) and drag on the page.
+                </div>
+              ) : (
+                <div className="space-y-0.5">
+                  {view.layers.map((layer) => (
+                    <button
+                      key={layer.id}
+                      type="button"
+                      onClick={() => {
+                        engine.select_node(layer.id);
+                        refreshViewState();
+                      }}
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                        layer.selected
+                          ? "bg-primary/20 text-zinc-100"
+                          : "text-zinc-300 hover:bg-zinc-800/70"
+                      }`}
+                    >
+                      <span
+                        className="h-3 w-3 shrink-0 rounded-[2px] border border-white/20"
+                        style={{ backgroundColor: rgbaToHex(layer.fill) }}
+                      />
+                      <span className="truncate">{layer.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+
+          {/* Center Interactive WASM Canvas */}
+          <main className="relative min-w-0 flex-1">
+            <EditorCanvas
+              engine={engine}
+              preference={renderPref}
+              tool={tool}
+              onBackendChange={(backend, reason) => {
+                setActiveBackend(backend);
+                setFallbackReason(reason);
+              }}
+              onViewStateSync={refreshViewState}
+              onTransactionCommitted={handleTransactionCommitted}
+            />
+          </main>
+
+          {/* Right Inspector Panel */}
+          <aside className="flex w-64 shrink-0 flex-col border-l border-border bg-card">
+            <div className="flex h-8 items-center border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+              Inspector
+            </div>
+
+            {selectedRect ? (
+              <RectangleInspector
+                key={`${selectedRect.id}-${view.revision}`}
+                rect={selectedRect}
+                onGeometryChange={(x, y, width, height) => {
+                  runCommands("Resize/Move Rectangle", [
+                    {
+                      type: "set_rect_geometry",
+                      node_id: selectedRect.id,
+                      x,
+                      y,
+                      width,
+                      height,
+                    },
+                  ]);
+                }}
+                onFillChange={(hex) => {
+                  const rgba = hexToRgba(hex);
+                  if (!rgba) return;
+                  runCommands("Change Fill", [
+                    {
+                      type: "set_fill",
+                      node_ids: [selectedRect.id],
+                      fill: rgba,
+                    },
+                  ]);
+                }}
+                onRename={(name) => {
+                  if (!name.trim()) return;
+                  runCommands("Rename Layer", [
+                    {
+                      type: "rename_node",
+                      node_id: selectedRect.id,
+                      name: name.trim(),
+                    },
+                  ]);
+                }}
+                onDelete={() => {
+                  runCommands("Delete Rectangle", [
+                    { type: "delete_nodes", node_ids: [selectedRect.id] },
+                  ]);
+                }}
+              />
+            ) : (
+              <div className="space-y-4 p-3 text-xs">
+                <div>
+                  <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">Page</div>
+                  <div className="rounded border border-border bg-zinc-900/50 p-2.5 space-y-1.5">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-400">Name</span>
+                      <span>{view.page_name}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-400">Size</span>
+                      <span>
+                        {view.page_width} × {view.page_height}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-400">Background</span>
+                      <span className="flex items-center gap-1.5 font-mono text-[11px]">
+                        <span
+                          className="inline-block h-3 w-3 rounded border border-zinc-600"
+                          style={{
+                            backgroundColor: rgbaToHex(view.page_background),
+                          }}
+                        />
+                        {rgbaToHex(view.page_background)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <p className="text-[11px] leading-relaxed text-zinc-500">
+                  Press <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">R</kbd> or
+                  select the Rectangle tool to draw on {view.page_name}. Click or drag a rectangle
+                  with <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">V</kbd> to
+                  select and move it.
+                </p>
+              </div>
+            )}
+          </aside>
+        </div>
+      </div>
+
+      {/* Dirty Document Guard Dialog */}
+      <Dialog
+        open={dirtyGuardIntent !== null}
+        onOpenChange={(open) => !open && setDirtyGuardIntent(null)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Save changes to &ldquo;{view.title}&rdquo;?</DialogTitle>
+            <DialogDescription>
+              Your document has unsaved edits. Save before continuing, or discard your changes.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => void handleDirtyGuardAction("cancel")}>
+              Cancel
+            </Button>
+            <Button variant="secondary" onClick={() => void handleDirtyGuardAction("discard")}>
+              Discard
+            </Button>
+            <Button variant="default" onClick={() => void handleDirtyGuardAction("save")}>
+              Save
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Crash Recovery Prompt Dialog */}
+      <Dialog open={pendingRecovery !== null}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Recover unsaved work?</DialogTitle>
+            <DialogDescription>
+              Vekta found an unretired recovery journal from a previous session
+              {pendingRecovery?.file_path ? ` (${pendingRecovery.file_path})` : " (Untitled)"}.
+              Restore your uncommitted changes or discard them?
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => void handleRecoverSession(false)}>
+              Discard
+            </Button>
+            <Button variant="default" onClick={() => void handleRecoverSession(true)}>
+              Recover
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </TooltipProvider>
+  );
+}
+
+interface RectangleInspectorProps {
+  rect: NonNullable<EditorViewState["selected_rect"]>;
+  onGeometryChange: (x: number, y: number, width: number, height: number) => void;
+  onFillChange: (hex: string) => void;
+  onRename: (name: string) => void;
+  onDelete: () => void;
+}
+
+function RectangleInspector({
+  rect,
+  onGeometryChange,
+  onFillChange,
+  onRename,
+  onDelete,
+}: RectangleInspectorProps) {
+  const [name, setName] = useState(rect.name);
+  const [x, setX] = useState(String(Math.round(rect.x * 100) / 100));
+  const [y, setY] = useState(String(Math.round(rect.y * 100) / 100));
+  const [w, setW] = useState(String(Math.round(rect.width * 100) / 100));
+  const [h, setH] = useState(String(Math.round(rect.height * 100) / 100));
+  const [hex, setHex] = useState(rgbaToHex(rect.fill));
+
+  const commitGeometry = () => {
+    const nx = Number.parseFloat(x);
+    const ny = Number.parseFloat(y);
+    const nw = Number.parseFloat(w);
+    const nh = Number.parseFloat(h);
+    if (![nx, ny, nw, nh].every(Number.isFinite)) return;
+    if (nw < 1 || nh < 1) return;
+    if (nx === rect.x && ny === rect.y && nw === rect.width && nh === rect.height) {
+      return;
+    }
+    onGeometryChange(nx, ny, nw, nh);
+  };
+
+  return (
+    <div className="space-y-4 p-3 text-xs">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-medium text-muted-foreground">Layer</span>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-6 w-6 text-zinc-400 hover:text-red-400"
+            onClick={onDelete}
+            title="Delete rectangle (Del)"
+          >
+            <Trash2 />
+          </Button>
+        </div>
+        <Input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onBlur={() => {
+            if (name.trim() && name.trim() !== rect.name) onRename(name);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-medium text-muted-foreground">Layout</div>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">X</span>
+            <Input
+              type="number"
+              value={x}
+              onChange={(e) => setX(e.target.value)}
+              onBlur={commitGeometry}
+              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">Y</span>
+            <Input
+              type="number"
+              value={y}
+              onChange={(e) => setY(e.target.value)}
+              onBlur={commitGeometry}
+              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">W</span>
+            <Input
+              type="number"
+              min={1}
+              value={w}
+              onChange={(e) => setW(e.target.value)}
+              onBlur={commitGeometry}
+              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">H</span>
+            <Input
+              type="number"
+              min={1}
+              value={h}
+              onChange={(e) => setH(e.target.value)}
+              onBlur={commitGeometry}
+              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="text-[11px] font-medium text-muted-foreground">Fill</div>
+        <div className="flex items-center gap-2">
+          <input
+            type="color"
+            aria-label="Fill color picker"
+            value={rgbaToHex(rect.fill)}
+            onChange={(e) => {
+              const next = e.target.value.toUpperCase();
+              setHex(next);
+              onFillChange(next);
+            }}
+            className="h-7 w-9 shrink-0 cursor-pointer rounded border border-input bg-transparent p-0.5"
+          />
+          <Input
+            value={hex}
+            onChange={(e) => setHex(e.target.value)}
+            onBlur={() => {
+              const parsed = hexToRgba(hex);
+              if (parsed) onFillChange(rgbaToHex(parsed));
+              else setHex(rgbaToHex(rect.fill));
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                const parsed = hexToRgba(hex);
+                if (parsed) onFillChange(rgbaToHex(parsed));
+              }
+            }}
+            className="font-mono uppercase"
+          />
+        </div>
+
+        <div className="grid grid-cols-8 gap-1 pt-1">
+          {CURATED_SWATCHES.map((swatch) => (
+            <button
+              key={swatch}
+              type="button"
+              aria-label={`Set fill ${swatch}`}
+              onClick={() => {
+                setHex(swatch);
+                onFillChange(swatch);
+              }}
+              className="h-5 w-5 rounded border border-white/15 transition-transform hover:scale-110 cursor-pointer"
+              style={{ backgroundColor: swatch }}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

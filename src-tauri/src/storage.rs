@@ -1,0 +1,344 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+use thiserror::Error;
+use vekta_core::{
+    CoreError, Document, DocumentId, RecoveryRecord, RecoverySnapshot, TransactionId, VektaPackage,
+    parse_recovery_journal, read_vekta_archive, write_vekta_archive,
+};
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("invalid destination path: {0}")]
+    InvalidPath(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadedVektaFile {
+    pub path: String,
+    pub title: String,
+    pub document: Document,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedVektaFile {
+    pub path: String,
+    pub title: String,
+    pub saved_revision: u64,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActiveRecoveryMeta {
+    document_id: DocumentId,
+    file_path: Option<String>,
+    updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingRecoveryBundle {
+    pub document_id: DocumentId,
+    pub file_path: Option<String>,
+    pub snapshot: RecoverySnapshot,
+    pub journal_text: String,
+}
+
+#[must_use]
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Atomically writes a buffer to `dest` via a sibling `NamedTempFile` + `sync_all` + `persist`.
+pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| StorageError::InvalidPath(dest.display().to_string()))?;
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dest).map_err(|e| StorageError::Io(e.error))?;
+    Ok(())
+}
+
+/// Saves a `.vekta` archive to `dest` using atomic temp-file replacement.
+pub fn save_vekta_file(
+    dest: &Path,
+    mut document: Document,
+    app_version: &str,
+    existing_created_at: Option<u64>,
+) -> Result<SavedVektaFile, StorageError> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| StorageError::InvalidPath(dest.display().to_string()))?;
+    fs::create_dir_all(parent)?;
+
+    let stem_title = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled")
+        .to_string();
+    document.title = stem_title.clone();
+
+    let now = now_unix_ms();
+    let created_at = existing_created_at.unwrap_or(now);
+    let pkg = VektaPackage::from_document(document, app_version, created_at, now, BTreeMap::new());
+    let saved_revision = pkg.document.revision;
+
+    let mut temp = NamedTempFile::new_in(parent)?;
+    write_vekta_archive(&mut temp, &pkg)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dest).map_err(|e| StorageError::Io(e.error))?;
+
+    Ok(SavedVektaFile {
+        path: dest.to_string_lossy().into_owned(),
+        title: stem_title,
+        saved_revision,
+        created_at_unix_ms: created_at,
+        updated_at_unix_ms: now,
+    })
+}
+
+/// Reads and validates a `.vekta` archive without modifying the source file.
+pub fn open_vekta_file(path: &Path) -> Result<LoadedVektaFile, StorageError> {
+    let file = File::open(path)?;
+    let pkg = read_vekta_archive(file)?;
+    Ok(LoadedVektaFile {
+        path: path.to_string_lossy().into_owned(),
+        title: pkg.document.title.clone(),
+        document: pkg.document,
+        created_at_unix_ms: pkg.manifest.created_at_unix_ms,
+        updated_at_unix_ms: pkg.manifest.updated_at_unix_ms,
+    })
+}
+
+/// Native recovery store managing snapshots, append-only JSONL transaction journals,
+/// and staged asset bytes inside `<app_data_dir>/recovery/`.
+#[derive(Debug, Clone)]
+pub struct RecoveryStore {
+    root: PathBuf,
+}
+
+impl RecoveryStore {
+    pub fn new(root: PathBuf) -> Result<Self, StorageError> {
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    fn doc_dir(&self, doc_id: DocumentId) -> PathBuf {
+        self.root.join(doc_id.to_string())
+    }
+
+    fn snapshot_path(&self, doc_id: DocumentId) -> PathBuf {
+        self.doc_dir(doc_id).join("snapshot.json")
+    }
+
+    fn journal_path(&self, doc_id: DocumentId) -> PathBuf {
+        self.doc_dir(doc_id).join("journal.jsonl")
+    }
+
+    fn active_meta_path(&self) -> PathBuf {
+        self.root.join("active.json")
+    }
+
+    /// Writes or updates the base recovery snapshot for `snapshot.document_id` and records it active.
+    pub fn write_snapshot(&self, snapshot: &RecoverySnapshot) -> Result<(), StorageError> {
+        let dir = self.doc_dir(snapshot.document_id);
+        fs::create_dir_all(&dir)?;
+        let snap_bytes = serde_json::to_vec_pretty(snapshot)?;
+        atomic_write_bytes(&self.snapshot_path(snapshot.document_id), &snap_bytes)?;
+
+        let meta = ActiveRecoveryMeta {
+            document_id: snapshot.document_id,
+            file_path: snapshot.file_path.clone(),
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+        atomic_write_bytes(&self.active_meta_path(), &meta_bytes)?;
+        Ok(())
+    }
+
+    /// Appends committed `RecoveryRecord` entries to `journal.jsonl`, deduplicating by `transaction_id`,
+    /// flushing to disk, and returning the highest contiguous revision durably recorded.
+    pub fn append_records(
+        &self,
+        doc_id: DocumentId,
+        records: &[RecoveryRecord],
+    ) -> Result<u64, StorageError> {
+        let dir = self.doc_dir(doc_id);
+        fs::create_dir_all(&dir)?;
+
+        let snap_bytes = fs::read(self.snapshot_path(doc_id)).ok();
+        let base_rev = snap_bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<RecoverySnapshot>(b).ok())
+            .map(|s| s.document.revision)
+            .unwrap_or(0);
+
+        let journal_path = self.journal_path(doc_id);
+        let existing_text = fs::read_to_string(&journal_path).unwrap_or_default();
+        let existing_records = parse_recovery_journal(&existing_text).unwrap_or_default();
+
+        let mut seen: HashSet<TransactionId> =
+            existing_records.iter().map(|r| r.transaction_id).collect();
+        let mut all_revisions: Vec<(u64, u64)> = existing_records
+            .iter()
+            .map(|r| (r.base_revision, r.resulting_revision))
+            .collect();
+
+        let mut to_append = Vec::new();
+        for rec in records {
+            if rec.document_id != doc_id {
+                continue;
+            }
+            if seen.insert(rec.transaction_id) {
+                to_append.push(rec);
+                all_revisions.push((rec.base_revision, rec.resulting_revision));
+            }
+        }
+
+        if !to_append.is_empty() {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&journal_path)?;
+            for rec in to_append {
+                let line = serde_json::to_string(rec)?;
+                writeln!(file, "{line}")?;
+            }
+            file.sync_all()?;
+        }
+
+        Ok(compute_contiguous_revision(base_rev, &all_revisions))
+    }
+
+    /// Updates the recovery state after a durable save at `saved_revision`: discards journal entries
+    /// covered by the save (`resulting_revision <= saved_revision`), keeps any newer entries, and
+    /// writes the updated snapshot.
+    pub fn checkpoint_after_save(
+        &self,
+        saved_revision: u64,
+        new_snapshot: &RecoverySnapshot,
+    ) -> Result<(), StorageError> {
+        let doc_id = new_snapshot.document_id;
+        let journal_path = self.journal_path(doc_id);
+        let retained_lines = if journal_path.exists() {
+            let text = fs::read_to_string(&journal_path)?;
+            let records = parse_recovery_journal(&text).unwrap_or_default();
+            let mut buf = String::new();
+            for rec in records {
+                if rec.resulting_revision > saved_revision {
+                    buf.push_str(&serde_json::to_string(&rec)?);
+                    buf.push('\n');
+                }
+            }
+            buf
+        } else {
+            String::new()
+        };
+
+        self.write_snapshot(new_snapshot)?;
+        if retained_lines.is_empty() {
+            if journal_path.exists() {
+                let _ = fs::remove_file(&journal_path);
+            }
+        } else {
+            atomic_write_bytes(&journal_path, retained_lines.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Retires recovery storage for a document after a clean save/close/discard switch.
+    pub fn retire_document(&self, doc_id: DocumentId) -> Result<(), StorageError> {
+        let dir = self.doc_dir(doc_id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        let active_path = self.active_meta_path();
+        if active_path.exists()
+            && let Ok(bytes) = fs::read(&active_path)
+            && let Ok(meta) = serde_json::from_slice::<ActiveRecoveryMeta>(&bytes)
+            && meta.document_id == doc_id
+        {
+            let _ = fs::remove_file(&active_path);
+        }
+        Ok(())
+    }
+
+    /// Checks whether an unretired crash recovery session exists on startup.
+    pub fn check_pending_recovery(&self) -> Result<Option<PendingRecoveryBundle>, StorageError> {
+        let active_path = self.active_meta_path();
+        if !active_path.exists() {
+            return Ok(None);
+        }
+        let meta: ActiveRecoveryMeta = serde_json::from_slice(&fs::read(&active_path)?)?;
+        let snap_path = self.snapshot_path(meta.document_id);
+        if !snap_path.exists() {
+            return Ok(None);
+        }
+        let snapshot: RecoverySnapshot = serde_json::from_slice(&fs::read(&snap_path)?)?;
+        let journal_path = self.journal_path(meta.document_id);
+        let journal_text = if journal_path.exists() {
+            fs::read_to_string(&journal_path)?
+        } else {
+            String::new()
+        };
+
+        let parsed = parse_recovery_journal(&journal_text).unwrap_or_default();
+        let has_newer_records = parsed
+            .iter()
+            .any(|r| r.resulting_revision > snapshot.document.revision);
+        let snapshot_is_dirty = snapshot.saved_undo_depth != Some(snapshot.undo_stack.len());
+
+        if !has_newer_records && !snapshot_is_dirty {
+            return Ok(None);
+        }
+
+        Ok(Some(PendingRecoveryBundle {
+            document_id: meta.document_id,
+            file_path: meta.file_path,
+            snapshot,
+            journal_text,
+        }))
+    }
+}
+
+fn compute_contiguous_revision(base_rev: u64, pairs: &[(u64, u64)]) -> u64 {
+    let mut sorted = pairs.to_vec();
+    sorted.sort_unstable();
+    let mut current = base_rev;
+    for (b, r) in sorted {
+        if r <= current {
+            continue;
+        }
+        if b == current {
+            current = r;
+        } else if b > current {
+            break;
+        }
+    }
+    current
+}

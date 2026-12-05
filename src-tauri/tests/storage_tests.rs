@@ -1,0 +1,214 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Cursor;
+
+use tempfile::TempDir;
+use vekta_core::{
+    CoreError, EditorCommand, EditorSession, Node, NodeId, RgbaColor, Transaction,
+    VEKTA_FORMAT_VERSION, VektaPackage, parse_recovery_journal, write_vekta_archive,
+};
+use vekta_desktop_lib::storage::{RecoveryStore, StorageError, open_vekta_file, save_vekta_file};
+
+#[test]
+fn atomic_save_and_open_preserves_document_and_reopen_allows_continued_editing() {
+    let dir = TempDir::new().unwrap();
+    let file_path = dir.path().join("hero.vekta");
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.document().active_page;
+    let rect_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: Some("Card".into()),
+                x: 120.0,
+                y: 80.0,
+                width: 300.0,
+                height: 180.0,
+                fill: RgbaColor::from_hex("#6366F1").unwrap(),
+            }],
+        ))
+        .unwrap();
+
+    let saved = save_vekta_file(&file_path, session.document().clone(), "0.1.0", None).unwrap();
+    assert_eq!(saved.title, "hero");
+    assert_eq!(saved.saved_revision, 1);
+
+    let loaded = open_vekta_file(&file_path).unwrap();
+    let mut reopened = EditorSession::from_document(loaded.document, true);
+    assert!(!reopened.is_dirty());
+
+    // Continue editing reopened object
+    reopened
+        .apply_transaction(Transaction::new(
+            reopened.revision(),
+            "Move Reopened",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 50.0,
+                dy: 25.0,
+            }],
+        ))
+        .unwrap();
+    match reopened.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => {
+            assert_eq!(r.x, 170.0);
+            assert_eq!(r.y, 105.0);
+        }
+        other => panic!("expected rect, got {other:?}"),
+    }
+}
+
+#[test]
+fn forced_exit_recovery_restores_final_position_and_deduplicates_records() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let mut session = EditorSession::new_untitled();
+    let base_snapshot = session.to_recovery_snapshot(None);
+    store.write_snapshot(&base_snapshot).unwrap();
+
+    let page_id = session.document().active_page;
+    let rect_id = NodeId::new();
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 40.0,
+                y: 50.0,
+                width: 100.0,
+                height: 100.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let m2 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move Rect",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 220.0,
+                dy: 130.0,
+            }],
+        ))
+        .unwrap();
+
+    // Simulate retry sending duplicate m1 along with m2
+    let acked = store
+        .append_records(
+            session.document().id,
+            &[
+                m1.recovery_record.clone(),
+                m1.recovery_record,
+                m2.recovery_record,
+            ],
+        )
+        .unwrap();
+    assert_eq!(acked, 2);
+
+    // Drop store without retiring (forced crash exit), then check recovery on restart
+    drop(store);
+    let restarted = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+    let pending = restarted
+        .check_pending_recovery()
+        .unwrap()
+        .expect("pending recovery must exist");
+
+    let records = parse_recovery_journal(&pending.journal_text).unwrap();
+    let recovered = EditorSession::from_recovery(pending.snapshot, &records).unwrap();
+    match recovered.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => {
+            assert_eq!(r.x, 260.0);
+            assert_eq!(r.y, 180.0);
+        }
+        other => panic!("expected rect, got {other:?}"),
+    }
+}
+
+#[test]
+fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let mut session = EditorSession::new_untitled();
+    store
+        .write_snapshot(&session.to_recovery_snapshot(None))
+        .unwrap();
+
+    let page_id = session.document().active_page;
+    let rect_id = NodeId::new();
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 80.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+    let m2 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 20.0,
+                dy: 30.0,
+            }],
+        ))
+        .unwrap();
+
+    store
+        .append_records(
+            session.document().id,
+            &[m1.recovery_record, m2.recovery_record],
+        )
+        .unwrap();
+
+    // Save at revision 1 while revision 2 already landed in journal
+    let mut snap_at_r1 = session.to_recovery_snapshot(Some("test.vekta".into()));
+    snap_at_r1.document.revision = 1;
+    store.checkpoint_after_save(1, &snap_at_r1).unwrap();
+
+    let pending = store.check_pending_recovery().unwrap().unwrap();
+    let retained = parse_recovery_journal(&pending.journal_text).unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].resulting_revision, 2);
+}
+
+#[test]
+fn newer_format_file_is_reported_without_overwriting_source() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("future.vekta");
+    let doc = vekta_core::Document::new_default("Future");
+    let mut pkg = VektaPackage::from_document(doc, "9.9.9", 0, 0, BTreeMap::new());
+    pkg.manifest.format_version = VEKTA_FORMAT_VERSION + 10;
+
+    let mut bytes = Cursor::new(Vec::new());
+    write_vekta_archive(&mut bytes, &pkg).unwrap();
+    let raw = bytes.into_inner();
+    fs::write(&path, &raw).unwrap();
+
+    let err = open_vekta_file(&path).expect_err("must reject newer format");
+    assert!(matches!(
+        err,
+        StorageError::Core(CoreError::UnsupportedNewerFormat { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), raw);
+}

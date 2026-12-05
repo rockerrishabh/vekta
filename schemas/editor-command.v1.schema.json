@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Transaction",
+  "description": "Atomic command batch submitted by UI tools, inspector controls, or AI proposals.",
+  "type": "object",
+  "properties": {
+    "base_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "commands": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EditorCommand"
+      }
+    },
+    "label": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "transaction_id": {
+      "$ref": "#/$defs/TransactionId"
+    }
+  },
+  "required": [
+    "schema_version",
+    "transaction_id",
+    "base_revision",
+    "label",
+    "commands"
+  ],
+  "$defs": {
+    "EditorCommand": {
+      "description": "Versioned mutation commands operating on stable node IDs in document coordinates.",
+      "oneOf": [
+        {
+          "description": "Creates a new rectangle on the specified page.",
+          "type": "object",
+          "properties": {
+            "fill": {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "create_rectangle"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "page_id",
+            "x",
+            "y",
+            "width",
+            "height",
+            "fill"
+          ]
+        },
+        {
+          "description": "Translates one or more existing nodes by `(dx, dy)` in document coordinates.",
+          "type": "object",
+          "properties": {
+            "dx": {
+              "type": "number",
+              "format": "double"
+            },
+            "dy": {
+              "type": "number",
+              "format": "double"
+            },
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "move_nodes"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "dx",
+            "dy"
+          ]
+        },
+        {
+          "description": "Sets the exact position and dimensions of a rectangle in document coordinates.",
+          "type": "object",
+          "properties": {
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_rect_geometry"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "x",
+            "y",
+            "width",
+            "height"
+          ]
+        },
+        {
+          "description": "Sets the solid fill color of one or more nodes.",
+          "type": "object",
+          "properties": {
+            "fill": {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "set_fill"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "fill"
+          ]
+        },
+        {
+          "description": "Deletes one or more child nodes from their parent pages.",
+          "type": "object",
+          "properties": {
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "delete_nodes"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids"
+          ]
+        },
+        {
+          "description": "Renames an existing node.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "rename_node"
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "name"
+          ]
+        }
+      ]
+    },
+    "NodeId": {
+      "description": "Stable identifier for any node in the scene graph.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "RgbaColor": {
+      "description": "Straight (unpremultiplied) 8-bit sRGB + Alpha color.",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "b": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "g": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "r": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "TransactionId": {
+      "description": "Unique identifier for a committed editor transaction.",
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}
