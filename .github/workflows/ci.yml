@@ -53,7 +53,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Rust Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p vekta-wasm --target wasm32-unknown-unknown -- -D warnings
 
       - name: Cargo workspace tests
         run: cargo test --workspace
