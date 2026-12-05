@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-05
+
+### Fixes
+
+- Fix `release.yml` NSIS installer artifact path (`target/release/bundle/nsis/*.exe`) for workspace Cargo target layout and add Cargo caching.
+
 ## [0.1.0-alpha.1] - 2026-12-05
 
 ### What Users Can Try (Milestone 01)
