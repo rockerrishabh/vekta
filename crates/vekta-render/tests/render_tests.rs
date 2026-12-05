@@ -82,6 +82,17 @@ fn gpu_and_cpu_renderers_match_within_tolerance_when_adapter_present() {
         eprintln!("Skipping GPU parity test: no wgpu adapter available in this environment");
         return;
     };
+    let info = adapter.get_info();
+    if !matches!(
+        info.device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    ) {
+        eprintln!(
+            "Skipping GPU parity test on non-hardware adapter {:?} ({})",
+            info.device_type, info.name
+        );
+        return;
+    }
     let Ok((device, queue)) = noop_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("vekta_test_device"),
         ..Default::default()

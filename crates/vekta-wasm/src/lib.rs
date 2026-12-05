@@ -52,7 +52,9 @@ struct GpuSurfaceState {
 pub struct PreparedGpuSurface {
     #[cfg(target_arch = "wasm32")]
     state: GpuSurfaceState,
+    #[cfg(target_arch = "wasm32")]
     width: u32,
+    #[cfg(target_arch = "wasm32")]
     height: u32,
 }
 
