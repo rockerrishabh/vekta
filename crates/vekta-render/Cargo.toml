@@ -1,0 +1,19 @@
+[package]
+name = "vekta-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared Vello GPU and Vello CPU scene renderer for Vekta."
+
+[dependencies]
+kurbo.workspace = true
+peniko.workspace = true
+vekta-core = { path = "../vekta-core" }
+vello = "0.12.0"
+vello_cpu.workspace = true
+
+[lints]
+workspace = true

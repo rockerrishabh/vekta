@@ -1,0 +1,41 @@
+[package]
+name = "vekta-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "WebAssembly interactive canvas engine and presentation bridge for Vekta."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys.workspace = true
+kurbo.workspace = true
+peniko.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid = { workspace = true, features = ["v4", "serde", "js"] }
+vekta-core = { path = "../vekta-core" }
+vekta-render = { path = "../vekta-render" }
+vello.workspace = true
+vello_cpu.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
+[dependencies.web-sys]
+workspace = true
+features = [
+    "CanvasRenderingContext2d",
+    "Document",
+    "HtmlCanvasElement",
+    "ImageData",
+    "Navigator",
+    "Window",
+    "console",
+]
+
+[lints]
+workspace = true

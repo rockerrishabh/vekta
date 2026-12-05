@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Developer automation tasks for Vekta (schema generation, drift checks, version checks)."
+
+[dependencies]
+schemars.workspace = true
+serde_json.workspace = true
+vekta-core = { path = "../crates/vekta-core" }
+
+[lints]
+workspace = true

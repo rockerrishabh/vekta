@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+**/target/
+*.pdb
+
+# Node / Frontend
+node_modules/
+/dist/
+/src/wasm-pkg/
+.pnpm-store/
+
+# Tauri
+/src-tauri/gen/
+/src-tauri/target/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Test / Scratch artifacts
+*.vekta
+!fixtures/**/*.vekta

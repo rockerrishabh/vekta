@@ -1,0 +1,11 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "ignorePatterns": [
+    "dist/**",
+    "target/**",
+    "src-tauri/target/**",
+    "src/wasm-pkg/**",
+    "src/generated/**",
+    "pnpm-lock.yaml"
+  ]
+}

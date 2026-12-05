@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": [
+    "typescript",
+    "unicorn",
+    "oxc",
+    "react"
+  ],
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {},
+  "ignorePatterns": [
+    "dist/**",
+    "target/**",
+    "src-tauri/target/**",
+    "src/wasm-pkg/**",
+    "src/generated/**"
+  ],
+  "env": {
+    "builtin": true,
+    "browser": true
+  }
+}
