@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Windows Verify & Package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "pnpm"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rust fmt check
+        run: cargo fmt --all -- --check
+
+      - name: Rust Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p vekta-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Cargo workspace tests
+        run: cargo test --workspace
+
+      - name: Build WASM engine
+        run: pnpm run wasm:build
+
+      - name: Check generated schemas & TS types for drift
+        run: cargo run -p xtask -- check-schemas
+
+      - name: Check manifest version alignment
+        run: cargo run -p xtask -- check-versions
+
+      - name: Frontend lint, format, typecheck, and production build
+        run: |
+          pnpm run lint
+          pnpm run format:check
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Build Windows NSIS installer
+        run: pnpm tauri build --bundles nsis

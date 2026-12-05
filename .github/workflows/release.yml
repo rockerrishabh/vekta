@@ -1,0 +1,80 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-windows:
+    name: Build & Checksum Windows Installer
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v7
+
+      - name: Verify tag matches manifest versions
+        shell: pwsh
+        run: |
+          cargo run -p xtask -- check-versions
+          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($tagVer -ne $pkgVer) {
+            throw "Git tag version '$tagVer' does not match package.json version '$pkgVer'"
+          }
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "pnpm"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM engine
+        run: pnpm run wasm:build:release
+
+      - name: Build Windows NSIS installer
+        run: pnpm tauri build --bundles nsis
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          $installers = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe"
+          if (-not $installers) { throw "No NSIS installer produced" }
+          foreach ($file in $installers) {
+            Copy-Item $file.FullName "dist-release/$($file.Name)"
+          }
+          Push-Location dist-release
+          $lines = Get-ChildItem *.exe | ForEach-Object {
+            $hash = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $lines | Out-File -Encoding utf8 "SHA256SUMS.txt"
+          Get-Content "SHA256SUMS.txt"
+          Pop-Location
+
+      - name: Upload release candidate artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: vekta-windows-${{ github.ref_name }}
+          path: dist-release/*
+          if-no-files-found: error

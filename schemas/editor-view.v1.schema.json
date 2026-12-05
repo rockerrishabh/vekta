@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EditorViewState",
+  "description": "Derived read-only view of the editor state exposed to React UI panels.",
+  "type": "object",
+  "properties": {
+    "active_page_id": {
+      "$ref": "#/$defs/NodeId"
+    },
+    "can_redo": {
+      "type": "boolean"
+    },
+    "can_undo": {
+      "type": "boolean"
+    },
+    "dirty": {
+      "type": "boolean"
+    },
+    "document_id": {
+      "$ref": "#/$defs/DocumentId"
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LayerItemView"
+      }
+    },
+    "page_background": {
+      "$ref": "#/$defs/RgbaColor"
+    },
+    "page_height": {
+      "type": "number",
+      "format": "double"
+    },
+    "page_name": {
+      "type": "string"
+    },
+    "page_width": {
+      "type": "number",
+      "format": "double"
+    },
+    "redo_label": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "selected_rect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SelectedRectView"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "selection": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NodeId"
+      }
+    },
+    "title": {
+      "type": "string"
+    },
+    "undo_label": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "document_id",
+    "title",
+    "revision",
+    "dirty",
+    "active_page_id",
+    "page_name",
+    "page_width",
+    "page_height",
+    "page_background",
+    "layers",
+    "selection",
+    "can_undo",
+    "can_redo"
+  ],
+  "$defs": {
+    "DocumentId": {
+      "description": "Unique identifier for a Vekta document.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "LayerItemView": {
+      "description": "Layer tree item derived from Rust scene state.",
+      "type": "object",
+      "properties": {
+        "fill": {
+          "$ref": "#/$defs/RgbaColor"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "selected": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "selected",
+        "fill"
+      ]
+    },
+    "NodeId": {
+      "description": "Stable identifier for any node in the scene graph.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "RgbaColor": {
+      "description": "Straight (unpremultiplied) 8-bit sRGB + Alpha color.",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "b": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "g": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "r": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "r",
+        "g",
+        "b",
+        "a"
+      ]
+    },
+    "SelectedRectView": {
+      "description": "Selected rectangle details for the inspector panel.",
+      "type": "object",
+      "properties": {
+        "fill": {
+          "$ref": "#/$defs/RgbaColor"
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height",
+        "fill"
+      ]
+    }
+  }
+}

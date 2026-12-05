@@ -1,3 +1,20 @@
-pub fn core_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
+pub mod command;
+pub mod error;
+pub mod format;
+pub mod model;
+pub mod session;
+
+pub use command::{COMMAND_SCHEMA_VERSION, EditorCommand, Transaction, TransactionSummary};
+pub use error::CoreError;
+pub use format::{
+    AssetManifestEntry, HistoryEntry, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot,
+    VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal, read_vekta_archive,
+    sha256_hex, write_vekta_archive,
+};
+pub use model::{
+    CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, Node, NodeId, PageNode, RectNode,
+    RgbaColor, TransactionId,
+};
+pub use session::{
+    CommittedMutation, EditorSession, EditorViewState, LayerItemView, SelectedRectView,
+};
