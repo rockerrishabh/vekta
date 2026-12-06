@@ -371,11 +371,10 @@ pub fn parse_recovery_journal_bytes_checked(
         match parsed {
             Ok(rec) => records.push(rec),
             Err(err) => {
-                let is_last_non_empty = raw_lines[idx + 1..]
-                    .iter()
-                    .all(|rest| rest.trim_ascii().is_empty());
-                if is_last_non_empty {
-                    // Ignore an incomplete final record left by an interrupted write.
+                let is_unterminated_last_line = idx + 1 == raw_lines.len();
+                if is_unterminated_last_line {
+                    // Ignore an incomplete final record (including partial UTF-8) left by an
+                    // interrupted write without a trailing newline.
                     truncated_tail = true;
                     break;
                 }

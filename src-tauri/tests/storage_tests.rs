@@ -526,3 +526,25 @@ fn open_and_save_preserves_embedded_assets() {
         Some("image/png")
     );
 }
+
+#[test]
+fn staged_assets_missing_index_errors_instead_of_returning_empty() {
+    let dir = TempDir::new().unwrap();
+    let rec_root = dir.path().join("recovery");
+    let store = RecoveryStore::new(rec_root.clone()).unwrap();
+    let doc_id = vekta_core::DocumentId::new();
+    let assets_dir = rec_root.join(doc_id.to_string()).join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    let err = store
+        .load_staged_assets(doc_id)
+        .expect_err("existing assets dir without index.json must error");
+    assert!(matches!(err, StorageError::Io(_)));
+}
+
+#[test]
+fn newline_terminated_invalid_utf8_record_errors() {
+    let bytes = b"{\"bad\":\xff}\n";
+    let err = vekta_core::parse_recovery_journal_bytes_checked(bytes)
+        .expect_err("newline-terminated invalid UTF-8 record must error");
+    assert!(matches!(err, CoreError::RecoveryError(_)));
+}

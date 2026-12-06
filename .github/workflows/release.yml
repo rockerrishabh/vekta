@@ -13,10 +13,12 @@ jobs:
     name: Build & Checksum Windows Installer
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -101,15 +103,32 @@ jobs:
           path: dist-release/*
           if-no-files-found: error
 
+  publish-draft-release:
+    name: Attach Assets to Draft Prerelease
+    needs: package-windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release candidate artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: vekta-windows-${{ github.ref_name }}
+          path: dist-release
+
       - name: Create or update draft GitHub prerelease
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           $files = Get-ChildItem "dist-release/*" | ForEach-Object { $_.FullName }
-          gh release view $tag *> $null
+          $isDraft = gh release view $tag --json isDraft -q .isDraft 2>$null
           if ($LASTEXITCODE -eq 0) {
+            if ($isDraft -ne "true") {
+              throw "Release '$tag' is already published; refusing to overwrite existing assets."
+            }
             gh release upload $tag @files --clobber
           } else {
             gh release create $tag @files --draft --prerelease --title "Vekta $tag" --generate-notes

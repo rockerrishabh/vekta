@@ -206,11 +206,16 @@ fn save_vekta_document(
 
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
-    let assets = {
+    let cached_assets = {
         let map = state.doc_assets.lock().map_err(|e| e.to_string())?;
         map.get(&doc_id).cloned()
-    }
-    .unwrap_or_else(|| store.load_staged_assets(doc_id).unwrap_or_default());
+    };
+    let assets = match cached_assets {
+        Some(cached) => cached,
+        None => store
+            .load_staged_assets(doc_id)
+            .map_err(|e| format!("failed to load embedded assets for save: {e}"))?,
+    };
 
     let saved = save_vekta_file_with_assets(
         &authorized,
@@ -345,8 +350,10 @@ fn recovery_check_pending(
     if let Some(ref fp) = file_path {
         let _ = authorize_path(&state, Path::new(fp));
     }
-    if let Ok(staged) = store.load_staged_assets(document_id)
-        && !staged.is_empty()
+    let staged = store
+        .load_staged_assets(document_id)
+        .map_err(|e| format!("failed to load staged recovery assets: {e}"))?;
+    if !staged.is_empty()
         && let Ok(mut map) = state.doc_assets.lock()
     {
         map.insert(document_id, staged);

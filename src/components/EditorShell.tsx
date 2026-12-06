@@ -323,12 +323,15 @@ export function EditorShell() {
       // Validate target before replacing the current session.
       const loaded = await openVektaDocumentNative(chosenPath);
       const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+      const loadedDoc = JSON.parse(loaded.document_json) as { id?: string };
       eng.load_document_json(loaded.document_json, true);
       setCurrentFilePath(loaded.path);
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
       syncViewFromEngine(eng);
-      await recoveryRetireDocumentNative(prevDocId).catch(() => {});
+      if (loadedDoc.id !== prevDocId) {
+        await recoveryRetireDocumentNative(prevDocId).catch(() => {});
+      }
       await initNativeRecoverySnapshot(eng, loaded.path, loaded.created_at_unix_ms);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));

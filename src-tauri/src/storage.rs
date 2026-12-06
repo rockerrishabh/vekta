@@ -374,35 +374,71 @@ impl RecoveryStore {
     }
 
     /// Persists embedded archive assets alongside the document's recovery directory so saves and
-    /// crash recoveries never strip untouched binary payloads.
+    /// crash recoveries never strip untouched binary payloads. Stages into a temporary directory
+    /// and swaps into place so an interrupted open never leaves the prior staged set erased.
     pub fn stage_assets(
         &self,
         doc_id: DocumentId,
         assets: &BTreeMap<String, (String, Vec<u8>)>,
     ) -> Result<(), StorageError> {
         let dir = self.assets_dir(doc_id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
         if assets.is_empty() {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
             return Ok(());
         }
-        fs::create_dir_all(&dir)?;
-        let mut index = BTreeMap::new();
-        for (mime_type, bytes) in assets.values() {
-            let digest = sha256_hex(bytes);
-            atomic_write_bytes(&dir.join(&digest), bytes)?;
-            index.insert(
-                digest.clone(),
-                AssetManifestEntry {
-                    sha256: digest,
-                    mime_type: mime_type.clone(),
-                    byte_len: bytes.len() as u64,
-                },
-            );
+
+        let doc_dir = self.doc_dir(doc_id);
+        fs::create_dir_all(&doc_dir)?;
+        let ts = now_unix_ms();
+        let staging_dir = doc_dir.join(format!("assets.staging-{ts}"));
+        if staging_dir.exists() {
+            fs::remove_dir_all(&staging_dir)?;
         }
-        let index_bytes = serde_json::to_vec_pretty(&index)?;
-        atomic_write_bytes(&dir.join("index.json"), &index_bytes)?;
+        fs::create_dir_all(&staging_dir)?;
+
+        let write_result: Result<(), StorageError> = (|| {
+            let mut index = BTreeMap::new();
+            for (mime_type, bytes) in assets.values() {
+                let digest = sha256_hex(bytes);
+                atomic_write_bytes(&staging_dir.join(&digest), bytes)?;
+                index.insert(
+                    digest.clone(),
+                    AssetManifestEntry {
+                        sha256: digest,
+                        mime_type: mime_type.clone(),
+                        byte_len: bytes.len() as u64,
+                    },
+                );
+            }
+            let index_bytes = serde_json::to_vec_pretty(&index)?;
+            atomic_write_bytes(&staging_dir.join("index.json"), &index_bytes)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let backup_dir = doc_dir.join(format!("assets.backup-{ts}"));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        let had_existing = dir.exists();
+        if had_existing {
+            fs::rename(&dir, &backup_dir)?;
+        }
+        if let Err(err) = fs::rename(&staging_dir, &dir) {
+            if had_existing && backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &dir);
+            }
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(StorageError::Io(err));
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
         Ok(())
     }
 
@@ -412,10 +448,10 @@ impl RecoveryStore {
         doc_id: DocumentId,
     ) -> Result<BTreeMap<String, (String, Vec<u8>)>, StorageError> {
         let dir = self.assets_dir(doc_id);
-        let index_path = dir.join("index.json");
-        if !index_path.exists() {
+        if !dir.exists() {
             return Ok(BTreeMap::new());
         }
+        let index_path = dir.join("index.json");
         let index: BTreeMap<String, AssetManifestEntry> =
             serde_json::from_slice(&fs::read(&index_path)?)?;
         let mut out = BTreeMap::new();
