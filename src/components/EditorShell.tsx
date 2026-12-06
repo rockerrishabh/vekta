@@ -32,7 +32,7 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { EditorCommand, Transaction } from "@/generated/editor-command";
 import type { EditorViewState } from "@/generated/editor-view";
-import { CURATED_SWATCHES, hexToRgba, rgbaToHex } from "@/lib/color";
+import { CURATED_SWATCHES, hexToRgba, rgbaToHex, rgbaToHexOpaque, sameRgba } from "@/lib/color";
 import {
   armCloseGuardNative,
   confirmCloseWindowNative,
@@ -101,12 +101,9 @@ export function EditorShell() {
         const records = JSON.parse(recordsJson) as unknown[];
         if (records.length === 0) break;
 
-        const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
-        const ackedRevision = await recoveryAppendRecordsNative(
-          currentView.document_id,
-          recordsJson,
-        );
-        eng.ack_journal_revision(BigInt(ackedRevision));
+        const targetDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+        const ackedRevision = await recoveryAppendRecordsNative(targetDocId, recordsJson);
+        eng.ack_journal_revision(targetDocId, BigInt(ackedRevision));
         setRecoveryPendingCount(eng.pending_journal_count());
         setRecoveryError(null);
       } while (recoveryFlushNeededRef.current);
@@ -120,10 +117,13 @@ export function EditorShell() {
   }, []);
 
   const initNativeRecoverySnapshot = useCallback(
-    async (eng: VektaWasmEngine, filePath: string | null) => {
+    async (eng: VektaWasmEngine, filePath: string | null, createdAt: number | null) => {
       if (!isTauriRuntime()) return;
       try {
-        const snapshotJson = eng.export_snapshot_json(filePath);
+        const snapshotJson = eng.export_snapshot_json(
+          filePath,
+          createdAt !== null ? BigInt(createdAt) : null,
+        );
         await recoveryInitSnapshotNative(snapshotJson);
         setRecoveryError(null);
       } catch (err) {
@@ -145,13 +145,21 @@ export function EditorShell() {
       syncViewFromEngine(eng);
 
       await armCloseGuardNative(true);
-      const pending = await recoveryCheckPendingNative().catch(() => null);
-      if (disposed) return;
+      try {
+        const pending = await recoveryCheckPendingNative();
+        if (disposed) return;
 
-      if (pending) {
-        setPendingRecovery(pending);
-      } else {
-        await initNativeRecoverySnapshot(eng, null);
+        if (pending) {
+          setPendingRecovery(pending);
+        } else {
+          await initNativeRecoverySnapshot(eng, null, null);
+        }
+      } catch (err) {
+        if (disposed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Surface the recovery failure without overwriting existing recovery metadata on disk.
+        setRecoveryError(msg);
+        setStatusError(`Failed checking crash recovery: ${msg}`);
       }
     }
     void boot();
@@ -237,6 +245,11 @@ export function EditorShell() {
       if (!eng) return false;
       const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
 
+      const isSameDocument = () =>
+        engineRef.current === eng &&
+        (JSON.parse(eng.view_state_json()) as EditorViewState).document_id ===
+          currentView.document_id;
+
       let targetPath = forceSaveAs ? null : currentFilePathRef.current;
       if (!targetPath) {
         targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
@@ -244,19 +257,29 @@ export function EditorShell() {
           // Canceled file picker leaves current document & undo history intact.
           return false;
         }
+        if (!isSameDocument()) {
+          return false;
+        }
       }
 
       try {
         const docJson = eng.export_document_json();
-        const snapJson = eng.export_snapshot_json(targetPath);
+        const effectiveCreatedAt = forceSaveAs ? null : createdAtUnixMs;
+        const snapJson = eng.export_snapshot_json(
+          targetPath,
+          effectiveCreatedAt !== null ? BigInt(effectiveCreatedAt) : null,
+        );
         const saved = await saveVektaDocumentNative({
           path: targetPath,
           documentJson: docJson,
           snapshotJson: snapJson,
-          existingCreatedAt: forceSaveAs ? null : createdAtUnixMs,
+          existingCreatedAt: effectiveCreatedAt,
         });
-        eng.mark_saved(saved.title);
-        eng.ack_journal_revision(BigInt(saved.saved_revision));
+        if (!isSameDocument()) {
+          return false;
+        }
+        eng.mark_saved(BigInt(saved.saved_revision), saved.title);
+        eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved_revision));
         setCurrentFilePath(saved.path);
         setCreatedAtUnixMs(saved.created_at_unix_ms);
         setStatusError(null);
@@ -281,7 +304,7 @@ export function EditorShell() {
     setStatusError(null);
     syncViewFromEngine(eng);
     await recoveryRetireDocumentNative(prevDocId).catch(() => {});
-    await initNativeRecoverySnapshot(eng, null);
+    await initNativeRecoverySnapshot(eng, null, null);
   }, [initNativeRecoverySnapshot, syncViewFromEngine]);
 
   const executeOpenSession = useCallback(async () => {
@@ -304,7 +327,7 @@ export function EditorShell() {
       setStatusError(null);
       syncViewFromEngine(eng);
       await recoveryRetireDocumentNative(prevDocId).catch(() => {});
-      await initNativeRecoverySnapshot(eng, loaded.path);
+      await initNativeRecoverySnapshot(eng, loaded.path, loaded.created_at_unix_ms);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));
     }
@@ -356,16 +379,6 @@ export function EditorShell() {
         target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable;
 
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
-        e.preventDefault();
-        handleUndo();
-        return;
-      }
-      if (mod && ((e.key.toLowerCase() === "z" && e.shiftKey) || e.key.toLowerCase() === "y")) {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void performSave(e.shiftKey);
@@ -382,7 +395,19 @@ export function EditorShell() {
         return;
       }
 
+      // Let focused text/number inputs handle their own undo/redo, copy/paste, and editing keys.
       if (isEditingInput) return;
+
+      if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (mod && ((e.key.toLowerCase() === "z" && e.shiftKey) || e.key.toLowerCase() === "y")) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
 
       if (e.key.toLowerCase() === "v") {
         handleSelectTool("select");
@@ -442,7 +467,11 @@ export function EditorShell() {
     if (recover) {
       try {
         eng.load_recovery_json(bundle.bundle_json);
+        const parsedBundle = JSON.parse(bundle.bundle_json) as {
+          snapshot?: { created_at_unix_ms?: number | null };
+        };
         setCurrentFilePath(bundle.file_path);
+        setCreatedAtUnixMs(parsedBundle.snapshot?.created_at_unix_ms ?? null);
         setPendingRecovery(null);
         syncViewFromEngine(eng);
       } catch (err) {
@@ -452,7 +481,7 @@ export function EditorShell() {
     } else {
       await recoveryRetireDocumentNative(bundle.document_id).catch(() => {});
       setPendingRecovery(null);
-      await initNativeRecoverySnapshot(eng, null);
+      await initNativeRecoverySnapshot(eng, null, null);
     }
   };
 
@@ -696,6 +725,7 @@ export function EditorShell() {
                 setActiveBackend(backend);
                 setFallbackReason(reason);
               }}
+              onToolSync={setTool}
               onViewStateSync={refreshViewState}
               onTransactionCommitted={handleTransactionCommitted}
             />
@@ -857,14 +887,22 @@ function RectangleInspector({
   onRename,
   onDelete,
 }: RectangleInspectorProps) {
+  const initialX = String(Math.round(rect.x * 100) / 100);
+  const initialY = String(Math.round(rect.y * 100) / 100);
+  const initialW = String(Math.round(rect.width * 100) / 100);
+  const initialH = String(Math.round(rect.height * 100) / 100);
+
   const [name, setName] = useState(rect.name);
-  const [x, setX] = useState(String(Math.round(rect.x * 100) / 100));
-  const [y, setY] = useState(String(Math.round(rect.y * 100) / 100));
-  const [w, setW] = useState(String(Math.round(rect.width * 100) / 100));
-  const [h, setH] = useState(String(Math.round(rect.height * 100) / 100));
+  const [x, setX] = useState(initialX);
+  const [y, setY] = useState(initialY);
+  const [w, setW] = useState(initialW);
+  const [h, setH] = useState(initialH);
   const [hex, setHex] = useState(rgbaToHex(rect.fill));
 
   const commitGeometry = () => {
+    if (x === initialX && y === initialY && w === initialW && h === initialH) {
+      return;
+    }
     const nx = Number.parseFloat(x);
     const ny = Number.parseFloat(y);
     const nw = Number.parseFloat(w);
@@ -875,6 +913,21 @@ function RectangleInspector({
       return;
     }
     onGeometryChange(nx, ny, nw, nh);
+  };
+
+  const commitHexIfChanged = () => {
+    const parsed = hexToRgba(hex);
+    if (!parsed) {
+      setHex(rgbaToHex(rect.fill));
+      return;
+    }
+    if (!sameRgba(parsed, rect.fill)) {
+      const formatted = rgbaToHex(parsed);
+      setHex(formatted);
+      onFillChange(formatted);
+    } else {
+      setHex(rgbaToHex(rect.fill));
+    }
   };
 
   return (
@@ -960,26 +1013,26 @@ function RectangleInspector({
           <input
             type="color"
             aria-label="Fill color picker"
-            value={rgbaToHex(rect.fill)}
+            value={rgbaToHexOpaque(rect.fill)}
             onChange={(e) => {
-              const next = e.target.value.toUpperCase();
+              const picked = hexToRgba(e.target.value);
+              if (!picked) return;
+              const withAlpha = { ...picked, a: rect.fill.a };
+              const next = rgbaToHex(withAlpha);
               setHex(next);
-              onFillChange(next);
+              if (!sameRgba(withAlpha, rect.fill)) {
+                onFillChange(next);
+              }
             }}
             className="h-7 w-9 shrink-0 cursor-pointer rounded border border-input bg-transparent p-0.5"
           />
           <Input
             value={hex}
             onChange={(e) => setHex(e.target.value)}
-            onBlur={() => {
-              const parsed = hexToRgba(hex);
-              if (parsed) onFillChange(rgbaToHex(parsed));
-              else setHex(rgbaToHex(rect.fill));
-            }}
+            onBlur={commitHexIfChanged}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                const parsed = hexToRgba(hex);
-                if (parsed) onFillChange(rgbaToHex(parsed));
+                commitHexIfChanged();
               }
             }}
             className="font-mono uppercase"

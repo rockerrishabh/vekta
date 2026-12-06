@@ -166,6 +166,7 @@ struct PointerDownResult {
 struct PointerUpResult {
     committed: bool,
     view_changed: bool,
+    active_tool: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -467,10 +468,15 @@ impl VektaWasmEngine {
             }
         }
 
+        let active_tool = match self.tool {
+            ActiveTool::Select => "select",
+            ActiveTool::Rectangle => "rectangle",
+        };
         self.render()?;
         serde_json::to_string(&PointerUpResult {
             committed,
             view_changed,
+            active_tool,
         })
         .map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -540,7 +546,10 @@ impl VektaWasmEngine {
         serde_json::to_string(&slice).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    pub fn ack_journal_revision(&mut self, up_to_revision: u64) {
+    pub fn ack_journal_revision(&mut self, document_id: &str, up_to_revision: u64) {
+        if self.session.document().id.to_string() != document_id {
+            return;
+        }
         while let Some(front) = self.pending_journal.front() {
             if front.resulting_revision <= up_to_revision {
                 self.pending_journal.pop_front();
@@ -559,13 +568,21 @@ impl VektaWasmEngine {
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    pub fn export_snapshot_json(&self, file_path: Option<String>) -> Result<String, JsValue> {
-        serde_json::to_string(&self.session.to_recovery_snapshot(file_path))
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+    pub fn export_snapshot_json(
+        &self,
+        file_path: Option<String>,
+        created_at_unix_ms: Option<u64>,
+    ) -> Result<String, JsValue> {
+        serde_json::to_string(
+            &self
+                .session
+                .to_recovery_snapshot(file_path, created_at_unix_ms),
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    pub fn mark_saved(&mut self, title: Option<String>) {
-        self.session.mark_saved(title);
+    pub fn mark_saved(&mut self, saved_revision: u64, title: Option<String>) {
+        self.session.mark_saved_at_revision(saved_revision, title);
     }
 
     pub fn load_document_json(&mut self, doc_json: &str, is_clean: bool) -> Result<(), JsValue> {

@@ -10,6 +10,7 @@ interface EditorCanvasProps {
   preference: RendererPreference;
   tool: "select" | "rectangle";
   onBackendChange: (backend: ActiveBackend, fallbackReason: string | null) => void;
+  onToolSync: (tool: "select" | "rectangle") => void;
   onViewStateSync: () => void;
   onTransactionCommitted: () => void;
 }
@@ -22,6 +23,7 @@ interface PointerDownPayload {
 interface PointerUpPayload {
   committed: boolean;
   view_changed: boolean;
+  active_tool: "select" | "rectangle";
 }
 
 export function EditorCanvas({
@@ -29,6 +31,7 @@ export function EditorCanvas({
   preference,
   tool,
   onBackendChange,
+  onToolSync,
   onViewStateSync,
   onTransactionCommitted,
 }: EditorCanvasProps) {
@@ -37,16 +40,18 @@ export function EditorCanvas({
 
   const callbacksRef = useRef({
     onBackendChange,
+    onToolSync,
     onViewStateSync,
     onTransactionCommitted,
   });
   useEffect(() => {
     callbacksRef.current = {
       onBackendChange,
+      onToolSync,
       onViewStateSync,
       onTransactionCommitted,
     };
-  }, [onBackendChange, onViewStateSync, onTransactionCommitted]);
+  }, [onBackendChange, onToolSync, onViewStateSync, onTransactionCommitted]);
 
   const [gpuFallbackFlavor, setGpuFallbackFlavor] = useState<{
     pref: RendererPreference;
@@ -188,7 +193,8 @@ export function EditorCanvas({
     const { x, y } = getLocalCoords(e);
     const raw = engine.pointer_up(x, y);
     const res = JSON.parse(raw) as PointerUpPayload;
-    setCursorStyle(tool === "rectangle" ? "crosshair" : "default");
+    callbacksRef.current.onToolSync(res.active_tool);
+    setCursorStyle(res.active_tool === "rectangle" ? "crosshair" : "default");
     if (res.view_changed) {
       callbacksRef.current.onViewStateSync();
     }

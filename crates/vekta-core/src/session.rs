@@ -140,20 +140,35 @@ impl EditorSession {
         self.selection = valid;
     }
 
-    /// Marks the current undo depth as saved (called after atomic `.vekta` save succeeds).
-    pub fn mark_saved(&mut self, new_title: Option<String>) {
+    /// Marks the current undo depth as saved only if the live document revision still matches
+    /// `saved_revision` (preventing edits committed during an async save from appearing clean).
+    pub fn mark_saved_at_revision(&mut self, saved_revision: u64, new_title: Option<String>) {
         if let Some(title) = new_title {
             self.document.title = title;
         }
-        self.saved_undo_depth = Some(self.undo_stack.len());
+        if self.document.revision == saved_revision {
+            self.saved_undo_depth = Some(self.undo_stack.len());
+        } else {
+            self.saved_undo_depth = None;
+        }
+    }
+
+    /// Marks the current undo depth as saved (called after synchronous save succeeds).
+    pub fn mark_saved(&mut self, new_title: Option<String>) {
+        self.mark_saved_at_revision(self.document.revision, new_title);
     }
 
     /// Captures a serializable snapshot for crash recovery or untitled persistence.
     #[must_use]
-    pub fn to_recovery_snapshot(&self, file_path: Option<String>) -> RecoverySnapshot {
+    pub fn to_recovery_snapshot(
+        &self,
+        file_path: Option<String>,
+        created_at_unix_ms: Option<u64>,
+    ) -> RecoverySnapshot {
         RecoverySnapshot {
             document_id: self.document.id,
             file_path,
+            created_at_unix_ms,
             document: self.document.clone(),
             undo_stack: self.undo_stack.clone(),
             redo_stack: self.redo_stack.clone(),
@@ -319,6 +334,12 @@ impl EditorSession {
                 RecoveryRecordKind::Redo => {
                     self.redo()?;
                 }
+            }
+            if self.document.revision != record.resulting_revision {
+                return Err(CoreError::RecoveryError(format!(
+                    "inconsistent recovery record revision: expected resulting_revision {}, got {}",
+                    record.resulting_revision, self.document.revision
+                )));
             }
             replayed += 1;
         }

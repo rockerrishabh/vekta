@@ -280,7 +280,7 @@ fn vekta_archive_round_trip_and_newer_version_rejection() {
 #[test]
 fn recovery_journal_replays_deduplicates_and_ignores_incomplete_tail() {
     let mut live = EditorSession::new_untitled();
-    let base_snapshot = live.to_recovery_snapshot(None);
+    let base_snapshot = live.to_recovery_snapshot(None, None);
     let page_id = live.document().active_page;
     let rect_id = NodeId::new();
 
@@ -400,4 +400,89 @@ fn recovery_record_types_serialize_cleanly() {
     let s = serde_json::to_string(&rec).unwrap();
     let round: RecoveryRecord = serde_json::from_str(&s).unwrap();
     assert_eq!(rec, round);
+}
+
+#[test]
+fn archive_reader_rejects_oversized_manifest() {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", opts).unwrap();
+        let oversized = vec![b' '; (vekta_core::MAX_MANIFEST_BYTES as usize) + 64];
+        std::io::Write::write_all(&mut zip, &oversized).unwrap();
+        zip.finish().unwrap();
+    }
+    buf.set_position(0);
+    let err = read_vekta_archive(buf).expect_err("oversized manifest must be rejected");
+    assert!(matches!(err, CoreError::InvalidArchive(_)));
+}
+
+#[test]
+fn recovery_replay_rejects_inconsistent_resulting_revision() {
+    let mut live = EditorSession::new_untitled();
+    let snap = live.to_recovery_snapshot(None, None);
+    let page_id = live.document().active_page;
+    let mut m1 = live
+        .apply_transaction(Transaction::new(
+            live.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 40.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+    // Forge a mismatched resulting_revision
+    m1.recovery_record.resulting_revision = 99;
+    let err = EditorSession::from_recovery(snap, &[m1.recovery_record])
+        .expect_err("inconsistent resulting_revision must fail");
+    assert!(matches!(err, CoreError::RecoveryError(_)));
+}
+
+#[test]
+fn mark_saved_at_revision_keeps_dirty_when_edit_occurs_during_save() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.document().active_page;
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 40.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+    // Simulate edit committed while async save of revision 1 was in flight
+    session.mark_saved_at_revision(0, Some("SavedName".into()));
+    assert!(session.is_dirty());
+}
+
+#[test]
+fn archive_writer_rejects_oversized_manifest() {
+    let mut pkg = VektaPackage::from_document(
+        Document::new_default("TooBig"),
+        "0.1.0",
+        0,
+        0,
+        BTreeMap::new(),
+    );
+    pkg.manifest.app_version = "x".repeat(vekta_core::MAX_MANIFEST_BYTES as usize + 64);
+    let mut buf = Cursor::new(Vec::new());
+    let err = write_vekta_archive(&mut buf, &pkg)
+        .expect_err("writer must reject manifest exceeding MAX_MANIFEST_BYTES");
+    assert!(matches!(err, CoreError::InvalidArchive(_)));
 }

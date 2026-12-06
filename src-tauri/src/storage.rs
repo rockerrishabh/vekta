@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use vekta_core::{
     CoreError, Document, DocumentId, RecoveryRecord, RecoverySnapshot, TransactionId, VektaPackage,
-    parse_recovery_journal, read_vekta_archive, write_vekta_archive,
+    parse_recovery_journal_checked, read_vekta_archive, write_vekta_archive,
 };
 
 #[derive(Debug, Error)]
@@ -68,6 +68,33 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn sync_parent_dir(parent: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+/// Validates that a user document path uses the `.vekta` extension.
+pub fn ensure_vekta_extension(path: &Path) -> Result<(), StorageError> {
+    let is_vekta = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vekta"));
+    if !is_vekta {
+        return Err(StorageError::InvalidPath(format!(
+            "file path must have a .vekta extension: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Atomically writes a buffer to `dest` via a sibling `NamedTempFile` + `sync_all` + `persist`.
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = dest
@@ -79,6 +106,7 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), StorageError>
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(dest).map_err(|e| StorageError::Io(e.error))?;
+    sync_parent_dir(parent)?;
     Ok(())
 }
 
@@ -89,6 +117,7 @@ pub fn save_vekta_file(
     app_version: &str,
     existing_created_at: Option<u64>,
 ) -> Result<SavedVektaFile, StorageError> {
+    ensure_vekta_extension(dest)?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -112,6 +141,7 @@ pub fn save_vekta_file(
     write_vekta_archive(&mut temp, &pkg)?;
     temp.as_file().sync_all()?;
     temp.persist(dest).map_err(|e| StorageError::Io(e.error))?;
+    sync_parent_dir(parent)?;
 
     Ok(SavedVektaFile {
         path: dest.to_string_lossy().into_owned(),
@@ -124,6 +154,7 @@ pub fn save_vekta_file(
 
 /// Reads and validates a `.vekta` archive without modifying the source file.
 pub fn open_vekta_file(path: &Path) -> Result<LoadedVektaFile, StorageError> {
+    ensure_vekta_extension(path)?;
     let file = File::open(path)?;
     let pkg = read_vekta_archive(file)?;
     Ok(LoadedVektaFile {
@@ -199,12 +230,31 @@ impl RecoveryStore {
             .unwrap_or(0);
 
         let journal_path = self.journal_path(doc_id);
-        let existing_text = fs::read_to_string(&journal_path).unwrap_or_default();
-        let existing_records = parse_recovery_journal(&existing_text).unwrap_or_default();
+        let parsed = if journal_path.exists() {
+            let existing_text = fs::read_to_string(&journal_path)?;
+            parse_recovery_journal_checked(&existing_text)?
+        } else {
+            vekta_core::ParsedRecoveryJournal {
+                records: Vec::new(),
+                truncated_tail: false,
+            }
+        };
+
+        // If a prior crash left an incomplete trailing line or missing newline, sanitize the journal
+        // atomically before appending so future writes never turn it into a corrupt middle line.
+        if parsed.truncated_tail {
+            let mut clean_buf = String::new();
+            for rec in &parsed.records {
+                clean_buf.push_str(&serde_json::to_string(rec)?);
+                clean_buf.push('\n');
+            }
+            atomic_write_bytes(&journal_path, clean_buf.as_bytes())?;
+        }
 
         let mut seen: HashSet<TransactionId> =
-            existing_records.iter().map(|r| r.transaction_id).collect();
-        let mut all_revisions: Vec<(u64, u64)> = existing_records
+            parsed.records.iter().map(|r| r.transaction_id).collect();
+        let mut all_revisions: Vec<(u64, u64)> = parsed
+            .records
             .iter()
             .map(|r| (r.base_revision, r.resulting_revision))
             .collect();
@@ -247,7 +297,7 @@ impl RecoveryStore {
         let journal_path = self.journal_path(doc_id);
         let retained_lines = if journal_path.exists() {
             let text = fs::read_to_string(&journal_path)?;
-            let records = parse_recovery_journal(&text).unwrap_or_default();
+            let records = parse_recovery_journal_checked(&text)?.records;
             let mut buf = String::new();
             for rec in records {
                 if rec.resulting_revision > saved_revision {
@@ -288,26 +338,23 @@ impl RecoveryStore {
         Ok(())
     }
 
-    /// Checks whether an unretired crash recovery session exists on startup.
-    pub fn check_pending_recovery(&self) -> Result<Option<PendingRecoveryBundle>, StorageError> {
-        let active_path = self.active_meta_path();
-        if !active_path.exists() {
-            return Ok(None);
-        }
-        let meta: ActiveRecoveryMeta = serde_json::from_slice(&fs::read(&active_path)?)?;
-        let snap_path = self.snapshot_path(meta.document_id);
+    fn load_bundle_for_doc(
+        &self,
+        doc_id: DocumentId,
+    ) -> Result<Option<PendingRecoveryBundle>, StorageError> {
+        let snap_path = self.snapshot_path(doc_id);
         if !snap_path.exists() {
             return Ok(None);
         }
         let snapshot: RecoverySnapshot = serde_json::from_slice(&fs::read(&snap_path)?)?;
-        let journal_path = self.journal_path(meta.document_id);
+        let journal_path = self.journal_path(doc_id);
         let journal_text = if journal_path.exists() {
             fs::read_to_string(&journal_path)?
         } else {
             String::new()
         };
 
-        let parsed = parse_recovery_journal(&journal_text).unwrap_or_default();
+        let parsed = parse_recovery_journal_checked(&journal_text)?.records;
         let has_newer_records = parsed
             .iter()
             .any(|r| r.resulting_revision > snapshot.document.revision);
@@ -318,11 +365,87 @@ impl RecoveryStore {
         }
 
         Ok(Some(PendingRecoveryBundle {
-            document_id: meta.document_id,
-            file_path: meta.file_path,
+            document_id: doc_id,
+            file_path: snapshot.file_path.clone(),
             snapshot,
             journal_text,
         }))
+    }
+
+    fn quarantine_corrupt_path(&self, path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let ts = now_unix_ms();
+        let mut candidate = path.with_file_name(format!("corrupt-{name}-{ts}"));
+        let mut counter = 1u32;
+        while candidate.exists() {
+            candidate = path.with_file_name(format!("corrupt-{name}-{ts}-{counter}"));
+            counter = counter.saturating_add(1);
+        }
+        if let Err(err) = fs::rename(path, &candidate) {
+            eprintln!(
+                "vekta recovery: failed to quarantine '{}': {err}",
+                path.display()
+            );
+        } else {
+            eprintln!(
+                "vekta recovery: quarantined corrupt entry '{}' to '{}'",
+                path.display(),
+                candidate.display()
+            );
+        }
+    }
+
+    /// Checks whether an unretired crash recovery session exists on startup, preferring
+    /// `active.json` and falling back to scanning `recovery/<doc_id>/snapshot.json` so a
+    /// concurrent session cannot hide another recoverable document. Corrupt entries are
+    /// quarantined in place so they remain diagnosable without blocking healthy recovery.
+    pub fn check_pending_recovery(&self) -> Result<Option<PendingRecoveryBundle>, StorageError> {
+        let active_path = self.active_meta_path();
+        if active_path.exists() {
+            match fs::read(&active_path)
+                .map_err(StorageError::from)
+                .and_then(|bytes| {
+                    serde_json::from_slice::<ActiveRecoveryMeta>(&bytes).map_err(StorageError::from)
+                }) {
+                Ok(meta) => match self.load_bundle_for_doc(meta.document_id) {
+                    Ok(Some(bundle)) => return Ok(Some(bundle)),
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
+                        self.quarantine_corrupt_path(&active_path);
+                    }
+                },
+                Err(_) => {
+                    self.quarantine_corrupt_path(&active_path);
+                }
+            }
+        }
+
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str()
+                    && let Ok(doc_id) = serde_json::from_str::<DocumentId>(&format!("\"{name}\""))
+                {
+                    match self.load_bundle_for_doc(doc_id) {
+                        Ok(Some(bundle)) => return Ok(Some(bundle)),
+                        Ok(None) => {}
+                        Err(_) => {
+                            self.quarantine_corrupt_path(&entry.path());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 }
 

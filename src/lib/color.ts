@@ -1,11 +1,24 @@
 import type { RgbaColor } from "@/generated/editor-command";
 
-export function rgbaToHex(color: RgbaColor): string {
+export function rgbaToHexOpaque(color: RgbaColor): string {
   const hex = (n: number) =>
     Math.max(0, Math.min(255, Math.round(n)))
       .toString(16)
       .padStart(2, "0");
   return `#${hex(color.r)}${hex(color.g)}${hex(color.b)}`.toUpperCase();
+}
+
+export function rgbaToHex(color: RgbaColor): string {
+  const base = rgbaToHexOpaque(color);
+  const a = Math.max(0, Math.min(255, Math.round(color.a)));
+  if (a === 255) {
+    return base;
+  }
+  return `${base}${a.toString(16).padStart(2, "0").toUpperCase()}`;
+}
+
+export function sameRgba(a: RgbaColor, b: RgbaColor): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a;
 }
 
 export function hexToRgba(input: string): RgbaColor | null {
