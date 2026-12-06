@@ -1,6 +1,6 @@
 pub mod storage;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -13,12 +13,15 @@ use vekta_core::{Document, DocumentId, RecoveryRecord, RecoverySnapshot};
 
 use crate::storage::{
     LoadedVektaFile, PendingRecoveryBundle, RecoveryStore, SavedVektaFile, ensure_vekta_extension,
-    open_vekta_file, save_vekta_file,
+    open_vekta_file, save_vekta_file_with_assets,
 };
+
+type DocAssets = BTreeMap<String, (String, Vec<u8>)>;
 
 struct AppRuntimeState {
     recovery_lock: Mutex<()>,
     authorized_paths: Mutex<HashSet<PathBuf>>,
+    doc_assets: Mutex<HashMap<DocumentId, DocAssets>>,
     close_guard_armed: AtomicBool,
     allow_close: AtomicBool,
 }
@@ -28,6 +31,7 @@ impl Default for AppRuntimeState {
         Self {
             recovery_lock: Mutex::new(()),
             authorized_paths: Mutex::new(HashSet::new()),
+            doc_assets: Mutex::new(HashMap::new()),
             close_guard_armed: AtomicBool::new(false),
             allow_close: AtomicBool::new(false),
         }
@@ -198,12 +202,27 @@ fn save_vekta_document(
         serde_json::from_str(&document_json).map_err(|e| format!("invalid document JSON: {e}"))?;
     let mut snapshot: RecoverySnapshot =
         serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    let doc_id = document.id;
 
-    let saved = save_vekta_file(
+    let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
+    let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    let cached_assets = {
+        let map = state.doc_assets.lock().map_err(|e| e.to_string())?;
+        map.get(&doc_id).cloned()
+    };
+    let assets = match cached_assets {
+        Some(cached) => cached,
+        None => store
+            .load_staged_assets(doc_id)
+            .map_err(|e| format!("failed to load embedded assets for save: {e}"))?,
+    };
+
+    let saved = save_vekta_file_with_assets(
         &authorized,
         document,
         env!("CARGO_PKG_VERSION"),
         existing_created_at,
+        assets,
     )
     .map_err(|e| e.to_string())?;
 
@@ -215,8 +234,6 @@ fn save_vekta_document(
     snapshot.document.title = saved.title.clone();
     snapshot.saved_undo_depth = Some(snapshot.undo_stack.len());
 
-    let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
-    let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
     store
         .checkpoint_after_save(saved.saved_revision, &snapshot)
         .map_err(|e| e.to_string())?;
@@ -226,6 +243,7 @@ fn save_vekta_document(
 
 #[tauri::command]
 fn open_vekta_document(
+    app: tauri::AppHandle,
     state: State<'_, AppRuntimeState>,
     path: String,
 ) -> Result<OpenDocumentPayload, String> {
@@ -237,7 +255,18 @@ fn open_vekta_document(
         document,
         created_at_unix_ms,
         updated_at_unix_ms,
+        assets,
     } = open_vekta_file(&authorized).map_err(|e| e.to_string())?;
+
+    {
+        let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
+        let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+        store
+            .stage_assets(document.id, &assets)
+            .map_err(|e| e.to_string())?;
+        let mut map = state.doc_assets.lock().map_err(|e| e.to_string())?;
+        map.insert(document.id, assets);
+    }
 
     let document_json =
         serde_json::to_string(&document).map_err(|e| format!("serialize document: {e}"))?;
@@ -295,6 +324,9 @@ fn recovery_retire_document(
         .map_err(|e| format!("invalid document_id: {e}"))?;
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    if let Ok(mut map) = state.doc_assets.lock() {
+        map.remove(&doc_id);
+    }
     store.retire_document(doc_id).map_err(|e| e.to_string())
 }
 
@@ -317,6 +349,14 @@ fn recovery_check_pending(
 
     if let Some(ref fp) = file_path {
         let _ = authorize_path(&state, Path::new(fp));
+    }
+    let staged = store
+        .load_staged_assets(document_id)
+        .map_err(|e| format!("failed to load staged recovery assets: {e}"))?;
+    if !staged.is_empty()
+        && let Ok(mut map) = state.doc_assets.lock()
+    {
+        map.insert(document_id, staged);
     }
 
     #[derive(Serialize)]
@@ -341,6 +381,13 @@ fn recovery_check_pending(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .manage(AppRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

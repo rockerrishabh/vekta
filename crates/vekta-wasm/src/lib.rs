@@ -9,8 +9,6 @@ use vekta_core::{
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
 use vekta_render::{CpuRenderer, RectPreview, Viewport};
-#[cfg(target_arch = "wasm32")]
-use vello::wgpu;
 use wasm_bindgen::Clamped;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -133,8 +131,7 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
         };
         surface.configure(&device, &config);
 
-        let renderer = GpuRenderer::new(device, queue)
-            .map_err(|e| JsValue::from_str(&format!("Vello GPU init failed: {e}")))?;
+        let renderer = GpuRenderer::new(device, queue);
 
         Ok(PreparedGpuSurface {
             state: GpuSurfaceState {

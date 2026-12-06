@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use vekta_core::{
-    CoreError, Document, DocumentId, RecoveryRecord, RecoverySnapshot, TransactionId, VektaPackage,
-    parse_recovery_journal_checked, read_vekta_archive, write_vekta_archive,
+    AssetManifestEntry, CoreError, Document, DocumentId, RecoveryRecord, RecoverySnapshot,
+    TransactionId, VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive,
+    sha256_hex, write_vekta_archive,
 };
 
 #[derive(Debug, Error)]
@@ -34,6 +35,8 @@ pub struct LoadedVektaFile {
     pub document: Document,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+    #[serde(skip)]
+    pub assets: BTreeMap<String, (String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,9 +116,26 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), StorageError>
 /// Saves a `.vekta` archive to `dest` using atomic temp-file replacement.
 pub fn save_vekta_file(
     dest: &Path,
+    document: Document,
+    app_version: &str,
+    existing_created_at: Option<u64>,
+) -> Result<SavedVektaFile, StorageError> {
+    save_vekta_file_with_assets(
+        dest,
+        document,
+        app_version,
+        existing_created_at,
+        BTreeMap::new(),
+    )
+}
+
+/// Saves a `.vekta` archive with embedded assets to `dest` using atomic temp-file replacement.
+pub fn save_vekta_file_with_assets(
+    dest: &Path,
     mut document: Document,
     app_version: &str,
     existing_created_at: Option<u64>,
+    assets: BTreeMap<String, (String, Vec<u8>)>,
 ) -> Result<SavedVektaFile, StorageError> {
     ensure_vekta_extension(dest)?;
     let parent = dest
@@ -134,7 +154,7 @@ pub fn save_vekta_file(
 
     let now = now_unix_ms();
     let created_at = existing_created_at.unwrap_or(now);
-    let pkg = VektaPackage::from_document(document, app_version, created_at, now, BTreeMap::new());
+    let pkg = VektaPackage::from_document(document, app_version, created_at, now, assets);
     let saved_revision = pkg.document.revision;
 
     let mut temp = NamedTempFile::new_in(parent)?;
@@ -157,12 +177,23 @@ pub fn open_vekta_file(path: &Path) -> Result<LoadedVektaFile, StorageError> {
     ensure_vekta_extension(path)?;
     let file = File::open(path)?;
     let pkg = read_vekta_archive(file)?;
+    let mut assets = BTreeMap::new();
+    for (digest, bytes) in pkg.assets {
+        let mime_type = pkg
+            .manifest
+            .assets
+            .get(&digest)
+            .map(|entry| entry.mime_type.clone())
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        assets.insert(digest, (mime_type, bytes));
+    }
     Ok(LoadedVektaFile {
         path: path.to_string_lossy().into_owned(),
         title: pkg.document.title.clone(),
         document: pkg.document,
         created_at_unix_ms: pkg.manifest.created_at_unix_ms,
         updated_at_unix_ms: pkg.manifest.updated_at_unix_ms,
+        assets,
     })
 }
 
@@ -231,8 +262,8 @@ impl RecoveryStore {
 
         let journal_path = self.journal_path(doc_id);
         let parsed = if journal_path.exists() {
-            let existing_text = fs::read_to_string(&journal_path)?;
-            parse_recovery_journal_checked(&existing_text)?
+            let existing_bytes = fs::read(&journal_path)?;
+            parse_recovery_journal_bytes_checked(&existing_bytes)?
         } else {
             vekta_core::ParsedRecoveryJournal {
                 records: Vec::new(),
@@ -296,8 +327,8 @@ impl RecoveryStore {
         let doc_id = new_snapshot.document_id;
         let journal_path = self.journal_path(doc_id);
         let retained_lines = if journal_path.exists() {
-            let text = fs::read_to_string(&journal_path)?;
-            let records = parse_recovery_journal_checked(&text)?.records;
+            let bytes = fs::read(&journal_path)?;
+            let records = parse_recovery_journal_bytes_checked(&bytes)?.records;
             let mut buf = String::new();
             for rec in records {
                 if rec.resulting_revision > saved_revision {
@@ -338,6 +369,105 @@ impl RecoveryStore {
         Ok(())
     }
 
+    fn assets_dir(&self, doc_id: DocumentId) -> PathBuf {
+        self.doc_dir(doc_id).join("assets")
+    }
+
+    /// Persists embedded archive assets alongside the document's recovery directory so saves and
+    /// crash recoveries never strip untouched binary payloads. Stages into a temporary directory
+    /// and swaps into place so an interrupted open never leaves the prior staged set erased.
+    pub fn stage_assets(
+        &self,
+        doc_id: DocumentId,
+        assets: &BTreeMap<String, (String, Vec<u8>)>,
+    ) -> Result<(), StorageError> {
+        let dir = self.assets_dir(doc_id);
+        if assets.is_empty() {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+            return Ok(());
+        }
+
+        let doc_dir = self.doc_dir(doc_id);
+        fs::create_dir_all(&doc_dir)?;
+        let ts = now_unix_ms();
+        let staging_dir = doc_dir.join(format!("assets.staging-{ts}"));
+        if staging_dir.exists() {
+            fs::remove_dir_all(&staging_dir)?;
+        }
+        fs::create_dir_all(&staging_dir)?;
+
+        let write_result: Result<(), StorageError> = (|| {
+            let mut index = BTreeMap::new();
+            for (mime_type, bytes) in assets.values() {
+                let digest = sha256_hex(bytes);
+                atomic_write_bytes(&staging_dir.join(&digest), bytes)?;
+                index.insert(
+                    digest.clone(),
+                    AssetManifestEntry {
+                        sha256: digest,
+                        mime_type: mime_type.clone(),
+                        byte_len: bytes.len() as u64,
+                    },
+                );
+            }
+            let index_bytes = serde_json::to_vec_pretty(&index)?;
+            atomic_write_bytes(&staging_dir.join("index.json"), &index_bytes)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let backup_dir = doc_dir.join(format!("assets.backup-{ts}"));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        let had_existing = dir.exists();
+        if had_existing {
+            fs::rename(&dir, &backup_dir)?;
+        }
+        if let Err(err) = fs::rename(&staging_dir, &dir) {
+            if had_existing && backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &dir);
+            }
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(StorageError::Io(err));
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        Ok(())
+    }
+
+    /// Loads staged embedded assets from `<recovery>/<doc_id>/assets/` if present.
+    pub fn load_staged_assets(
+        &self,
+        doc_id: DocumentId,
+    ) -> Result<BTreeMap<String, (String, Vec<u8>)>, StorageError> {
+        let dir = self.assets_dir(doc_id);
+        if !dir.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let index_path = dir.join("index.json");
+        let index: BTreeMap<String, AssetManifestEntry> =
+            serde_json::from_slice(&fs::read(&index_path)?)?;
+        let mut out = BTreeMap::new();
+        for (digest, entry) in index {
+            let bytes = fs::read(dir.join(&digest))?;
+            let actual = sha256_hex(&bytes);
+            if actual != digest {
+                return Err(StorageError::Core(CoreError::AssetIntegrityMismatch {
+                    sha256: digest,
+                }));
+            }
+            out.insert(digest, (entry.mime_type, bytes));
+        }
+        Ok(out)
+    }
+
     fn load_bundle_for_doc(
         &self,
         doc_id: DocumentId,
@@ -348,13 +478,19 @@ impl RecoveryStore {
         }
         let snapshot: RecoverySnapshot = serde_json::from_slice(&fs::read(&snap_path)?)?;
         let journal_path = self.journal_path(doc_id);
-        let journal_text = if journal_path.exists() {
-            fs::read_to_string(&journal_path)?
+        let parsed = if journal_path.exists() {
+            let journal_bytes = fs::read(&journal_path)?;
+            parse_recovery_journal_bytes_checked(&journal_bytes)?.records
         } else {
-            String::new()
+            Vec::new()
         };
 
-        let parsed = parse_recovery_journal_checked(&journal_text)?.records;
+        let mut clean_journal_text = String::new();
+        for rec in &parsed {
+            clean_journal_text.push_str(&serde_json::to_string(rec)?);
+            clean_journal_text.push('\n');
+        }
+
         let has_newer_records = parsed
             .iter()
             .any(|r| r.resulting_revision > snapshot.document.revision);
@@ -368,7 +504,7 @@ impl RecoveryStore {
             document_id: doc_id,
             file_path: snapshot.file_path.clone(),
             snapshot,
-            journal_text,
+            journal_text: clean_journal_text,
         }))
     }
 

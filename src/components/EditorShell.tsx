@@ -12,7 +12,7 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type ActiveBackend,
@@ -74,6 +74,7 @@ export function EditorShell() {
   const recoveryFlushNeededRef = useRef(false);
   const engineRef = useRef<VektaWasmEngine | null>(null);
   const currentFilePathRef = useRef<string | null>(null);
+  const commitInspectorRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     currentFilePathRef.current = currentFilePath;
@@ -241,6 +242,7 @@ export function EditorShell() {
 
   const performSave = useCallback(
     async (forceSaveAs: boolean): Promise<boolean> => {
+      commitInspectorRef.current?.();
       const eng = engineRef.current;
       if (!eng) return false;
       const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
@@ -321,12 +323,15 @@ export function EditorShell() {
       // Validate target before replacing the current session.
       const loaded = await openVektaDocumentNative(chosenPath);
       const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+      const loadedDoc = JSON.parse(loaded.document_json) as { id?: string };
       eng.load_document_json(loaded.document_json, true);
       setCurrentFilePath(loaded.path);
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
       syncViewFromEngine(eng);
-      await recoveryRetireDocumentNative(prevDocId).catch(() => {});
+      if (loadedDoc.id !== prevDocId) {
+        await recoveryRetireDocumentNative(prevDocId).catch(() => {});
+      }
       await initNativeRecoverySnapshot(eng, loaded.path, loaded.created_at_unix_ms);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));
@@ -344,6 +349,7 @@ export function EditorShell() {
 
   const runIntentWithDirtyCheck = useCallback(
     async (intent: PendingIntent) => {
+      commitInspectorRef.current?.();
       const eng = engineRef.current;
       if (!eng) return;
       const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
@@ -741,6 +747,7 @@ export function EditorShell() {
               <RectangleInspector
                 key={`${selectedRect.id}-${view.revision}`}
                 rect={selectedRect}
+                commitPendingRef={commitInspectorRef}
                 onGeometryChange={(x, y, width, height) => {
                   runCommands("Resize/Move Rectangle", [
                     {
@@ -874,6 +881,7 @@ export function EditorShell() {
 
 interface RectangleInspectorProps {
   rect: NonNullable<EditorViewState["selected_rect"]>;
+  commitPendingRef: RefObject<(() => void) | null>;
   onGeometryChange: (x: number, y: number, width: number, height: number) => void;
   onFillChange: (hex: string) => void;
   onRename: (name: string) => void;
@@ -882,6 +890,7 @@ interface RectangleInspectorProps {
 
 function RectangleInspector({
   rect,
+  commitPendingRef,
   onGeometryChange,
   onFillChange,
   onRename,
@@ -929,6 +938,19 @@ function RectangleInspector({
       setHex(rgbaToHex(rect.fill));
     }
   };
+
+  useEffect(() => {
+    commitPendingRef.current = () => {
+      if (name.trim() && name.trim() !== rect.name) {
+        onRename(name);
+      }
+      commitGeometry();
+      commitHexIfChanged();
+    };
+    return () => {
+      commitPendingRef.current = null;
+    };
+  });
 
   return (
     <div className="space-y-4 p-3 text-xs">

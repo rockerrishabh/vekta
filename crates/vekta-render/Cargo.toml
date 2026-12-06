@@ -11,9 +11,11 @@ description = "Shared Vello GPU and Vello CPU scene renderer for Vekta."
 [dependencies]
 kurbo.workspace = true
 peniko.workspace = true
+thiserror.workspace = true
 vekta-core = { path = "../vekta-core" }
-vello = "0.12.0"
 vello_cpu.workspace = true
+vello_gpu = { version = "0.4.0", default-features = false, features = ["wgpu", "text"] }
+wgpu = "=30.0.2"
 
 [lints]
 workspace = true

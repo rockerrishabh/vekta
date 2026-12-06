@@ -3,7 +3,7 @@ pub mod gpu;
 pub mod scene;
 
 pub use cpu::CpuRenderer;
-pub use gpu::GpuRenderer;
+pub use gpu::{GpuRenderError, GpuRenderer};
 pub use scene::{
     PAGE_BORDER_COLOR, PAGE_SHADOW_COLOR, PASTEBOARD_COLOR, RectPreview, SELECTION_ACCENT,
     SceneSink, Viewport, render_document_to_sink,

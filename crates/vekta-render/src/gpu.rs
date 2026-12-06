@@ -1,19 +1,38 @@
+use thiserror::Error;
 use vekta_core::{Document, NodeId};
-use vello::wgpu;
-use vello::wgpu::util::TextureBlitter;
-use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
+use vello_gpu::{
+    RenderError, RenderOptions, RenderTarget, RenderTargetConfig, Renderer, Resources, Scene,
+    TextureBindings,
+};
 
-use crate::scene::{PASTEBOARD_COLOR, RectPreview, Viewport, render_document_to_sink};
+use crate::scene::{RectPreview, Viewport, render_document_to_sink};
 
-/// Vello GPU renderer managing an intermediate `Rgba8Unorm` compute target and
-/// blitting onto a `wgpu::Surface` (WebGPU in WebView2 or native GPU surface).
+/// Error returned by the `vello_gpu` renderer or GPU buffer readback.
+#[derive(Debug, Error)]
+pub enum GpuRenderError {
+    #[error(transparent)]
+    Render(#[from] RenderError),
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("failed to map GPU readback staging buffer: {0}")]
+    BufferMap(#[from] wgpu::BufferAsyncError),
+}
+
+struct PipelineTarget {
+    format: wgpu::TextureFormat,
+    renderer: Renderer,
+    resources: Resources,
+}
+
+/// Vello GPU (`vello_gpu`) sparse-strips renderer targeting a `wgpu` surface view or
+/// offscreen `RENDER_ATTACHMENT` texture.
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: Renderer,
     scene: Scene,
-    target_texture: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
-    blitter: Option<(wgpu::TextureFormat, TextureBlitter)>,
+    pipeline: Option<PipelineTarget>,
+    #[cfg(not(target_arch = "wasm32"))]
+    readback_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl std::fmt::Debug for GpuRenderer {
@@ -24,23 +43,16 @@ impl std::fmt::Debug for GpuRenderer {
 
 impl GpuRenderer {
     /// Creates a `GpuRenderer` from an initialized `wgpu::Device` and `wgpu::Queue`.
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self, vello::Error> {
-        let renderer = Renderer::new(
-            &device,
-            RendererOptions {
-                use_cpu: false,
-                antialiasing_support: AaSupport::area_only(),
-                ..Default::default()
-            },
-        )?;
-        Ok(Self {
+    #[must_use]
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self {
             device,
             queue,
-            renderer,
-            scene: Scene::new(),
-            target_texture: None,
-            blitter: None,
-        })
+            scene: Scene::new(1, 1),
+            pipeline: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            readback_target: None,
+        }
     }
 
     #[must_use]
@@ -53,16 +65,94 @@ impl GpuRenderer {
         &self.queue
     }
 
-    fn ensure_target(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
+    fn ensure_pipeline(
+        &mut self,
+        surface_format: wgpu::TextureFormat,
+        width: u16,
+        height: u16,
+    ) -> &mut PipelineTarget {
+        let needs_recreate = match &self.pipeline {
+            Some(existing) => existing.format != surface_format,
+            None => true,
+        };
+        if needs_recreate {
+            let (renderer, resources) = Renderer::new(
+                &self.device,
+                &self.queue,
+                &RenderTargetConfig {
+                    format: surface_format,
+                    width,
+                    height,
+                },
+            );
+            self.pipeline = Some(PipelineTarget {
+                format: surface_format,
+                renderer,
+                resources,
+            });
+        }
+        self.pipeline.as_mut().expect("pipeline initialized")
+    }
+
+    fn build_scene(
+        &mut self,
+        doc: &Document,
+        selection: &[NodeId],
+        preview: Option<RectPreview>,
+        viewport: &Viewport,
+    ) -> (u16, u16) {
+        let w = viewport.width_px.clamp(1, u32::from(u16::MAX)) as u16;
+        let h = viewport.height_px.clamp(1, u32::from(u16::MAX)) as u16;
+        self.scene.reset_and_resize(w, h);
+        render_document_to_sink(&mut self.scene, doc, selection, preview, viewport);
+        (w, h)
+    }
+
+    /// Renders the document directly into `surface_view` (`surface_format`) via `vello_gpu`.
+    pub fn render_to_surface_view(
+        &mut self,
+        doc: &Document,
+        selection: &[NodeId],
+        preview: Option<RectPreview>,
+        viewport: &Viewport,
+        surface_view: &wgpu::TextureView,
+        surface_format: wgpu::TextureFormat,
+    ) -> Result<(), GpuRenderError> {
+        let (w, h) = self.build_scene(doc, selection, preview, viewport);
+        let _ = self.ensure_pipeline(surface_format, w, h);
+        let target = self.pipeline.as_mut().expect("pipeline initialized");
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vekta_vello_gpu_render"),
+            });
+        target.renderer.render(
+            &self.scene,
+            &mut target.resources,
+            &mut encoder,
+            RenderTarget {
+                view: surface_view,
+                depth_view: None,
+            },
+            &TextureBindings::new(),
+            RenderOptions::default(),
+        )?;
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_readback_target(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
         let w = width.max(1);
         let h = height.max(1);
-        let needs_recreate = match &self.target_texture {
+        let needs_recreate = match &self.readback_target {
             Some((tw, th, _, _)) => *tw != w || *th != h,
             None => true,
         };
         if needs_recreate {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("vekta_vello_target"),
+                label: Some("vekta_vello_gpu_readback_target"),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -72,80 +162,13 @@ impl GpuRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.target_texture = Some((w, h, texture, view));
+            self.readback_target = Some((w, h, texture, view));
         }
-        &self.target_texture.as_ref().expect("target created").3
-    }
-
-    fn build_scene(
-        &mut self,
-        doc: &Document,
-        selection: &[NodeId],
-        preview: Option<RectPreview>,
-        viewport: &Viewport,
-    ) {
-        self.scene.reset();
-        render_document_to_sink(&mut self.scene, doc, selection, preview, viewport);
-    }
-
-    /// Renders the document into `surface_view` (`surface_format`) via Vello GPU compute
-    /// and a `TextureBlitter` pass.
-    pub fn render_to_surface_view(
-        &mut self,
-        doc: &Document,
-        selection: &[NodeId],
-        preview: Option<RectPreview>,
-        viewport: &Viewport,
-        surface_view: &wgpu::TextureView,
-        surface_format: wgpu::TextureFormat,
-    ) -> Result<(), vello::Error> {
-        let w = viewport.width_px.max(1);
-        let h = viewport.height_px.max(1);
-        self.build_scene(doc, selection, preview, viewport);
-
-        // Ensure target texture & blitter are ready before borrowing fields independently.
-        let _ = self.ensure_target(w, h);
-        let needs_blitter = match &self.blitter {
-            Some((fmt, _)) => *fmt != surface_format,
-            None => true,
-        };
-        if needs_blitter {
-            self.blitter = Some((
-                surface_format,
-                TextureBlitter::new(&self.device, surface_format),
-            ));
-        }
-
-        let target_view = &self.target_texture.as_ref().expect("target exists").3;
-        let params = RenderParams {
-            base_color: PASTEBOARD_COLOR,
-            width: w,
-            height: h,
-            antialiasing_method: AaConfig::Area,
-        };
-        self.renderer.render_to_texture(
-            &self.device,
-            &self.queue,
-            &self.scene,
-            target_view,
-            &params,
-        )?;
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vekta_surface_blit"),
-            });
-        let blitter = &self.blitter.as_ref().expect("blitter exists").1;
-        blitter.copy(&self.device, &mut encoder, target_view, surface_view);
-        self.queue.submit(Some(encoder.finish()));
-        Ok(())
+        &self.readback_target.as_ref().expect("target created").3
     }
 
     /// Renders offscreen on native targets and reads back straight RGBA8 pixels for
@@ -157,25 +180,31 @@ impl GpuRenderer {
         selection: &[NodeId],
         preview: Option<RectPreview>,
         viewport: &Viewport,
-    ) -> Result<(u32, u32, Vec<u8>), vello::Error> {
-        let w = viewport.width_px.max(1);
-        let h = viewport.height_px.max(1);
-        self.build_scene(doc, selection, preview, viewport);
-        let _ = self.ensure_target(w, h);
+    ) -> Result<(u32, u32, Vec<u8>), GpuRenderError> {
+        let (w_u16, h_u16) = self.build_scene(doc, selection, preview, viewport);
+        let w = u32::from(w_u16);
+        let h = u32::from(h_u16);
 
-        let (_, _, target_tex, target_view) = self.target_texture.as_ref().expect("target exists");
-        let params = RenderParams {
-            base_color: PASTEBOARD_COLOR,
-            width: w,
-            height: h,
-            antialiasing_method: AaConfig::Area,
-        };
-        self.renderer.render_to_texture(
-            &self.device,
-            &self.queue,
+        let _ = self.ensure_pipeline(wgpu::TextureFormat::Rgba8Unorm, w_u16, h_u16);
+        let _ = self.ensure_readback_target(w, h);
+        let target = self.pipeline.as_mut().expect("pipeline initialized");
+        let (_, _, target_tex, target_view) = self.readback_target.as_ref().expect("target exists");
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vekta_vello_gpu_readback_render"),
+            });
+        target.renderer.render(
             &self.scene,
-            target_view,
-            &params,
+            &mut target.resources,
+            &mut encoder,
+            RenderTarget {
+                view: target_view,
+                depth_view: None,
+            },
+            &TextureBindings::new(),
+            RenderOptions::default(),
         )?;
 
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -190,11 +219,6 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vekta_readback_copy"),
-            });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: target_tex,
@@ -224,9 +248,7 @@ impl GpuRenderer {
             let _ = tx.send(res);
         });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .expect("map callback dropped")
-            .map_err(vello::Error::from)?;
+        rx.recv().expect("map callback dropped")?;
 
         let mapped = slice.get_mapped_range().expect("mapped staging range");
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);

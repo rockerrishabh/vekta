@@ -5,7 +5,7 @@ Vekta is a local-first, single-user desktop vector design application for precis
 ## Architecture
 
 - **Document & Geometry Engine (`crates/vekta-core`)**: Authoritative scene graph, `EditorCommand` mutation interface, `kurbo` geometry, hit testing, undo/redo history, `.vekta` ZIP archive serialization, and transaction-level recovery replay.
-- **Shared Renderer (`crates/vekta-render`)**: Unified scene builder targeting `vello` (`vello_gpu` WebGPU primary) and `vello_cpu` (CPU fallback and GPU-less headless tests).
+- **Shared Renderer (`crates/vekta-render`)**: Unified scene builder targeting `vello_gpu` (WebGPU sparse-strips GPU backend) and `vello_cpu` (CPU fallback and GPU-less headless tests).
 - **WASM Canvas Engine (`crates/vekta-wasm`)**: Runs directly inside the Tauri webview alongside the canvas so pointer interaction, selection, and dragging stay off desktop IPC.
 - **Desktop Shell (`src-tauri`)**: Tauri 2 native services for atomic `.vekta` open/save, JSONL recovery journaling, and Windows/macOS/Linux packaging.
 - **Frontend (`src/`)**: React, TypeScript, Vite, Tailwind CSS, shadcn/ui, and TanStack Router, linted and formatted with `oxlint` and `oxfmt`.

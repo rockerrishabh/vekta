@@ -1,5 +1,5 @@
 use kurbo::{Affine, Point, Rect, Stroke};
-use peniko::{Color, Fill};
+use peniko::Color;
 use vekta_core::{Document, Node, NodeId, RgbaColor};
 
 /// Pasteboard background color behind pages in dark studio mode (`#18181B`).
@@ -75,20 +75,24 @@ pub struct RectPreview {
     pub fill: RgbaColor,
 }
 
-/// Backend-agnostic 2D drawing sink implemented by both `vello::Scene` and `vello_cpu::RenderContext`.
+/// Backend-agnostic 2D drawing sink implemented by both `vello_gpu::Scene` and `vello_cpu::RenderContext`.
 pub trait SceneSink {
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect);
     fn stroke_rect(&mut self, transform: Affine, color: Color, width: f64, rect: Rect);
 }
 
-impl SceneSink for vello::Scene {
+impl SceneSink for vello_gpu::Scene {
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect) {
-        self.fill(Fill::NonZero, transform, color, None, &rect);
+        self.set_transform(transform);
+        self.set_paint(color);
+        vello_gpu::Scene::fill_rect(self, &rect);
     }
 
     fn stroke_rect(&mut self, transform: Affine, color: Color, width: f64, rect: Rect) {
-        let stroke = Stroke::new(width);
-        self.stroke(&stroke, transform, color, None, &rect);
+        self.set_transform(transform);
+        self.set_paint(color);
+        self.set_stroke(Stroke::new(width));
+        vello_gpu::Scene::stroke_rect(self, &rect);
     }
 }
 
