@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 export interface OpenDocumentPayload {
   path: string;
@@ -31,24 +30,12 @@ export function isTauriRuntime(): boolean {
 
 export async function pickOpenVektaPath(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const selected = await openDialog({
-    title: "Open Vekta File",
-    multiple: false,
-    directory: false,
-    filters: [{ name: "Vekta Document", extensions: ["vekta"] }],
-  });
-  return typeof selected === "string" ? selected : null;
+  return invoke<string | null>("pick_open_vekta_path");
 }
 
 export async function pickSaveVektaPath(defaultName: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const sanitized = defaultName.endsWith(".vekta") ? defaultName : `${defaultName}.vekta`;
-  const selected = await saveDialog({
-    title: "Save Vekta File",
-    defaultPath: sanitized,
-    filters: [{ name: "Vekta Document", extensions: ["vekta"] }],
-  });
-  return typeof selected === "string" ? selected : null;
+  return invoke<string | null>("pick_save_vekta_path", { defaultName });
 }
 
 export async function saveVektaDocumentNative(params: {

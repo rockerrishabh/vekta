@@ -7,9 +7,10 @@ pub mod session;
 pub use command::{COMMAND_SCHEMA_VERSION, EditorCommand, Transaction, TransactionSummary};
 pub use error::CoreError;
 pub use format::{
-    AssetManifestEntry, HistoryEntry, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot,
-    VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal, read_vekta_archive,
-    sha256_hex, write_vekta_archive,
+    AssetManifestEntry, HistoryEntry, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, MAX_SCENE_BYTES,
+    MAX_TOTAL_ARCHIVE_BYTES, ParsedRecoveryJournal, RecoveryRecord, RecoveryRecordKind,
+    RecoverySnapshot, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal,
+    parse_recovery_journal_checked, read_vekta_archive, sha256_hex, write_vekta_archive,
 };
 pub use model::{
     CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, Node, NodeId, PageNode, RectNode,

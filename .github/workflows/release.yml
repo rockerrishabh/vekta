@@ -55,13 +55,22 @@ jobs:
           }
 
       - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build WASM engine
         run: pnpm run wasm:build:release
+
+      - name: Clear stale cached NSIS installers
+        shell: pwsh
+        run: |
+          if (Test-Path "target/release/bundle/nsis") {
+            Remove-Item -Recurse -Force "target/release/bundle/nsis"
+          }
 
       - name: Build Windows NSIS installer
         run: pnpm tauri build --bundles nsis
@@ -70,8 +79,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist-release | Out-Null
-          $installers = Get-ChildItem "target/release/bundle/nsis/*.exe"
-          if (-not $installers) { throw "No NSIS installer produced" }
+          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $installers = Get-ChildItem "target/release/bundle/nsis/Vekta_${tagVer}_*.exe"
+          if (-not $installers) { throw "No NSIS installer produced for version $tagVer" }
           foreach ($file in $installers) {
             Copy-Item $file.FullName "dist-release/$($file.Name)"
           }

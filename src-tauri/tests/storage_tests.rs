@@ -69,7 +69,7 @@ fn forced_exit_recovery_restores_final_position_and_deduplicates_records() {
     let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
 
     let mut session = EditorSession::new_untitled();
-    let base_snapshot = session.to_recovery_snapshot(None);
+    let base_snapshot = session.to_recovery_snapshot(None, None);
     store.write_snapshot(&base_snapshot).unwrap();
 
     let page_id = session.document().active_page;
@@ -141,7 +141,7 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
 
     let mut session = EditorSession::new_untitled();
     store
-        .write_snapshot(&session.to_recovery_snapshot(None))
+        .write_snapshot(&session.to_recovery_snapshot(None, None))
         .unwrap();
 
     let page_id = session.document().active_page;
@@ -182,7 +182,7 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
         .unwrap();
 
     // Save at revision 1 while revision 2 already landed in journal
-    let mut snap_at_r1 = session.to_recovery_snapshot(Some("test.vekta".into()));
+    let mut snap_at_r1 = session.to_recovery_snapshot(Some("test.vekta".into()), Some(12345));
     snap_at_r1.document.revision = 1;
     store.checkpoint_after_save(1, &snap_at_r1).unwrap();
 
@@ -211,4 +211,82 @@ fn newer_format_file_is_reported_without_overwriting_source() {
         StorageError::Core(CoreError::UnsupportedNewerFormat { .. })
     ));
     assert_eq!(fs::read(&path).unwrap(), raw);
+}
+
+#[test]
+fn append_records_sanitizes_incomplete_trailing_line_before_writing() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let mut session = EditorSession::new_untitled();
+    store
+        .write_snapshot(&session.to_recovery_snapshot(None, None))
+        .unwrap();
+
+    let page_id = session.document().active_page;
+    let rect_id = NodeId::new();
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+
+    store
+        .append_records(
+            session.document().id,
+            std::slice::from_ref(&m1.recovery_record),
+        )
+        .unwrap();
+
+    // Simulate crash leaving partial JSON line without trailing newline
+    let jpath = dir
+        .path()
+        .join("recovery")
+        .join(session.document().id.to_string())
+        .join("journal.jsonl");
+    let mut raw = fs::read_to_string(&jpath).unwrap();
+    raw.push_str("{\"partial_crash_tail");
+    fs::write(&jpath, raw).unwrap();
+
+    let m2 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 25.0,
+                dy: 10.0,
+            }],
+        ))
+        .unwrap();
+
+    let acked = store
+        .append_records(session.document().id, &[m2.recovery_record])
+        .unwrap();
+    assert_eq!(acked, 2);
+
+    // Journal must now parse cleanly with both m1 and m2 and no corrupt middle lines
+    let full = fs::read_to_string(&jpath).unwrap();
+    let parsed = parse_recovery_journal(&full).unwrap();
+    assert_eq!(parsed.len(), 2);
+}
+
+#[test]
+fn non_vekta_extension_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let bad = dir.path().join("notes.txt");
+    let doc = vekta_core::Document::new_default("Notes");
+    let err = save_vekta_file(&bad, doc, "0.1.0", None).expect_err("must require .vekta");
+    assert!(matches!(err, StorageError::InvalidPath(_)));
 }

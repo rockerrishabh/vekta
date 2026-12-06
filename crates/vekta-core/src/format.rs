@@ -20,6 +20,12 @@ pub const MANIFEST_ENTRY_PATH: &str = "manifest.json";
 pub const SCENE_ENTRY_PATH: &str = "scene.json";
 pub const ASSETS_ENTRY_PREFIX: &str = "assets/";
 
+/// Hard decompression limits to guard against crafted/zip-bomb `.vekta` archives.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub const MAX_SCENE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_TOTAL_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Metadata stored in `manifest.json` inside a `.vekta` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VektaManifest {
@@ -142,16 +148,46 @@ pub fn write_vekta_archive<W: Write + Seek>(
     Ok(())
 }
 
-/// Reads and validates a `.vekta` ZIP archive, enforcing manifest version checks and migrations.
+fn read_zip_entry_bounded<R: Read>(
+    entry: zip::read::ZipFile<'_, R>,
+    max_entry_bytes: u64,
+    total_remaining: &mut u64,
+    entry_label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let effective_limit = max_entry_bytes.min(*total_remaining);
+    if entry.size() > effective_limit {
+        return Err(CoreError::InvalidArchive(format!(
+            "{entry_label} exceeds maximum allowed uncompressed size ({effective_limit} bytes)"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut limited = entry.take(effective_limit.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > effective_limit {
+        return Err(CoreError::InvalidArchive(format!(
+            "{entry_label} exceeded maximum allowed uncompressed size ({effective_limit} bytes)"
+        )));
+    }
+    *total_remaining = total_remaining.saturating_sub(buf.len() as u64);
+    Ok(buf)
+}
+
+/// Reads and validates a `.vekta` ZIP archive, enforcing manifest version checks, decompression
+/// size limits, and migrations.
 pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, CoreError> {
     let mut archive = ZipArchive::new(reader)?;
+    let mut total_remaining = MAX_TOTAL_ARCHIVE_BYTES;
 
     let manifest: VektaManifest = {
-        let mut file = archive
+        let file = archive
             .by_name(MANIFEST_ENTRY_PATH)
             .map_err(|_| CoreError::InvalidArchive("missing manifest.json".to_string()))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        let buf = read_zip_entry_bounded(
+            file,
+            MAX_MANIFEST_BYTES,
+            &mut total_remaining,
+            "manifest.json",
+        )?;
         serde_json::from_slice(&buf)?
     };
 
@@ -169,11 +205,11 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
     }
 
     let raw_scene: serde_json::Value = {
-        let mut file = archive
+        let file = archive
             .by_name(SCENE_ENTRY_PATH)
             .map_err(|_| CoreError::InvalidArchive("missing scene.json".to_string()))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        let buf =
+            read_zip_entry_bounded(file, MAX_SCENE_BYTES, &mut total_remaining, "scene.json")?;
         serde_json::from_slice(&buf)?
     };
 
@@ -182,11 +218,11 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
     let mut assets = BTreeMap::new();
     for digest in manifest.assets.keys() {
         let entry_path = format!("{ASSETS_ENTRY_PREFIX}{digest}");
-        let mut file = archive.by_name(&entry_path).map_err(|_| {
+        let file = archive.by_name(&entry_path).map_err(|_| {
             CoreError::InvalidArchive(format!("missing embedded asset {entry_path}"))
         })?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let bytes =
+            read_zip_entry_bounded(file, MAX_ASSET_BYTES, &mut total_remaining, &entry_path)?;
         let actual = sha256_hex(&bytes);
         if actual != *digest {
             return Err(CoreError::AssetIntegrityMismatch {
@@ -243,6 +279,8 @@ pub struct HistoryEntry {
 pub struct RecoverySnapshot {
     pub document_id: DocumentId,
     pub file_path: Option<String>,
+    #[serde(default)]
+    pub created_at_unix_ms: Option<u64>,
     pub document: Document,
     pub undo_stack: Vec<HistoryEntry>,
     pub redo_stack: Vec<HistoryEntry>,
@@ -268,11 +306,21 @@ pub struct RecoveryRecord {
     pub action: RecoveryRecordKind,
 }
 
+/// Result of parsing a JSONL recovery journal, indicating whether an incomplete final record
+/// was discarded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedRecoveryJournal {
+    pub records: Vec<RecoveryRecord>,
+    pub truncated_tail: bool,
+}
+
 /// Parses JSONL recovery journal lines, tolerating only an incomplete final record
 /// (e.g. a partial line written right before an unexpected termination).
-pub fn parse_recovery_journal(content: &str) -> Result<Vec<RecoveryRecord>, CoreError> {
+pub fn parse_recovery_journal_checked(content: &str) -> Result<ParsedRecoveryJournal, CoreError> {
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut records = Vec::with_capacity(raw_lines.len());
+    let mut truncated_tail = false;
+
     for (idx, line) in raw_lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -286,6 +334,7 @@ pub fn parse_recovery_journal(content: &str) -> Result<Vec<RecoveryRecord>, Core
                     .all(|rest| rest.trim().is_empty());
                 if is_last_non_empty {
                     // Ignore an incomplete final record left by an interrupted write.
+                    truncated_tail = true;
                     break;
                 }
                 return Err(CoreError::RecoveryError(format!(
@@ -295,5 +344,19 @@ pub fn parse_recovery_journal(content: &str) -> Result<Vec<RecoveryRecord>, Core
             }
         }
     }
-    Ok(records)
+
+    if !content.is_empty() && !content.ends_with('\n') && !truncated_tail {
+        // Complete JSON line without trailing newline: treat as needing newline normalization before append.
+        truncated_tail = true;
+    }
+
+    Ok(ParsedRecoveryJournal {
+        records,
+        truncated_tail,
+    })
+}
+
+/// Parses JSONL recovery journal lines, tolerating only an incomplete final record.
+pub fn parse_recovery_journal(content: &str) -> Result<Vec<RecoveryRecord>, CoreError> {
+    Ok(parse_recovery_journal_checked(content)?.records)
 }

@@ -10,7 +10,9 @@ fn drag_through_500_pointer_moves_creates_one_journal_record_and_recovers() {
     // Draw a rectangle via Rectangle tool
     engine.set_tool("rectangle");
     engine.pointer_down(300.0, 220.0, 0).unwrap();
-    engine.pointer_up(500.0, 360.0).unwrap();
+    let up_res: serde_json::Value =
+        serde_json::from_str(&engine.pointer_up(500.0, 360.0).unwrap()).unwrap();
+    assert_eq!(up_res["active_tool"], "select");
     assert_eq!(engine.pending_journal_count(), 1);
 
     let view_after_create: serde_json::Value =
@@ -19,16 +21,17 @@ fn drag_through_500_pointer_moves_creates_one_journal_record_and_recovers() {
     let initial_y = view_after_create["selected_rect"]["y"].as_f64().unwrap();
     let rect_id: vekta_core::NodeId =
         serde_json::from_value(view_after_create["selected_rect"]["id"].clone()).unwrap();
+    let doc_id = view_after_create["document_id"].as_str().unwrap();
 
     // Acknowledge creation record, then capture base snapshot
     let create_records: Vec<vekta_core::RecoveryRecord> =
         serde_json::from_str(&engine.unacked_journal_records_json().unwrap()).unwrap();
     assert_eq!(create_records.len(), 1);
-    engine.ack_journal_revision(create_records[0].resulting_revision);
+    engine.ack_journal_revision(doc_id, create_records[0].resulting_revision);
     assert_eq!(engine.pending_journal_count(), 0);
 
     let base_snapshot: vekta_core::RecoverySnapshot =
-        serde_json::from_str(&engine.export_snapshot_json(None).unwrap()).unwrap();
+        serde_json::from_str(&engine.export_snapshot_json(None, None).unwrap()).unwrap();
 
     // Drag the rectangle across 500 pointer moves: zero journal records committed during drag!
     engine.set_tool("select");
