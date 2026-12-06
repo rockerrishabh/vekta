@@ -125,10 +125,34 @@ pub fn write_vekta_archive<W: Write + Seek>(
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
     let manifest_bytes = serde_json::to_vec_pretty(&pkg.manifest)?;
+    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(CoreError::InvalidArchive(format!(
+            "{MANIFEST_ENTRY_PATH} exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes)"
+        )));
+    }
+    let mut total_bytes = manifest_bytes.len() as u64;
+    if total_bytes > MAX_TOTAL_ARCHIVE_BYTES {
+        return Err(CoreError::InvalidArchive(format!(
+            "archive payload exceeds maximum allowed size ({MAX_TOTAL_ARCHIVE_BYTES} bytes)"
+        )));
+    }
     zip.start_file(MANIFEST_ENTRY_PATH, json_opts)?;
     zip.write_all(&manifest_bytes)?;
 
     let scene_bytes = serde_json::to_vec_pretty(&pkg.document)?;
+    if scene_bytes.len() as u64 > MAX_SCENE_BYTES {
+        return Err(CoreError::InvalidArchive(format!(
+            "{SCENE_ENTRY_PATH} exceeds maximum allowed size ({MAX_SCENE_BYTES} bytes)"
+        )));
+    }
+    total_bytes = total_bytes
+        .checked_add(scene_bytes.len() as u64)
+        .filter(|&sum| sum <= MAX_TOTAL_ARCHIVE_BYTES)
+        .ok_or_else(|| {
+            CoreError::InvalidArchive(format!(
+                "archive payload exceeds maximum allowed size ({MAX_TOTAL_ARCHIVE_BYTES} bytes)"
+            ))
+        })?;
     zip.start_file(SCENE_ENTRY_PATH, json_opts)?;
     zip.write_all(&scene_bytes)?;
 
@@ -139,7 +163,20 @@ pub fn write_vekta_archive<W: Write + Seek>(
                 sha256: digest.clone(),
             });
         }
+        if bytes.len() as u64 > MAX_ASSET_BYTES {
+            return Err(CoreError::InvalidArchive(format!(
+                "asset '{digest}' exceeds maximum allowed size ({MAX_ASSET_BYTES} bytes)"
+            )));
+        }
         let entry_path = format!("{ASSETS_ENTRY_PREFIX}{digest}");
+        total_bytes = total_bytes
+            .checked_add(bytes.len() as u64)
+            .filter(|&sum| sum <= MAX_TOTAL_ARCHIVE_BYTES)
+            .ok_or_else(|| {
+                CoreError::InvalidArchive(format!(
+                    "archive payload exceeds maximum allowed size ({MAX_TOTAL_ARCHIVE_BYTES} bytes)"
+                ))
+            })?;
         zip.start_file(entry_path, asset_opts)?;
         zip.write_all(bytes)?;
     }

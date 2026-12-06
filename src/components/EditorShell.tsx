@@ -245,11 +245,19 @@ export function EditorShell() {
       if (!eng) return false;
       const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
 
+      const isSameDocument = () =>
+        engineRef.current === eng &&
+        (JSON.parse(eng.view_state_json()) as EditorViewState).document_id ===
+          currentView.document_id;
+
       let targetPath = forceSaveAs ? null : currentFilePathRef.current;
       if (!targetPath) {
         targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
         if (!targetPath) {
           // Canceled file picker leaves current document & undo history intact.
+          return false;
+        }
+        if (!isSameDocument()) {
           return false;
         }
       }
@@ -267,6 +275,9 @@ export function EditorShell() {
           snapshotJson: snapJson,
           existingCreatedAt: effectiveCreatedAt,
         });
+        if (!isSameDocument()) {
+          return false;
+        }
         eng.mark_saved(BigInt(saved.saved_revision), saved.title);
         eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved_revision));
         setCurrentFilePath(saved.path);

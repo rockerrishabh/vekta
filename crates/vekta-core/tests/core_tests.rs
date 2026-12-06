@@ -470,3 +470,19 @@ fn mark_saved_at_revision_keeps_dirty_when_edit_occurs_during_save() {
     session.mark_saved_at_revision(0, Some("SavedName".into()));
     assert!(session.is_dirty());
 }
+
+#[test]
+fn archive_writer_rejects_oversized_manifest() {
+    let mut pkg = VektaPackage::from_document(
+        Document::new_default("TooBig"),
+        "0.1.0",
+        0,
+        0,
+        BTreeMap::new(),
+    );
+    pkg.manifest.app_version = "x".repeat(vekta_core::MAX_MANIFEST_BYTES as usize + 64);
+    let mut buf = Cursor::new(Vec::new());
+    let err = write_vekta_archive(&mut buf, &pkg)
+        .expect_err("writer must reject manifest exceeding MAX_MANIFEST_BYTES");
+    assert!(matches!(err, CoreError::InvalidArchive(_)));
+}

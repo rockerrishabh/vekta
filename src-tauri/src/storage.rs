@@ -372,15 +372,57 @@ impl RecoveryStore {
         }))
     }
 
+    fn quarantine_corrupt_path(&self, path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let ts = now_unix_ms();
+        let mut candidate = path.with_file_name(format!("corrupt-{name}-{ts}"));
+        let mut counter = 1u32;
+        while candidate.exists() {
+            candidate = path.with_file_name(format!("corrupt-{name}-{ts}-{counter}"));
+            counter = counter.saturating_add(1);
+        }
+        if let Err(err) = fs::rename(path, &candidate) {
+            eprintln!(
+                "vekta recovery: failed to quarantine '{}': {err}",
+                path.display()
+            );
+        } else {
+            eprintln!(
+                "vekta recovery: quarantined corrupt entry '{}' to '{}'",
+                path.display(),
+                candidate.display()
+            );
+        }
+    }
+
     /// Checks whether an unretired crash recovery session exists on startup, preferring
     /// `active.json` and falling back to scanning `recovery/<doc_id>/snapshot.json` so a
-    /// concurrent session cannot hide another recoverable document.
+    /// concurrent session cannot hide another recoverable document. Corrupt entries are
+    /// quarantined in place so they remain diagnosable without blocking healthy recovery.
     pub fn check_pending_recovery(&self) -> Result<Option<PendingRecoveryBundle>, StorageError> {
         let active_path = self.active_meta_path();
         if active_path.exists() {
-            let meta: ActiveRecoveryMeta = serde_json::from_slice(&fs::read(&active_path)?)?;
-            if let Some(bundle) = self.load_bundle_for_doc(meta.document_id)? {
-                return Ok(Some(bundle));
+            match fs::read(&active_path)
+                .map_err(StorageError::from)
+                .and_then(|bytes| {
+                    serde_json::from_slice::<ActiveRecoveryMeta>(&bytes).map_err(StorageError::from)
+                }) {
+                Ok(meta) => match self.load_bundle_for_doc(meta.document_id) {
+                    Ok(Some(bundle)) => return Ok(Some(bundle)),
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
+                        self.quarantine_corrupt_path(&active_path);
+                    }
+                },
+                Err(_) => {
+                    self.quarantine_corrupt_path(&active_path);
+                }
             }
         }
 
@@ -391,9 +433,14 @@ impl RecoveryStore {
                 }
                 if let Some(name) = entry.file_name().to_str()
                     && let Ok(doc_id) = serde_json::from_str::<DocumentId>(&format!("\"{name}\""))
-                    && let Some(bundle) = self.load_bundle_for_doc(doc_id)?
                 {
-                    return Ok(Some(bundle));
+                    match self.load_bundle_for_doc(doc_id) {
+                        Ok(Some(bundle)) => return Ok(Some(bundle)),
+                        Ok(None) => {}
+                        Err(_) => {
+                            self.quarantine_corrupt_path(&entry.path());
+                        }
+                    }
                 }
             }
         }

@@ -290,3 +290,66 @@ fn non_vekta_extension_is_rejected() {
     let err = save_vekta_file(&bad, doc, "0.1.0", None).expect_err("must require .vekta");
     assert!(matches!(err, StorageError::InvalidPath(_)));
 }
+
+#[test]
+fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery() {
+    let dir = TempDir::new().unwrap();
+    let rec_root = dir.path().join("recovery");
+    let store = RecoveryStore::new(rec_root.clone()).unwrap();
+
+    // Healthy document with unretired work
+    let mut healthy = EditorSession::new_untitled();
+    store
+        .write_snapshot(&healthy.to_recovery_snapshot(None, None))
+        .unwrap();
+    let page_id = healthy.document().active_page;
+    let m1 = healthy
+        .apply_transaction(Transaction::new(
+            healthy.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(healthy.document().id, &[m1.recovery_record])
+        .unwrap();
+
+    // Corrupt document set as active
+    let corrupt_doc = vekta_core::DocumentId::new();
+    let corrupt_dir = rec_root.join(corrupt_doc.to_string());
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    fs::write(corrupt_dir.join("snapshot.json"), "{not-valid-json").unwrap();
+    fs::write(
+        rec_root.join("active.json"),
+        format!(
+            "{{\"document_id\":\"{corrupt_doc}\",\"file_path\":null,\"updated_at_unix_ms\":0}}"
+        ),
+    )
+    .unwrap();
+
+    let bundle = store
+        .check_pending_recovery()
+        .expect("corrupt doc must be quarantined rather than failing scan")
+        .expect("healthy doc must still be recovered");
+    assert_eq!(bundle.document_id, healthy.document().id);
+
+    // Corrupt snapshot must remain preserved under a corrupt- prefixed directory for inspection
+    let quarantined = fs::read_dir(&rec_root).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with(&format!("corrupt-{corrupt_doc}-")))
+    });
+    assert!(
+        quarantined,
+        "corrupt directory should be quarantined, not deleted"
+    );
+}

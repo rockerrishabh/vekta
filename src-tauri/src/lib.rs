@@ -256,8 +256,12 @@ fn recovery_init_snapshot(
     state: State<'_, AppRuntimeState>,
     snapshot_json: String,
 ) -> Result<(), String> {
-    let snapshot: RecoverySnapshot =
+    let mut snapshot: RecoverySnapshot =
         serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    if let Some(ref fp) = snapshot.file_path {
+        let verified = verify_authorized_path(&state, Path::new(fp))?;
+        snapshot.file_path = Some(verified.to_string_lossy().into_owned());
+    }
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
     store.write_snapshot(&snapshot).map_err(|e| e.to_string())
