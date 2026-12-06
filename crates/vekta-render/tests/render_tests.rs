@@ -4,7 +4,6 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use vekta_core::{EditorCommand, EditorSession, NodeId, RgbaColor, Transaction};
 use vekta_render::{CpuRenderer, GpuRenderer, Viewport, compare_rgba_images};
-use vello::wgpu;
 
 fn noop_block_on<F: Future>(fut: F) -> F::Output {
     fn clone(_: *const ()) -> RawWaker {
@@ -134,7 +133,7 @@ fn gpu_and_cpu_renderers_match_within_tolerance_when_adapter_present() {
     let (_, _, cpu_rgba) =
         cpu.render_rgba(session.document(), session.selection(), None, &viewport);
 
-    let mut gpu = GpuRenderer::new(device, queue).expect("create GpuRenderer");
+    let mut gpu = GpuRenderer::new(device, queue);
     let (_, _, gpu_rgba) = gpu
         .render_to_rgba_blocking(session.document(), session.selection(), None, &viewport)
         .expect("render GPU");

@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Cursor;
 
 use tempfile::TempDir;
 use vekta_core::{
     CoreError, EditorCommand, EditorSession, Node, NodeId, RgbaColor, Transaction,
-    VEKTA_FORMAT_VERSION, VektaPackage, parse_recovery_journal, write_vekta_archive,
+    VEKTA_FORMAT_VERSION, VektaPackage, parse_recovery_journal, read_vekta_archive, sha256_hex,
+    write_vekta_archive,
 };
-use vekta_desktop_lib::storage::{RecoveryStore, StorageError, open_vekta_file, save_vekta_file};
+use vekta_desktop_lib::storage::{
+    RecoveryStore, StorageError, open_vekta_file, save_vekta_file, save_vekta_file_with_assets,
+};
 
 #[test]
 fn atomic_save_and_open_preserves_document_and_reopen_allows_continued_editing() {
@@ -351,5 +354,175 @@ fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery()
     assert!(
         quarantined,
         "corrupt directory should be quarantined, not deleted"
+    );
+}
+
+#[test]
+fn torn_multibyte_utf8_tail_preserves_prior_move_and_allows_subsequent_edits() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.document().active_page;
+    let rect_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 60.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+
+    // Baseline snapshot with created rectangle
+    store
+        .write_snapshot(&session.to_recovery_snapshot(None, None))
+        .unwrap();
+
+    // Complete move record written cleanly to journal
+    let move_mut = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move Rect",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 45.0,
+                dy: -15.0,
+            }],
+        ))
+        .unwrap();
+    let acked = store
+        .append_records(
+            session.document().id,
+            std::slice::from_ref(&move_mut.recovery_record),
+        )
+        .unwrap();
+    assert_eq!(acked, move_mut.recovery_record.resulting_revision);
+
+    // Construct a rename record with a 4-byte emoji and cut midway through the UTF-8 sequence
+    let mut crashed_session = session.clone();
+    let rename_mut = crashed_session
+        .apply_transaction(Transaction::new(
+            crashed_session.revision(),
+            "Rename Layer",
+            vec![EditorCommand::RenameNode {
+                node_id: rect_id,
+                name: "Layer 🎨".to_string(),
+            }],
+        ))
+        .unwrap();
+    let rename_json = serde_json::to_string(&rename_mut.recovery_record).unwrap();
+    let emoji_byte_idx = rename_json
+        .find('🎨')
+        .expect("serialized record contains emoji");
+    // Cut 2 bytes into the 4-byte emoji so trailing bytes are invalid UTF-8
+    let torn_tail_bytes = &rename_json.as_bytes()[..emoji_byte_idx + 2];
+
+    let jpath = dir
+        .path()
+        .join("recovery")
+        .join(session.document().id.to_string())
+        .join("journal.jsonl");
+    let mut raw_journal = fs::read(&jpath).unwrap();
+    raw_journal.extend_from_slice(torn_tail_bytes);
+    fs::write(&jpath, &raw_journal).unwrap();
+
+    // Recovery must succeed despite torn trailing UTF-8, preserving the completed move
+    let bundle = store
+        .check_pending_recovery()
+        .expect("recovery must tolerate torn UTF-8 final line")
+        .expect("move record must be recoverable");
+    let parsed_records = parse_recovery_journal(&bundle.journal_text).unwrap();
+    let mut recovered = EditorSession::from_recovery(bundle.snapshot, &parsed_records).unwrap();
+    let Node::Rect(rect) = recovered.document().nodes.get(&rect_id).unwrap() else {
+        panic!("expected rectangle");
+    };
+    assert_eq!((rect.x, rect.y), (55.0, 5.0));
+    assert_ne!(rect.name, "Layer 🎨");
+
+    // Subsequent edit after recovery must still sanitize & journal cleanly
+    let next_mut = recovered
+        .apply_transaction(Transaction::new(
+            recovered.revision(),
+            "Move After Recovery",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 10.0,
+                dy: 20.0,
+            }],
+        ))
+        .unwrap();
+    let acked2 = store
+        .append_records(recovered.document().id, &[next_mut.recovery_record])
+        .unwrap();
+    assert_eq!(acked2, recovered.revision());
+
+    let bundle2 = store.check_pending_recovery().unwrap().unwrap();
+    let parsed2 = parse_recovery_journal(&bundle2.journal_text).unwrap();
+    let recovered2 = EditorSession::from_recovery(bundle2.snapshot, &parsed2).unwrap();
+    let Node::Rect(rect2) = recovered2.document().nodes.get(&rect_id).unwrap() else {
+        panic!("expected rectangle");
+    };
+    assert_eq!((rect2.x, rect2.y), (65.0, 25.0));
+}
+
+#[test]
+fn open_and_save_preserves_embedded_assets() {
+    let dir = TempDir::new().unwrap();
+    let src_path = dir.path().join("with-asset.vekta");
+    let rec_store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let session = EditorSession::new_untitled();
+    let asset_bytes = b"\x89PNG\r\n\x1a\nFAKE_EMBEDDED_IMAGE_PAYLOAD".to_vec();
+    let digest = sha256_hex(&asset_bytes);
+    let mut initial_assets = BTreeMap::new();
+    initial_assets.insert(
+        digest.clone(),
+        ("image/png".to_string(), asset_bytes.clone()),
+    );
+
+    let pkg = VektaPackage::from_document(
+        session.document().clone(),
+        "0.1.0",
+        1_700_000_000_000,
+        1_700_000_000_000,
+        initial_assets,
+    );
+    let file = File::create(&src_path).unwrap();
+    write_vekta_archive(file, &pkg).unwrap();
+
+    let loaded = open_vekta_file(&src_path).unwrap();
+    assert_eq!(loaded.assets.len(), 1);
+    rec_store
+        .stage_assets(loaded.document.id, &loaded.assets)
+        .unwrap();
+    let staged = rec_store.load_staged_assets(loaded.document.id).unwrap();
+
+    save_vekta_file_with_assets(
+        &src_path,
+        loaded.document,
+        "0.1.0",
+        Some(loaded.created_at_unix_ms),
+        staged,
+    )
+    .unwrap();
+
+    let reopened_pkg = read_vekta_archive(File::open(&src_path).unwrap()).unwrap();
+    assert_eq!(reopened_pkg.assets.get(&digest), Some(&asset_bytes));
+    assert_eq!(
+        reopened_pkg
+            .manifest
+            .assets
+            .get(&digest)
+            .map(|a| a.mime_type.as_str()),
+        Some("image/png")
     );
 }

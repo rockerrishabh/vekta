@@ -351,24 +351,29 @@ pub struct ParsedRecoveryJournal {
     pub truncated_tail: bool,
 }
 
-/// Parses JSONL recovery journal lines, tolerating only an incomplete final record
-/// (e.g. a partial line written right before an unexpected termination).
-pub fn parse_recovery_journal_checked(content: &str) -> Result<ParsedRecoveryJournal, CoreError> {
-    let raw_lines: Vec<&str> = content.lines().collect();
+/// Parses JSONL recovery journal bytes, tolerating only an incomplete final record
+/// (including a partial UTF-8 sequence cut mid-character before an unexpected termination).
+pub fn parse_recovery_journal_bytes_checked(
+    bytes: &[u8],
+) -> Result<ParsedRecoveryJournal, CoreError> {
+    let raw_lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
     let mut records = Vec::with_capacity(raw_lines.len());
     let mut truncated_tail = false;
 
     for (idx, line) in raw_lines.iter().enumerate() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<RecoveryRecord>(trimmed) {
+        let parsed = std::str::from_utf8(trimmed)
+            .map_err(|e| format!("invalid UTF-8: {e}"))
+            .and_then(|s| serde_json::from_str::<RecoveryRecord>(s).map_err(|e| e.to_string()));
+        match parsed {
             Ok(rec) => records.push(rec),
             Err(err) => {
                 let is_last_non_empty = raw_lines[idx + 1..]
                     .iter()
-                    .all(|rest| rest.trim().is_empty());
+                    .all(|rest| rest.trim_ascii().is_empty());
                 if is_last_non_empty {
                     // Ignore an incomplete final record left by an interrupted write.
                     truncated_tail = true;
@@ -382,7 +387,7 @@ pub fn parse_recovery_journal_checked(content: &str) -> Result<ParsedRecoveryJou
         }
     }
 
-    if !content.is_empty() && !content.ends_with('\n') && !truncated_tail {
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") && !truncated_tail {
         // Complete JSON line without trailing newline: treat as needing newline normalization before append.
         truncated_tail = true;
     }
@@ -391,6 +396,12 @@ pub fn parse_recovery_journal_checked(content: &str) -> Result<ParsedRecoveryJou
         records,
         truncated_tail,
     })
+}
+
+/// Parses JSONL recovery journal lines, tolerating only an incomplete final record
+/// (e.g. a partial line written right before an unexpected termination).
+pub fn parse_recovery_journal_checked(content: &str) -> Result<ParsedRecoveryJournal, CoreError> {
+    parse_recovery_journal_bytes_checked(content.as_bytes())
 }
 
 /// Parses JSONL recovery journal lines, tolerating only an incomplete final record.
