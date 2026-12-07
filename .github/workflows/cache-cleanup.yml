@@ -1,0 +1,32 @@
+name: Cleanup PR Caches
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  cleanup:
+    name: Delete PR Caches
+    runs-on: windows-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete caches scoped to closed PR
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $ref = "refs/pull/$($env:PR_NUMBER)/merge"
+          $ids = gh cache list --repo $repo --ref $ref --json id -q '.[].id' 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $ids) {
+            Write-Host "No caches found for $ref."
+            exit 0
+          }
+          foreach ($id in $ids) {
+            if ($id.Trim()) {
+              Write-Host "Deleting cache $id for $ref..."
+              gh cache delete $id.Trim() --repo $repo
+            }
+          }
