@@ -271,6 +271,7 @@ pub struct VektaWasmEngine {
     tool: ActiveTool,
     default_fill: RgbaColor,
     gesture: GestureState,
+    inspector_preview: Option<Vec<EditorCommand>>,
     backend: RenderBackend,
     cpu_renderer: CpuRenderer,
     pending_journal: VecDeque<RecoveryRecord>,
@@ -311,6 +312,7 @@ impl VektaWasmEngine {
             tool: ActiveTool::Select,
             default_fill: RgbaColor::DEFAULT_RECT_FILL,
             gesture: GestureState::Idle,
+            inspector_preview: None,
             backend: RenderBackend::None,
             cpu_renderer: CpuRenderer::new(1, 1),
             pending_journal: VecDeque::new(),
@@ -410,6 +412,7 @@ impl VektaWasmEngine {
     pub fn switch_page(&mut self, page_id_str: &str) -> Result<(), JsValue> {
         let page_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
+        self.inspector_preview = None;
         self.session
             .switch_page(page_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -1549,6 +1552,7 @@ impl VektaWasmEngine {
             height,
             rotation_deg,
         );
+        self.inspector_preview = None;
         if commands.is_empty() {
             return Ok(false);
         }
@@ -1561,6 +1565,86 @@ impl VektaWasmEngine {
         self.sync_page_camera();
         self.render()?;
         Ok(true)
+    }
+
+    /// Sets a transient Inspector transform preview for `node_id` and re-renders the canvas
+    /// without mutating `Document`, `revision`, `undo_depth`, or `pending_journal`.
+    pub fn preview_inspector_transform(
+        &mut self,
+        node_id_str: &str,
+        x: Option<f64>,
+        y: Option<f64>,
+        width: Option<f64>,
+        height: Option<f64>,
+        rotation_deg: Option<f64>,
+    ) -> Result<bool, JsValue> {
+        let node_id: NodeId = serde_json::from_str(&format!("\"{node_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid node_id: {e}")))?;
+        let commands = build_inspector_transform_commands(
+            self.session.document(),
+            node_id,
+            x,
+            y,
+            width,
+            height,
+            rotation_deg,
+        );
+        if commands.is_empty() {
+            self.inspector_preview = None;
+            self.render()?;
+            return Ok(false);
+        }
+        self.inspector_preview = Some(commands);
+        self.render()?;
+        Ok(true)
+    }
+
+    /// Sets transient Inspector preview commands (e.g. `SetFill`, `ClearFill`, `ResizePage`)
+    /// from JSON and re-renders the canvas without touching history, revision, or recovery state.
+    pub fn preview_inspector_commands_json(
+        &mut self,
+        commands_json: &str,
+    ) -> Result<bool, JsValue> {
+        let commands: Vec<EditorCommand> = serde_json::from_str(commands_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid preview commands JSON: {e}")))?;
+        if commands.is_empty() {
+            self.inspector_preview = None;
+            self.render()?;
+            return Ok(false);
+        }
+        self.inspector_preview = Some(commands);
+        self.render()?;
+        Ok(true)
+    }
+
+    /// Clears any active transient Inspector preview and re-renders the committed document.
+    pub fn clear_inspector_preview(&mut self) -> Result<bool, JsValue> {
+        if self.inspector_preview.take().is_some() {
+            self.render()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Renders the current canvas scene (including any active transient Inspector preview) using the
+    /// CPU renderer and returns flat `[R, G, B, A, ...]` pixel bytes for deterministic verification.
+    pub fn render_cpu_rgba_snapshot(&mut self) -> Vec<u8> {
+        let (render_doc, overlays) = Self::build_render_inputs(
+            &self.session,
+            &self.gesture,
+            self.inspector_preview.as_deref(),
+            self.default_fill,
+            &self.viewport,
+        );
+        let (_, _, rgba) = self.cpu_renderer.render_rgba_with_overlays(
+            render_doc.as_ref(),
+            self.session.active_page(),
+            self.session.selection(),
+            &overlays,
+            &self.viewport,
+        );
+        rgba
     }
 
     pub fn start_ruler_guide(&mut self, axis: &str, css_x: f64, css_y: f64) -> Result<(), JsValue> {
@@ -1923,6 +2007,7 @@ impl VektaWasmEngine {
     pub fn toggle_select_node(&mut self, node_id: &str, shift: bool) -> Result<(), JsValue> {
         let id: NodeId = serde_json::from_str(&format!("\"{node_id}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid node_id: {e}")))?;
+        self.inspector_preview = None;
         if shift {
             let mut sel = self.session.selection().to_vec();
             if let Some(pos) = sel.iter().position(|&existing| existing == id) {
@@ -1938,8 +2023,10 @@ impl VektaWasmEngine {
     }
 
     pub fn cancel_gesture(&mut self) -> Result<bool, JsValue> {
-        let was_active = !matches!(self.gesture, GestureState::Idle);
+        let was_active =
+            !matches!(self.gesture, GestureState::Idle) || self.inspector_preview.is_some();
         self.gesture = GestureState::Idle;
+        self.inspector_preview = None;
         if was_active {
             self.render()?;
         }
@@ -1947,6 +2034,7 @@ impl VektaWasmEngine {
     }
 
     pub fn select_node(&mut self, node_id: Option<String>) -> Result<(), JsValue> {
+        self.inspector_preview = None;
         match node_id {
             Some(s) => {
                 let id: NodeId = serde_json::from_str(&format!("\"{s}\""))
@@ -1961,6 +2049,7 @@ impl VektaWasmEngine {
     pub fn apply_transaction_json(&mut self, tx_json: &str) -> Result<String, JsValue> {
         let tx: Transaction = serde_json::from_str(tx_json)
             .map_err(|e| JsValue::from_str(&format!("invalid transaction JSON: {e}")))?;
+        self.inspector_preview = None;
         let res = self
             .session
             .apply_transaction(tx)
@@ -1972,6 +2061,7 @@ impl VektaWasmEngine {
     }
 
     pub fn undo(&mut self) -> Result<String, JsValue> {
+        self.inspector_preview = None;
         let res = self
             .session
             .undo()
@@ -1983,6 +2073,7 @@ impl VektaWasmEngine {
     }
 
     pub fn redo(&mut self) -> Result<String, JsValue> {
+        self.inspector_preview = None;
         let res = self
             .session
             .redo()
@@ -2049,6 +2140,7 @@ impl VektaWasmEngine {
             .map_err(|e| JsValue::from_str(&format!("invalid document JSON: {e}")))?;
         self.session = EditorSession::from_document(doc, is_clean);
         self.gesture = GestureState::Idle;
+        self.inspector_preview = None;
         self.pending_journal.clear();
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
@@ -2063,6 +2155,7 @@ impl VektaWasmEngine {
         self.session = EditorSession::from_recovery(bundle.snapshot, &records)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.gesture = GestureState::Idle;
+        self.inspector_preview = None;
         self.pending_journal.clear();
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
@@ -2072,6 +2165,7 @@ impl VektaWasmEngine {
     pub fn new_untitled(&mut self) -> Result<(), JsValue> {
         self.session = EditorSession::new_untitled();
         self.gesture = GestureState::Idle;
+        self.inspector_preview = None;
         self.pending_journal.clear();
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
@@ -2082,6 +2176,7 @@ impl VektaWasmEngine {
         let (render_doc, overlays) = Self::build_render_inputs(
             &self.session,
             &self.gesture,
+            self.inspector_preview.as_deref(),
             self.default_fill,
             &self.viewport,
         );
@@ -2413,6 +2508,7 @@ impl VektaWasmEngine {
     fn build_render_inputs<'a>(
         session: &'a EditorSession,
         gesture: &GestureState,
+        inspector_preview: Option<&[EditorCommand]>,
         default_fill: RgbaColor,
         viewport: &Viewport,
     ) -> (std::borrow::Cow<'a, Document>, RenderOverlays) {
@@ -2436,7 +2532,15 @@ impl VektaWasmEngine {
 
         match gesture {
             GestureState::Idle | GestureState::Panning { .. } => {
-                (std::borrow::Cow::Borrowed(doc), overlays)
+                if let Some(commands) = inspector_preview
+                    && !commands.is_empty()
+                {
+                    let mut preview_doc = doc.clone();
+                    apply_preview_commands(&mut preview_doc, commands);
+                    (std::borrow::Cow::Owned(preview_doc), overlays)
+                } else {
+                    (std::borrow::Cow::Borrowed(doc), overlays)
+                }
             }
             GestureState::CreatingShape {
                 start_doc,

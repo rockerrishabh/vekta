@@ -506,6 +506,7 @@ export function EditorCanvas({
         <canvas
           key={canvasFlavor}
           ref={canvasRef}
+          aria-label="Editor canvas"
           tabIndex={-1}
           className="block h-full w-full touch-none outline-none"
           style={{ cursor: cursorStyle }}

@@ -722,43 +722,94 @@ pub fn build_rotate_nodes_commands(
     commands
 }
 
-/// Applies `Resize`/`Rotate` transforms directly onto a transient preview `Document` without
-/// touching revision or history.
+/// Applies transient Inspector/interaction preview commands (`SetNodeTransform`, `SetFill`,
+/// `ClearFill`, `ResizePage`) onto a transient preview `Document` without touching revision or history.
 pub fn apply_preview_commands(doc: &mut Document, commands: &[EditorCommand]) {
     for cmd in commands {
-        if let EditorCommand::SetNodeTransform {
-            node_id,
-            x,
-            y,
-            width,
-            height,
-            rotation_deg,
-        } = cmd
-        {
-            match doc.nodes.get_mut(node_id) {
-                Some(Node::Rect(r)) => {
-                    r.x = *x;
-                    r.y = *y;
-                    r.width = *width;
-                    r.height = *height;
-                    r.rotation_deg = normalize_angle_deg(*rotation_deg);
+        match cmd {
+            EditorCommand::SetNodeTransform {
+                node_id,
+                x,
+                y,
+                width,
+                height,
+                rotation_deg,
+            } => {
+                if ![*x, *y, *width, *height, *rotation_deg]
+                    .iter()
+                    .all(|v| v.is_finite())
+                    || *width < MIN_RECT_SIZE
+                    || *height < MIN_RECT_SIZE
+                {
+                    continue;
                 }
-                Some(Node::Frame(f)) => {
-                    f.x = *x;
-                    f.y = *y;
-                    f.width = *width;
-                    f.height = *height;
-                    f.rotation_deg = normalize_angle_deg(*rotation_deg);
+                match doc.nodes.get_mut(node_id) {
+                    Some(Node::Rect(r)) => {
+                        r.x = *x;
+                        r.y = *y;
+                        r.width = *width;
+                        r.height = *height;
+                        r.rotation_deg = normalize_angle_deg(*rotation_deg);
+                    }
+                    Some(Node::Frame(f)) => {
+                        f.x = *x;
+                        f.y = *y;
+                        f.width = *width;
+                        f.height = *height;
+                        f.rotation_deg = normalize_angle_deg(*rotation_deg);
+                    }
+                    Some(Node::Group(g)) => {
+                        g.x = *x;
+                        g.y = *y;
+                        g.width = *width;
+                        g.height = *height;
+                        g.rotation_deg = normalize_angle_deg(*rotation_deg);
+                    }
+                    _ => {}
                 }
-                Some(Node::Group(g)) => {
-                    g.x = *x;
-                    g.y = *y;
-                    g.width = *width;
-                    g.height = *height;
-                    g.rotation_deg = normalize_angle_deg(*rotation_deg);
-                }
-                _ => {}
             }
+            EditorCommand::SetFill { node_ids, fill } => {
+                for &node_id in node_ids {
+                    let is_page = matches!(doc.nodes.get(&node_id), Some(Node::Page(_)));
+                    if !is_page && doc.is_effectively_locked(node_id) {
+                        continue;
+                    }
+                    match doc.nodes.get_mut(&node_id) {
+                        Some(Node::Rect(rect)) => rect.fill = *fill,
+                        Some(Node::Frame(frame)) => frame.fill = Some(*fill),
+                        Some(Node::Page(page)) => page.background = *fill,
+                        Some(Node::Group(_)) | None => {}
+                    }
+                }
+            }
+            EditorCommand::ClearFill { node_ids } => {
+                for &node_id in node_ids {
+                    if doc.is_effectively_locked(node_id) {
+                        continue;
+                    }
+                    if let Some(Node::Frame(frame)) = doc.nodes.get_mut(&node_id) {
+                        frame.fill = None;
+                    }
+                }
+            }
+            EditorCommand::ResizePage {
+                page_id,
+                width,
+                height,
+            } => {
+                if !width.is_finite()
+                    || !height.is_finite()
+                    || *width < MIN_RECT_SIZE
+                    || *height < MIN_RECT_SIZE
+                {
+                    continue;
+                }
+                if let Some(Node::Page(page)) = doc.nodes.get_mut(page_id) {
+                    page.width = *width;
+                    page.height = *height;
+                }
+            }
+            _ => {}
         }
     }
 }

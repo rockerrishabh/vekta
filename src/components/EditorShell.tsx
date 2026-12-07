@@ -61,11 +61,19 @@ type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
 const RECOVERY_COMPACTION_TX_INTERVAL = 25;
 const FILE_AUTOSAVE_IDLE_MS = 5000;
 
+function resolveInitialRendererPreference(): RendererPreference {
+  if (typeof window === "undefined") return "auto";
+  const param = new URLSearchParams(window.location.search).get("renderer")?.trim().toLowerCase();
+  return param === "cpu" ? "cpu" : "auto";
+}
+
 export function EditorShell() {
   const [engine, setEngine] = useState<VektaWasmEngine | null>(null);
   const [view, setView] = useState<EditorViewState | null>(null);
   const [tool, setTool] = useState<CanvasTool>("select");
-  const [renderPref, setRenderPref] = useState<RendererPreference>("auto");
+  const [renderPref, setRenderPref] = useState<RendererPreference>(
+    resolveInitialRendererPreference,
+  );
   const [activeBackend, setActiveBackend] = useState<ActiveBackend>("initializing");
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
@@ -874,6 +882,37 @@ export function EditorShell() {
     }
   };
 
+  const handlePreviewInspectorTransform = (nodeId: string, patch: InspectorTransformPatch) => {
+    try {
+      engine.preview_inspector_transform(
+        nodeId,
+        patch.x,
+        patch.y,
+        patch.width,
+        patch.height,
+        patch.rotationDeg,
+      );
+    } catch {
+      // Transient preview ignores incomplete edits cleanly
+    }
+  };
+
+  const handlePreviewInspectorCommands = (commands: EditorCommand[]) => {
+    try {
+      engine.preview_inspector_commands_json(JSON.stringify(commands));
+    } catch {
+      // Transient preview ignores incomplete edits cleanly
+    }
+  };
+
+  const handleClearInspectorPreview = () => {
+    try {
+      engine.clear_inspector_preview();
+    } catch {
+      // Ignore cleanup errors if engine is reinitializing
+    }
+  };
+
   return (
     <TooltipProvider delayDuration={300}>
       <div className="flex h-screen w-screen flex-col bg-background text-foreground">
@@ -1189,11 +1228,18 @@ export function EditorShell() {
             view={view}
             commitPendingRef={commitInspectorRef}
             onTransformNode={handleInspectorTransform}
+            onPreviewTransformNode={handlePreviewInspectorTransform}
             onSetFill={(nodeIds, fill) => {
               runCommands("Change Fill", [{ type: "set_fill", node_ids: nodeIds, fill }]);
             }}
+            onPreviewSetFill={(nodeIds, fill) => {
+              handlePreviewInspectorCommands([{ type: "set_fill", node_ids: nodeIds, fill }]);
+            }}
             onClearFill={(nodeIds) => {
               runCommands("Clear Fill", [{ type: "clear_fill", node_ids: nodeIds }]);
+            }}
+            onPreviewClearFill={(nodeIds) => {
+              handlePreviewInspectorCommands([{ type: "clear_fill", node_ids: nodeIds }]);
             }}
             onSetFrameClip={(nodeId, clipContent) => {
               runCommands("Toggle Clip Content", [
@@ -1209,6 +1255,12 @@ export function EditorShell() {
             onResizePage={(pageId, width, height) => {
               runCommands("Resize Page", [{ type: "resize_page", page_id: pageId, width, height }]);
             }}
+            onPreviewResizePage={(pageId, width, height) => {
+              handlePreviewInspectorCommands([
+                { type: "resize_page", page_id: pageId, width, height },
+              ]);
+            }}
+            onClearPreview={handleClearInspectorPreview}
             onDeleteNodes={(nodeIds) => {
               runCommands("Delete Selection", [{ type: "delete_nodes", node_ids: nodeIds }]);
             }}

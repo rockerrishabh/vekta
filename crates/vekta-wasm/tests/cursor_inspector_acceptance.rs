@@ -175,3 +175,95 @@ fn cursor_color_syncs_with_surface_handles_and_space_pan_without_moving() {
         serde_json::from_str(&engine.canvas_cursor_json(rz_x, rz_y).unwrap()).unwrap();
     assert_eq!(rot_cur["kind"], "rotate");
 }
+
+#[test]
+fn inspector_live_preview_updates_rendered_pixels_without_touching_history_or_journal() {
+    let mut engine = VektaWasmEngine::new();
+    engine.resize(800.0, 600.0, 1.0).unwrap();
+    engine.zoom_100().unwrap();
+
+    let view0: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    let page_id: NodeId = serde_json::from_value(view0["active_page_id"].clone()).unwrap();
+    let rect_id = NodeId::new();
+
+    let tx = Transaction::new(
+        0,
+        "Create Preview Target",
+        vec![EditorCommand::CreateRectangle {
+            id: rect_id,
+            page_id,
+            name: Some("Preview Box".into()),
+            x: 100.0,
+            y: 100.0,
+            width: 80.0,
+            height: 80.0,
+            fill: RgbaColor::rgb(220, 40, 40),
+        }],
+    );
+    engine
+        .apply_transaction_json(&serde_json::to_string(&tx).unwrap())
+        .unwrap();
+    engine.select_node(Some(rect_id.to_string())).unwrap();
+
+    let base_view: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    let base_rev = base_view["revision"].as_u64().unwrap();
+    let base_undo_label = base_view["undo_label"].as_str().map(str::to_owned);
+    let base_dirty = base_view["dirty"].as_bool().unwrap();
+    let base_journal = engine.pending_journal_count();
+    let base_doc_json = engine.export_document_json().unwrap();
+    let baseline_rgba = engine.render_cpu_rgba_snapshot();
+
+    let cam: serde_json::Value =
+        serde_json::from_str(&engine.camera_state_json().unwrap()).unwrap();
+    let (sample_x, sample_y) = doc_to_css(&cam, 240.0, 140.0);
+    let px_idx = ((sample_y.round() as usize) * 800 + (sample_x.round() as usize)) * 4;
+    let base_pixel = &baseline_rgba[px_idx..px_idx + 4];
+    // (240, 140) is initially white page background outside the (100..180) rect.
+    assert_eq!(base_pixel, &[255, 255, 255, 255]);
+
+    // Live-preview expanding width from 80 -> 200 so (240, 140) becomes covered by red rect.
+    assert!(
+        engine
+            .preview_inspector_transform(&rect_id.to_string(), None, None, Some(200.0), None, None,)
+            .unwrap()
+    );
+    let preview_width_rgba = engine.render_cpu_rgba_snapshot();
+    assert_eq!(&preview_width_rgba[px_idx..px_idx + 4], &[220, 40, 40, 255]);
+
+    // Zero side-effects on committed state, revision, undo stack, dirty flag, or recovery journal.
+    let mid_view: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    assert_eq!(mid_view["revision"].as_u64().unwrap(), base_rev);
+    assert_eq!(
+        mid_view["undo_label"].as_str().map(str::to_owned),
+        base_undo_label
+    );
+    assert_eq!(mid_view["dirty"].as_bool().unwrap(), base_dirty);
+    assert_eq!(engine.pending_journal_count(), base_journal);
+    assert_eq!(engine.export_document_json().unwrap(), base_doc_json);
+
+    // Live-preview fill color change via command JSON at committed center (140, 140).
+    let (center_x, center_y) = doc_to_css(&cam, 140.0, 140.0);
+    let center_idx = ((center_y.round() as usize) * 800 + (center_x.round() as usize)) * 4;
+    let fill_preview = vec![EditorCommand::SetFill {
+        node_ids: vec![rect_id],
+        fill: RgbaColor::rgb(20, 180, 90),
+    }];
+    assert!(
+        engine
+            .preview_inspector_commands_json(&serde_json::to_string(&fill_preview).unwrap())
+            .unwrap()
+    );
+    let preview_fill_rgba = engine.render_cpu_rgba_snapshot();
+    assert_eq!(
+        &preview_fill_rgba[center_idx..center_idx + 4],
+        &[20, 180, 90, 255]
+    );
+    assert_eq!(engine.pending_journal_count(), base_journal);
+
+    // Cancelling (e.g. Escape) restores exact committed pixel buffer cleanly.
+    assert!(engine.clear_inspector_preview().unwrap());
+    assert_eq!(engine.render_cpu_rgba_snapshot(), baseline_rgba);
+}
