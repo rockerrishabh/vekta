@@ -20,7 +20,10 @@ pub use model::{
     CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis,
     Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
 };
-pub use ops::{AlignOption, DistributeAxis, SnapGuideLine, SnapOutcome};
+pub use ops::{
+    AlignOption, DistributeAxis, SnapGuideLine, SnapOutcome, build_group_selection_commands,
+    build_ungroup_selection_commands,
+};
 pub use session::{
     CommittedMutation, EditorSession, EditorViewState, LayerItemView, PageSummaryView,
     SelectedNodeView, SelectedRectView,

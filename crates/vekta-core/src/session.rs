@@ -49,12 +49,18 @@ pub struct EditorViewState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerItemView {
     pub id: NodeId,
+    pub parent_id: NodeId,
+    pub index_in_parent: usize,
     pub name: String,
     pub kind: String,
     pub depth: usize,
+    pub has_children: bool,
+    pub child_count: usize,
     pub selected: bool,
     pub visible: bool,
+    pub effectively_visible: bool,
     pub locked: bool,
+    pub effectively_locked: bool,
     pub fill: Option<RgbaColor>,
 }
 
@@ -574,7 +580,7 @@ impl EditorSession {
         };
 
         let mut layers = Vec::new();
-        self.collect_layer_views(children, 0, &mut layers);
+        self.collect_layer_views(self.active_page, children, 0, true, false, &mut layers);
 
         let selected_rect = self.selection.first().and_then(|id| {
             if let Some(Node::Rect(rect)) = self.document.nodes.get(id) {
@@ -694,47 +700,75 @@ impl EditorSession {
             .insert(self.active_page, self.editing_scope);
     }
 
-    fn collect_layer_views(&self, children: &[NodeId], depth: usize, out: &mut Vec<LayerItemView>) {
-        for &child_id in children.iter().rev() {
+    fn collect_layer_views(
+        &self,
+        parent_id: NodeId,
+        children: &[NodeId],
+        depth: usize,
+        parent_visible: bool,
+        parent_locked: bool,
+        out: &mut Vec<LayerItemView>,
+    ) {
+        for (idx, &child_id) in children.iter().enumerate().rev() {
             let Some(node) = self.document.nodes.get(&child_id) else {
                 continue;
             };
+            let eff_vis = parent_visible && node.is_visible();
+            let eff_lock = parent_locked || node.is_locked();
             match node {
                 Node::Rect(r) => out.push(LayerItemView {
                     id: r.id,
+                    parent_id,
+                    index_in_parent: idx,
                     name: r.name.clone(),
                     kind: "rectangle".to_string(),
                     depth,
+                    has_children: false,
+                    child_count: 0,
                     selected: self.selection.contains(&r.id),
                     visible: r.visible,
+                    effectively_visible: eff_vis,
                     locked: r.locked,
+                    effectively_locked: eff_lock,
                     fill: Some(r.fill),
                 }),
                 Node::Frame(f) => {
                     out.push(LayerItemView {
                         id: f.id,
+                        parent_id,
+                        index_in_parent: idx,
                         name: f.name.clone(),
                         kind: "frame".to_string(),
                         depth,
+                        has_children: !f.children.is_empty(),
+                        child_count: f.children.len(),
                         selected: self.selection.contains(&f.id),
                         visible: f.visible,
+                        effectively_visible: eff_vis,
                         locked: f.locked,
+                        effectively_locked: eff_lock,
                         fill: f.fill,
                     });
-                    self.collect_layer_views(&f.children, depth + 1, out);
+                    self.collect_layer_views(f.id, &f.children, depth + 1, eff_vis, eff_lock, out);
                 }
                 Node::Group(g) => {
                     out.push(LayerItemView {
                         id: g.id,
+                        parent_id,
+                        index_in_parent: idx,
                         name: g.name.clone(),
                         kind: "group".to_string(),
                         depth,
+                        has_children: !g.children.is_empty(),
+                        child_count: g.children.len(),
                         selected: self.selection.contains(&g.id),
                         visible: g.visible,
+                        effectively_visible: eff_vis,
                         locked: g.locked,
+                        effectively_locked: eff_lock,
                         fill: None,
                     });
-                    self.collect_layer_views(&g.children, depth + 1, out);
+                    self.collect_layer_views(g.id, &g.children, depth + 1, eff_vis, eff_lock, out);
                 }
                 Node::Page(_) => {}
             }

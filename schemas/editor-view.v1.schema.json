@@ -162,10 +162,21 @@
       "description": "Layer tree item derived from Rust scene state.",
       "type": "object",
       "properties": {
+        "child_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
         "depth": {
           "type": "integer",
           "format": "uint",
           "minimum": 0
+        },
+        "effectively_locked": {
+          "type": "boolean"
+        },
+        "effectively_visible": {
+          "type": "boolean"
         },
         "fill": {
           "anyOf": [
@@ -177,8 +188,16 @@
             }
           ]
         },
+        "has_children": {
+          "type": "boolean"
+        },
         "id": {
           "$ref": "#/$defs/NodeId"
+        },
+        "index_in_parent": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
         },
         "kind": {
           "type": "string"
@@ -189,6 +208,9 @@
         "name": {
           "type": "string"
         },
+        "parent_id": {
+          "$ref": "#/$defs/NodeId"
+        },
         "selected": {
           "type": "boolean"
         },
@@ -198,12 +220,18 @@
       },
       "required": [
         "id",
+        "parent_id",
+        "index_in_parent",
         "name",
         "kind",
         "depth",
+        "has_children",
+        "child_count",
         "selected",
         "visible",
-        "locked"
+        "effectively_visible",
+        "locked",
+        "effectively_locked"
       ]
     },
     "NodeId": {

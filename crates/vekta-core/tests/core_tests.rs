@@ -1441,3 +1441,93 @@ fn drag_snap_zoom_thresholds_locked_visible_hidden_and_group_resize() {
     session.undo().unwrap();
     assert!((session.document().node_pose(g_child1).unwrap().width - 50.0).abs() < 1e-6);
 }
+
+#[test]
+fn page_reorder_and_layer_tree_view_metadata() {
+    let mut session = EditorSession::new_untitled();
+    let p1 = session.active_page();
+    let p2 = NodeId::new();
+    let p3 = NodeId::new();
+    let frame_id = NodeId::new();
+    let child_id = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Pages & Hierarchy",
+            vec![
+                EditorCommand::CreatePage {
+                    id: p2,
+                    name: Some("P2".into()),
+                    width: 800.0,
+                    height: 600.0,
+                    background: RgbaColor::WHITE,
+                },
+                EditorCommand::CreatePage {
+                    id: p3,
+                    name: Some("P3".into()),
+                    width: 800.0,
+                    height: 600.0,
+                    background: RgbaColor::WHITE,
+                },
+                EditorCommand::CreateFrame {
+                    id: frame_id,
+                    parent_id: p1,
+                    name: Some("Container".into()),
+                    x: 10.0,
+                    y: 20.0,
+                    width: 200.0,
+                    height: 150.0,
+                    rotation_deg: 0.0,
+                    fill: Some(RgbaColor::WHITE),
+                    clip_content: true,
+                },
+                EditorCommand::CreateRectangle {
+                    id: child_id,
+                    page_id: frame_id,
+                    name: Some("Inner".into()),
+                    x: 15.0,
+                    y: 20.0,
+                    width: 50.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::SetLocked {
+                    node_id: frame_id,
+                    locked: true,
+                },
+            ],
+        ))
+        .unwrap();
+
+    // Verify Layers panel tree metadata includes parent_id, index_in_parent, effective lock inheritance
+    let view0 = session.view_state();
+    assert_eq!(view0.layers.len(), 2);
+    assert_eq!(view0.layers[0].id, frame_id);
+    assert_eq!(view0.layers[0].parent_id, p1);
+    assert_eq!(view0.layers[0].index_in_parent, 0);
+    assert!(view0.layers[0].has_children);
+    assert!(view0.layers[0].effectively_locked);
+    assert_eq!(view0.layers[1].id, child_id);
+    assert_eq!(view0.layers[1].parent_id, frame_id);
+    assert_eq!(view0.layers[1].depth, 1);
+    assert!(!view0.layers[1].locked);
+    assert!(view0.layers[1].effectively_locked);
+
+    // Reorder P3 to index 0 -> [p3, p1, p2], undo -> [p1, p2, p3]
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Reorder P3 First",
+            vec![EditorCommand::ReorderPage {
+                page_id: p3,
+                new_index: 0,
+            }],
+        ))
+        .unwrap();
+    assert_eq!(session.document().pages, vec![p3, p1, p2]);
+    session.undo().unwrap();
+    assert_eq!(session.document().pages, vec![p1, p2, p3]);
+    session.redo().unwrap();
+    assert_eq!(session.document().pages, vec![p3, p1, p2]);
+}

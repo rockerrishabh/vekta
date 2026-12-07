@@ -2,11 +2,14 @@ use std::collections::{HashMap, VecDeque};
 
 use kurbo::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vekta_core::math::{NodePose, transformed_aabb, world_delta_to_local};
+use vekta_core::math::{
+    NodePose, local_affine, recover_local_pose, transformed_aabb, world_delta_to_local,
+};
 use vekta_core::ops::{
     AlignOption, DistributeAxis, SnapGuideLine, apply_preview_commands, build_align_commands,
-    build_distribute_commands, build_resize_multi_commands, build_resize_node_commands,
-    build_rotate_nodes_commands, movable_selected_roots, snap_drag_delta, solve_single_obb_resize,
+    build_distribute_commands, build_group_selection_commands, build_resize_multi_commands,
+    build_resize_node_commands, build_rotate_nodes_commands, build_ungroup_selection_commands,
+    movable_selected_roots, snap_drag_delta, solve_single_obb_resize,
 };
 use vekta_core::{
     Document, EditorCommand, EditorSession, GuideAxis, Node, NodeId, RecoveryRecord,
@@ -26,6 +29,7 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 enum ActiveTool {
     Select,
     Rectangle,
+    Frame,
 }
 
 #[derive(Debug, Clone)]
@@ -34,9 +38,10 @@ enum GestureState {
     Panning {
         last_css: Point,
     },
-    CreatingRect {
+    CreatingShape {
         start_doc: Point,
         current_doc: Point,
+        is_frame: bool,
     },
     Marquee {
         start_doc: Point,
@@ -477,6 +482,7 @@ impl VektaWasmEngine {
     pub fn set_tool(&mut self, tool: &str) {
         self.tool = match tool {
             "rectangle" => ActiveTool::Rectangle,
+            "frame" => ActiveTool::Frame,
             _ => ActiveTool::Select,
         };
         self.gesture = GestureState::Idle;
@@ -529,9 +535,18 @@ impl VektaWasmEngine {
 
         match self.tool {
             ActiveTool::Rectangle => {
-                self.gesture = GestureState::CreatingRect {
+                self.gesture = GestureState::CreatingShape {
                     start_doc: doc_pt,
                     current_doc: doc_pt,
+                    is_frame: false,
+                };
+                cursor = "crosshair";
+            }
+            ActiveTool::Frame => {
+                self.gesture = GestureState::CreatingShape {
+                    start_doc: doc_pt,
+                    current_doc: doc_pt,
+                    is_frame: true,
                 };
                 cursor = "crosshair";
             }
@@ -762,7 +777,7 @@ impl VektaWasmEngine {
                 self.render()?;
                 Ok(true)
             }
-            GestureState::CreatingRect { current_doc, .. } => {
+            GestureState::CreatingShape { current_doc, .. } => {
                 *current_doc = doc_pt;
                 self.render()?;
                 Ok(true)
@@ -960,12 +975,25 @@ impl VektaWasmEngine {
             GestureState::Panning { .. } => {
                 camera_changed = true;
             }
-            GestureState::CreatingRect { start_doc, .. } => {
+            GestureState::CreatingShape {
+                start_doc,
+                is_frame,
+                ..
+            } => {
                 let raw_w = (doc_pt.x - start_doc.x).abs();
                 let raw_h = (doc_pt.y - start_doc.y).abs();
-                let (x, y, width, height) = if raw_w < 4.0 && raw_h < 4.0 {
-                    // Single click places a crisp 160x100 default rectangle centered at pointer
-                    (start_doc.x - 80.0, start_doc.y - 50.0, 160.0, 100.0)
+                let (default_w, default_h) = if is_frame {
+                    (320.0, 240.0)
+                } else {
+                    (160.0, 100.0)
+                };
+                let (wx, wy, width, height) = if raw_w < 4.0 && raw_h < 4.0 {
+                    (
+                        start_doc.x - default_w * 0.5,
+                        start_doc.y - default_h * 0.5,
+                        default_w,
+                        default_h,
+                    )
                 } else {
                     (
                         start_doc.x.min(doc_pt.x),
@@ -976,26 +1004,74 @@ impl VektaWasmEngine {
                 };
 
                 let page_id = self.session.active_page();
-                let tx = Transaction::new(
-                    self.session.revision(),
-                    "Create Rectangle",
-                    vec![EditorCommand::CreateRectangle {
-                        id: NodeId::new(),
-                        page_id,
+                let scope_id = self.session.editing_scope();
+                let parent_id = if !self.session.document().is_effectively_locked(scope_id) {
+                    scope_id
+                } else {
+                    page_id
+                };
+                let parent_world = self
+                    .session
+                    .document()
+                    .world_transform(parent_id)
+                    .unwrap_or(Affine::IDENTITY);
+                let (lx, ly, lrot) = recover_local_pose(
+                    parent_world.inverse() * local_affine(wx, wy, width, height, 0.0),
+                    width,
+                    height,
+                );
+                let new_id = NodeId::new();
+                let mut commands = if is_frame {
+                    vec![EditorCommand::CreateFrame {
+                        id: new_id,
+                        parent_id,
                         name: None,
-                        x,
-                        y,
+                        x: lx,
+                        y: ly,
+                        width,
+                        height,
+                        rotation_deg: lrot,
+                        fill: Some(RgbaColor::WHITE),
+                        clip_content: true,
+                    }]
+                } else {
+                    let mut cmds = vec![EditorCommand::CreateRectangle {
+                        id: new_id,
+                        page_id: parent_id,
+                        name: None,
+                        x: lx,
+                        y: ly,
                         width,
                         height,
                         fill: self.default_fill,
-                    }],
+                    }];
+                    if lrot.abs() > 1e-6 {
+                        cmds.push(EditorCommand::SetNodeTransform {
+                            node_id: new_id,
+                            x: lx,
+                            y: ly,
+                            width,
+                            height,
+                            rotation_deg: lrot,
+                        });
+                    }
+                    cmds
+                };
+                let label = if is_frame {
+                    "Create Frame"
+                } else {
+                    "Create Rectangle"
+                };
+                let tx = Transaction::new(
+                    self.session.revision(),
+                    label,
+                    std::mem::take(&mut commands),
                 );
                 let res = self
                     .session
                     .apply_transaction(tx)
                     .map_err(|e| JsValue::from_str(&e.to_string()))?;
                 self.pending_journal.push_back(res.recovery_record);
-                // Switch back to Select after creating a shape (standard vector tool behavior)
                 self.tool = ActiveTool::Select;
                 committed = true;
                 view_changed = true;
@@ -1259,6 +1335,7 @@ impl VektaWasmEngine {
         let active_tool = match self.tool {
             ActiveTool::Select => "select",
             ActiveTool::Rectangle => "rectangle",
+            ActiveTool::Frame => "frame",
         };
         self.render()?;
         serde_json::to_string(&PointerUpResult {
@@ -1275,7 +1352,7 @@ impl VektaWasmEngine {
         if self.space_pan {
             return "grab".to_string();
         }
-        if self.tool == ActiveTool::Rectangle {
+        if matches!(self.tool, ActiveTool::Rectangle | ActiveTool::Frame) {
             return "crosshair".to_string();
         }
         let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
@@ -1415,6 +1492,137 @@ impl VektaWasmEngine {
         self.sync_page_camera();
         self.render()?;
         Ok(true)
+    }
+
+    pub fn group_selection(&mut self) -> Result<bool, JsValue> {
+        let (commands, _) = build_group_selection_commands(
+            self.session.document(),
+            self.session.active_page(),
+            self.session.selection(),
+        );
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        let tx = Transaction::new(self.session.revision(), "Group", commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
+    }
+
+    pub fn ungroup_selection(&mut self) -> Result<bool, JsValue> {
+        let (commands, released_children) = build_ungroup_selection_commands(
+            self.session.document(),
+            self.session.active_page(),
+            self.session.selection(),
+        );
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        let tx = Transaction::new(self.session.revision(), "Ungroup", commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if !released_children.is_empty() {
+            self.session.set_selection(released_children);
+        }
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
+    }
+
+    pub fn create_page(&mut self, name: Option<String>) -> Result<String, JsValue> {
+        let page_id = NodeId::new();
+        let tx = Transaction::new(
+            self.session.revision(),
+            "Create Page",
+            vec![EditorCommand::CreatePage {
+                id: page_id,
+                name,
+                width: Document::DEFAULT_PAGE_WIDTH,
+                height: Document::DEFAULT_PAGE_HEIGHT,
+                background: RgbaColor::WHITE,
+            }],
+        );
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.session
+            .switch_page(page_id)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.sync_page_camera();
+        self.render()?;
+        Ok(page_id.to_string())
+    }
+
+    pub fn delete_page(&mut self, page_id_str: &str) -> Result<(), JsValue> {
+        let page_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
+        let tx = Transaction::new(
+            self.session.revision(),
+            "Delete Page",
+            vec![EditorCommand::DeletePage { page_id }],
+        );
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()
+    }
+
+    pub fn reorder_page(&mut self, page_id_str: &str, new_index: usize) -> Result<(), JsValue> {
+        let page_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
+        let tx = Transaction::new(
+            self.session.revision(),
+            "Reorder Page",
+            vec![EditorCommand::ReorderPage { page_id, new_index }],
+        );
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()
+    }
+
+    pub fn reparent_nodes(
+        &mut self,
+        node_ids_json: &str,
+        new_parent_id_str: &str,
+        index: Option<usize>,
+    ) -> Result<(), JsValue> {
+        let node_ids: Vec<NodeId> = serde_json::from_str(node_ids_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid node_ids: {e}")))?;
+        let new_parent_id: NodeId = serde_json::from_str(&format!("\"{new_parent_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid new_parent_id: {e}")))?;
+        let tx = Transaction::new(
+            self.session.revision(),
+            "Reorder / Reparent Layer",
+            vec![EditorCommand::ReparentNodes {
+                node_ids,
+                new_parent_id,
+                index,
+            }],
+        );
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()
     }
 
     pub fn toggle_select_node(&mut self, node_id: &str, shift: bool) -> Result<(), JsValue> {
@@ -1932,9 +2140,10 @@ impl VektaWasmEngine {
             GestureState::Idle | GestureState::Panning { .. } => {
                 (std::borrow::Cow::Borrowed(doc), overlays)
             }
-            GestureState::CreatingRect {
+            GestureState::CreatingShape {
                 start_doc,
                 current_doc,
+                is_frame,
             } => {
                 let x = start_doc.x.min(current_doc.x);
                 let y = start_doc.y.min(current_doc.y);
@@ -1945,7 +2154,11 @@ impl VektaWasmEngine {
                     y,
                     width,
                     height,
-                    fill: default_fill,
+                    fill: if *is_frame {
+                        RgbaColor::WHITE
+                    } else {
+                        default_fill
+                    },
                 });
                 (std::borrow::Cow::Borrowed(doc), overlays)
             }

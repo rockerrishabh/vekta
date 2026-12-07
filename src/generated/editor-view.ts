@@ -54,12 +54,18 @@ export interface Guide {
  * Layer tree item derived from Rust scene state.
  */
 export interface LayerItemView {
+  child_count: number;
   depth: number;
+  effectively_locked: boolean;
+  effectively_visible: boolean;
   fill?: RgbaColor | null;
+  has_children: boolean;
   id: NodeId;
+  index_in_parent: number;
   kind: string;
   locked: boolean;
   name: string;
+  parent_id: NodeId;
   selected: boolean;
   visible: boolean;
   [k: string]: unknown;

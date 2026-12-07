@@ -116,6 +116,12 @@ export type EditorCommand =
       [k: string]: unknown;
     }
   | {
+      new_index: number;
+      page_id: NodeId;
+      type: "reorder_page";
+      [k: string]: unknown;
+    }
+  | {
       node_ids: NodeId[];
       type: "delete_nodes";
       [k: string]: unknown;

@@ -131,6 +131,8 @@ pub enum EditorCommand {
     },
     /// Deletes a page from the document (fails with `CannotDeleteLastPage` if only 1 page remains).
     DeletePage { page_id: NodeId },
+    /// Reorders a page to `new_index` in `Document.pages`.
+    ReorderPage { page_id: NodeId, new_index: usize },
     /// Deletes one or more child nodes (and their subtrees) from their parents.
     DeleteNodes { node_ids: Vec<NodeId> },
     /// Renames an existing node.
@@ -176,6 +178,7 @@ pub(crate) enum InverseAction {
     ReplaceNode { node: Node },
     DeletePage { page_id: NodeId },
     RestorePage { index: usize, page: PageNode },
+    RestorePageOrder { pages: Vec<NodeId> },
 }
 
 /// Validates and applies `tx` atomically to a cloned copy of `doc`, returning
@@ -905,6 +908,22 @@ pub(crate) fn apply_transaction_atomic(
                 inverse.push(InverseAction::RestorePage { index, page });
                 deleted_nodes.push(*page_id);
             }
+            EditorCommand::ReorderPage { page_id, new_index } => {
+                let Some(cur_idx) = next.pages.iter().position(|id| id == page_id) else {
+                    return match next.nodes.get(page_id) {
+                        Some(_) => Err(CoreError::NotAPage(*page_id)),
+                        None => Err(CoreError::NodeNotFound(*page_id)),
+                    };
+                };
+                let prev_pages = next.pages.clone();
+                let id = next.pages.remove(cur_idx);
+                let target_idx = (*new_index).min(next.pages.len());
+                next.pages.insert(target_idx, id);
+                inverse.push(InverseAction::RestorePageOrder { pages: prev_pages });
+                if !modified_nodes.contains(page_id) {
+                    modified_nodes.push(*page_id);
+                }
+            }
             EditorCommand::DeleteNodes { node_ids } => {
                 let roots = dedup_selected_roots(&next, node_ids);
                 let mut parents_to_refit = Vec::new();
@@ -1104,6 +1123,9 @@ pub(crate) fn apply_inverse_actions(
                     next.pages.insert(insert_at, page.id);
                 }
                 next.nodes.insert(page.id, Node::Page(page.clone()));
+            }
+            InverseAction::RestorePageOrder { pages } => {
+                next.pages = pages.clone();
             }
         }
     }
