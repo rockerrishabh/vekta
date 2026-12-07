@@ -5,6 +5,17 @@ All notable changes to Vekta will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.3] - 2026-12-08
+
+### Fixes & Improvements
+
+- **Real-Time Inspector Live Preview**:
+  - Extended `apply_preview_commands` in `vekta-core` (`SetNodeTransform`, `SetFill`, `ClearFill`, `ResizePage`) and added transient `inspector_preview` state on `VektaWasmEngine` so editing `X`, `Y`, `W`, `H`, `Rotation`, `Fill`, `Page width`/`height`, or `Background` updates canvas rendering live on every valid keystroke/spinner change without mutating `Document`, `revision`, `dirty`, undo history, or the recovery journal until committed.
+  - Preserves incomplete drafts cleanly, restores committed state on `Escape`, and prevents `Enter` + `blur` double-commits in [InspectorPanel.tsx](src/components/InspectorPanel.tsx).
+- **Playwright Chromium UI Suite & CI Gate**:
+  - Added `@playwright/test` (`pnpm test:ui`) against the production Vite + WASM bundle with `?renderer=cpu` covering Draw/Select/Layers/Undo/Redo sync, Inspector live preview & keyboard precision (`X = 10.1234`, `Tab` -> `H`, `Escape`, single-undo Width, `Enter` + `blur`), adaptive surface-contrast cursor + stationary `Space` pan lifecycle, and multi-select `Mixed` fill & single-undo restoration.
+  - Gated `UI Playwright tests` (with failure trace upload) before NSIS installer packaging in `.github/workflows/ci.yml`.
+
 ## [0.2.0-alpha.2] - 2026-12-07
 
 ### Fixes & Improvements
