@@ -152,6 +152,14 @@ export type EditorCommand =
       page_id: NodeId;
       type: "delete_guide";
       [k: string]: unknown;
+    }
+  | {
+      index?: number | null;
+      nodes: Node[];
+      parent_id: NodeId;
+      root_id: NodeId;
+      type: "insert_subtree";
+      [k: string]: unknown;
     };
 /**
  * Stable identifier for any node in the scene graph.
@@ -161,6 +169,10 @@ export type NodeId = string;
  * Orientation axis for a page guide line.
  */
 export type GuideAxis = "horizontal" | "vertical";
+/**
+ * Scene graph node variants.
+ */
+export type Node = PageNode | FrameNode | GroupNode | RectNode;
 /**
  * Unique identifier for a committed editor transaction.
  */
@@ -185,5 +197,33 @@ export interface RgbaColor {
   b: number;
   g: number;
   r: number;
+  [k: string]: unknown;
+}
+/**
+ * A top-level page artboard in the document.
+ */
+export interface PageNode {
+  kind: "page";
+  [k: string]: unknown;
+}
+/**
+ * A rectangular container artboard/frame with explicit dimensions and optional clipping.
+ */
+export interface FrameNode {
+  kind: "frame";
+  [k: string]: unknown;
+}
+/**
+ * A container group whose bounds tightly enclose its children along the group's own axes.
+ */
+export interface GroupNode {
+  kind: "group";
+  [k: string]: unknown;
+}
+/**
+ * A rectangle shape node transformed relative to its parent container.
+ */
+export interface RectNode {
+  kind: "rect";
   [k: string]: unknown;
 }

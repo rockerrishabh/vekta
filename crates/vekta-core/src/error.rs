@@ -61,6 +61,9 @@ pub enum CoreError {
     #[error("nothing to redo")]
     NothingToRedo,
 
+    #[error("unsupported clipboard payload: {0}")]
+    UnsupportedClipboardFormat(String),
+
     #[error("invalid .vekta archive: {0}")]
     InvalidArchive(String),
 

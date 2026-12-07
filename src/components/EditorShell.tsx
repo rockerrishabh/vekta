@@ -7,6 +7,7 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   AlignVerticalSpaceBetween,
+  Clock,
   Cpu,
   FilePlus2,
   FolderOpen,
@@ -59,6 +60,7 @@ import {
   pickSaveVektaPath,
   recoveryAppendRecordsNative,
   recoveryCheckPendingNative,
+  recoveryCompactCheckpointNative,
   recoveryInitSnapshotNative,
   recoveryRetireDocumentNative,
   saveVektaDocumentNative,
@@ -67,6 +69,9 @@ import {
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
 type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
+
+const RECOVERY_COMPACTION_TX_INTERVAL = 25;
+const FILE_AUTOSAVE_IDLE_MS = 5000;
 
 export function EditorShell() {
   const [engine, setEngine] = useState<VektaWasmEngine | null>(null);
@@ -85,9 +90,18 @@ export function EditorShell() {
   const [dirtyGuardIntent, setDirtyGuardIntent] = useState<PendingIntent | null>(null);
   const [pendingRecovery, setPendingRecovery] = useState<PendingRecoveryPayload | null>(null);
   const [spacePressed, setSpacePressed] = useState<boolean>(false);
+  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(false);
 
   const recoveryQueueRunningRef = useRef(false);
   const recoveryFlushNeededRef = useRef(false);
+  const recoveryCompactionRunningRef = useRef(false);
+  const txSinceCheckpointRef = useRef(0);
+  const lastRevisionTrackedRef = useRef(0);
+  const lastCommittedAtMsRef = useRef(0);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const autosaveEnabledRef = useRef(false);
+  const createdAtUnixMsRef = useRef<number | null>(null);
+  const saveLockRef = useRef<Promise<boolean>>(Promise.resolve(false));
   const engineRef = useRef<VektaWasmEngine | null>(null);
   const currentFilePathRef = useRef<string | null>(null);
   const commitInspectorRef = useRef<(() => void) | null>(null);
@@ -97,12 +111,60 @@ export function EditorShell() {
     currentFilePathRef.current = currentFilePath;
   }, [currentFilePath]);
 
+  useEffect(() => {
+    createdAtUnixMsRef.current = createdAtUnixMs;
+  }, [createdAtUnixMs]);
+
+  useEffect(() => {
+    autosaveEnabledRef.current = autosaveEnabled;
+  }, [autosaveEnabled]);
+
+  const cancelPendingAutosave = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  }, []);
+
+  const enqueueSave = useCallback((task: () => Promise<boolean>): Promise<boolean> => {
+    const run = saveLockRef.current.then(task, task);
+    saveLockRef.current = run.catch(() => false);
+    return run;
+  }, []);
+
   const syncViewFromEngine = useCallback((eng: VektaWasmEngine) => {
     const parsed = JSON.parse(eng.view_state_json()) as EditorViewState;
     setView(parsed);
     setRecoveryPendingCount(eng.pending_journal_count());
     canvasHandleRef.current?.syncCamera();
     return parsed;
+  }, []);
+
+  const maybeCompactRecovery = useCallback(async () => {
+    const eng = engineRef.current;
+    if (!eng || !isTauriRuntime()) return;
+    if (recoveryCompactionRunningRef.current) return;
+    if (txSinceCheckpointRef.current < RECOVERY_COMPACTION_TX_INTERVAL) return;
+
+    recoveryCompactionRunningRef.current = true;
+    const prevCount = txSinceCheckpointRef.current;
+    try {
+      const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+      const ckptRev = currentView.revision;
+      const createdAt = createdAtUnixMsRef.current;
+      const snapshotJson = eng.export_snapshot_json(
+        currentFilePathRef.current,
+        createdAt !== null ? BigInt(createdAt) : null,
+      );
+      txSinceCheckpointRef.current = 0;
+      await recoveryCompactCheckpointNative(ckptRev, snapshotJson);
+      setRecoveryError(null);
+    } catch (err) {
+      txSinceCheckpointRef.current = Math.max(txSinceCheckpointRef.current, prevCount);
+      setRecoveryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      recoveryCompactionRunningRef.current = false;
+    }
   }, []);
 
   const flushRecoveryQueue = useCallback(async () => {
@@ -126,6 +188,7 @@ export function EditorShell() {
         setRecoveryPendingCount(eng.pending_journal_count());
         setRecoveryError(null);
       } while (recoveryFlushNeededRef.current);
+      await maybeCompactRecovery();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setRecoveryError(msg);
@@ -133,7 +196,7 @@ export function EditorShell() {
     } finally {
       recoveryQueueRunningRef.current = false;
     }
-  }, []);
+  }, [maybeCompactRecovery]);
 
   const initNativeRecoverySnapshot = useCallback(
     async (eng: VektaWasmEngine, filePath: string | null, createdAt: number | null) => {
@@ -195,16 +258,128 @@ export function EditorShell() {
     void setWindowTitleNative(title);
   }, [view]);
 
-  const refreshViewState = useCallback(() => {
+  const refreshViewState = useCallback((): EditorViewState | null => {
     const eng = engineRef.current;
-    if (!eng) return;
-    syncViewFromEngine(eng);
+    if (!eng) return null;
+    return syncViewFromEngine(eng);
   }, [syncViewFromEngine]);
 
+  const executeSerializedSave = useCallback(
+    async (forceSaveAs: boolean, isAutosave: boolean): Promise<boolean> => {
+      return enqueueSave(async () => {
+        const eng = engineRef.current;
+        if (!eng) return false;
+        const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+
+        if (isAutosave) {
+          if (!autosaveEnabledRef.current || !currentFilePathRef.current || !currentView.dirty) {
+            return false;
+          }
+          const elapsed = Date.now() - lastCommittedAtMsRef.current;
+          if (elapsed < FILE_AUTOSAVE_IDLE_MS - 50) {
+            return false;
+          }
+        }
+
+        const isSameDocument = () =>
+          engineRef.current === eng &&
+          (JSON.parse(eng.view_state_json()) as EditorViewState).document_id ===
+            currentView.document_id;
+
+        let targetPath = forceSaveAs ? null : currentFilePathRef.current;
+        if (!targetPath) {
+          if (isAutosave) {
+            return false;
+          }
+          targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
+          if (!targetPath) {
+            // Canceled file picker leaves current document & undo history intact.
+            return false;
+          }
+          if (!isSameDocument()) {
+            return false;
+          }
+        }
+
+        try {
+          const docJson = eng.export_document_json();
+          const effectiveCreatedAt = forceSaveAs ? null : createdAtUnixMsRef.current;
+          const snapJson = eng.export_snapshot_json(
+            targetPath,
+            effectiveCreatedAt !== null ? BigInt(effectiveCreatedAt) : null,
+          );
+          const saved = await saveVektaDocumentNative({
+            path: targetPath,
+            documentJson: docJson,
+            snapshotJson: snapJson,
+            existingCreatedAt: effectiveCreatedAt,
+          });
+          if (!isSameDocument()) {
+            return false;
+          }
+          eng.mark_saved(BigInt(saved.saved_revision), saved.title);
+          eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved_revision));
+          txSinceCheckpointRef.current = 0;
+          createdAtUnixMsRef.current = saved.created_at_unix_ms;
+          setCurrentFilePath(saved.path);
+          setCreatedAtUnixMs(saved.created_at_unix_ms);
+          setStatusError(null);
+          setRecoveryError(null);
+          syncViewFromEngine(eng);
+          return true;
+        } catch (err) {
+          setStatusError(err instanceof Error ? err.message : String(err));
+          return false;
+        }
+      });
+    },
+    [enqueueSave, syncViewFromEngine],
+  );
+
+  const scheduleAutosaveIfEligible = useCallback(() => {
+    cancelPendingAutosave();
+    const eng = engineRef.current;
+    if (!eng || !autosaveEnabledRef.current || !currentFilePathRef.current) {
+      return;
+    }
+    const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+    if (!currentView.dirty) {
+      return;
+    }
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      void executeSerializedSave(false, true);
+    }, FILE_AUTOSAVE_IDLE_MS);
+  }, [cancelPendingAutosave, executeSerializedSave]);
+
+  useEffect(() => {
+    if (autosaveEnabled && currentFilePath && view?.dirty) {
+      scheduleAutosaveIfEligible();
+    } else {
+      cancelPendingAutosave();
+    }
+    return () => {
+      cancelPendingAutosave();
+    };
+  }, [
+    autosaveEnabled,
+    cancelPendingAutosave,
+    currentFilePath,
+    scheduleAutosaveIfEligible,
+    view?.dirty,
+    view?.revision,
+  ]);
+
   const handleTransactionCommitted = useCallback(() => {
-    refreshViewState();
+    const nextView = refreshViewState();
+    lastCommittedAtMsRef.current = Date.now();
+    if (nextView && nextView.revision !== lastRevisionTrackedRef.current) {
+      lastRevisionTrackedRef.current = nextView.revision;
+      txSinceCheckpointRef.current += 1;
+    }
+    scheduleAutosaveIfEligible();
     void flushRecoveryQueue();
-  }, [flushRecoveryQueue, refreshViewState]);
+  }, [flushRecoveryQueue, refreshViewState, scheduleAutosaveIfEligible]);
 
   const runCommands = useCallback(
     (label: string, commands: EditorCommand[]) => {
@@ -260,72 +435,29 @@ export function EditorShell() {
 
   const performSave = useCallback(
     async (forceSaveAs: boolean): Promise<boolean> => {
+      cancelPendingAutosave();
       commitInspectorRef.current?.();
-      const eng = engineRef.current;
-      if (!eng) return false;
-      const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
-
-      const isSameDocument = () =>
-        engineRef.current === eng &&
-        (JSON.parse(eng.view_state_json()) as EditorViewState).document_id ===
-          currentView.document_id;
-
-      let targetPath = forceSaveAs ? null : currentFilePathRef.current;
-      if (!targetPath) {
-        targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
-        if (!targetPath) {
-          // Canceled file picker leaves current document & undo history intact.
-          return false;
-        }
-        if (!isSameDocument()) {
-          return false;
-        }
-      }
-
-      try {
-        const docJson = eng.export_document_json();
-        const effectiveCreatedAt = forceSaveAs ? null : createdAtUnixMs;
-        const snapJson = eng.export_snapshot_json(
-          targetPath,
-          effectiveCreatedAt !== null ? BigInt(effectiveCreatedAt) : null,
-        );
-        const saved = await saveVektaDocumentNative({
-          path: targetPath,
-          documentJson: docJson,
-          snapshotJson: snapJson,
-          existingCreatedAt: effectiveCreatedAt,
-        });
-        if (!isSameDocument()) {
-          return false;
-        }
-        eng.mark_saved(BigInt(saved.saved_revision), saved.title);
-        eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved_revision));
-        setCurrentFilePath(saved.path);
-        setCreatedAtUnixMs(saved.created_at_unix_ms);
-        setStatusError(null);
-        setRecoveryError(null);
-        syncViewFromEngine(eng);
-        return true;
-      } catch (err) {
-        setStatusError(err instanceof Error ? err.message : String(err));
-        return false;
-      }
+      return executeSerializedSave(forceSaveAs, false);
     },
-    [createdAtUnixMs, syncViewFromEngine],
+    [cancelPendingAutosave, executeSerializedSave],
   );
 
   const executeNewSession = useCallback(async () => {
     const eng = engineRef.current;
     if (!eng) return;
+    cancelPendingAutosave();
     const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
     eng.new_untitled();
+    txSinceCheckpointRef.current = 0;
+    lastRevisionTrackedRef.current = 0;
+    createdAtUnixMsRef.current = null;
     setCurrentFilePath(null);
     setCreatedAtUnixMs(null);
     setStatusError(null);
     syncViewFromEngine(eng);
     await recoveryRetireDocumentNative(prevDocId).catch(() => {});
     await initNativeRecoverySnapshot(eng, null, null);
-  }, [initNativeRecoverySnapshot, syncViewFromEngine]);
+  }, [cancelPendingAutosave, initNativeRecoverySnapshot, syncViewFromEngine]);
 
   const executeOpenSession = useCallback(async () => {
     const eng = engineRef.current;
@@ -340,9 +472,13 @@ export function EditorShell() {
     try {
       // Validate target before replacing the current session.
       const loaded = await openVektaDocumentNative(chosenPath);
+      cancelPendingAutosave();
       const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-      const loadedDoc = JSON.parse(loaded.document_json) as { id?: string };
+      const loadedDoc = JSON.parse(loaded.document_json) as { id?: string; revision?: number };
       eng.load_document_json(loaded.document_json, true);
+      txSinceCheckpointRef.current = 0;
+      lastRevisionTrackedRef.current = loadedDoc.revision ?? 0;
+      createdAtUnixMsRef.current = loaded.created_at_unix_ms;
       setCurrentFilePath(loaded.path);
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
@@ -354,7 +490,7 @@ export function EditorShell() {
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));
     }
-  }, [initNativeRecoverySnapshot, syncViewFromEngine]);
+  }, [cancelPendingAutosave, initNativeRecoverySnapshot, syncViewFromEngine]);
 
   const executeCloseApp = useCallback(async () => {
     const eng = engineRef.current;
@@ -367,7 +503,9 @@ export function EditorShell() {
 
   const runIntentWithDirtyCheck = useCallback(
     async (intent: PendingIntent) => {
+      cancelPendingAutosave();
       commitInspectorRef.current?.();
+      await saveLockRef.current.catch(() => false);
       const eng = engineRef.current;
       if (!eng) return;
       const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
@@ -379,8 +517,56 @@ export function EditorShell() {
       if (intent.kind === "open") await executeOpenSession();
       if (intent.kind === "close") await executeCloseApp();
     },
-    [executeCloseApp, executeNewSession, executeOpenSession],
+    [cancelPendingAutosave, executeCloseApp, executeNewSession, executeOpenSession],
   );
+
+  const handleCopySelection = useCallback(async () => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    try {
+      const payloadJson = eng.copy_selection_json();
+      if (payloadJson && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(payloadJson).catch(() => {});
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handlePasteClipboard = useCallback(async () => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    let clipboardText: string | undefined;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+      try {
+        clipboardText = await navigator.clipboard.readText();
+      } catch {
+        clipboardText = undefined;
+      }
+    }
+    try {
+      const pasted = eng.paste_clipboard_json(clipboardText ?? null);
+      if (pasted) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, [handleTransactionCommitted]);
+
+  const handleDuplicateSelection = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    try {
+      if (eng.duplicate_selection()) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, [handleTransactionCommitted]);
 
   // Listen to native close button
   useEffect(() => {
@@ -492,6 +678,22 @@ export function EditorShell() {
         return;
       }
 
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        void handleCopySelection();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        void handlePasteClipboard();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        handleDuplicateSelection();
+        return;
+      }
+
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
@@ -548,14 +750,17 @@ export function EditorShell() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [
+    handleCopySelection,
+    handleDuplicateSelection,
+    handlePasteClipboard,
     handleRedo,
     handleSelectTool,
+    handleTransactionCommitted,
     handleUndo,
     performSave,
     refreshViewState,
     runCommands,
     runIntentWithDirtyCheck,
-    handleTransactionCommitted,
     view?.selection,
   ]);
 
@@ -594,7 +799,10 @@ export function EditorShell() {
         setCurrentFilePath(bundle.file_path);
         setCreatedAtUnixMs(parsedBundle.snapshot?.created_at_unix_ms ?? null);
         setPendingRecovery(null);
-        syncViewFromEngine(eng);
+        const recoveredView = syncViewFromEngine(eng);
+        txSinceCheckpointRef.current = 0;
+        lastRevisionTrackedRef.current = recoveredView.revision;
+        createdAtUnixMsRef.current = parsedBundle.snapshot?.created_at_unix_ms ?? null;
       } catch (err) {
         setStatusError(err instanceof Error ? err.message : String(err));
         setPendingRecovery(null);
@@ -602,6 +810,7 @@ export function EditorShell() {
     } else {
       await recoveryRetireDocumentNative(bundle.document_id).catch(() => {});
       setPendingRecovery(null);
+      txSinceCheckpointRef.current = 0;
       await initNativeRecoverySnapshot(eng, null, null);
     }
   };
@@ -748,8 +957,29 @@ export function EditorShell() {
             </span>
           </div>
 
-          {/* Right Status: Renderer Backend + Recovery Status */}
+          {/* Right Status: Autosave + Recovery Status + Renderer Backend */}
           <div className="flex items-center gap-2">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={autosaveEnabled ? "activeTool" : "outline"}
+                  size="sm"
+                  onClick={() => setAutosaveEnabled((prev) => !prev)}
+                  aria-pressed={autosaveEnabled}
+                >
+                  <Clock />
+                  {autosaveEnabled ? "Autosave On" : "Autosave Off"}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {currentFilePath
+                  ? autosaveEnabled
+                    ? "File Autosave enabled: atomically saves named .vekta files after 5s idle."
+                    : "File Autosave off by default. Click to enable 5s idle autosave."
+                  : "Untitled documents stay in crash recovery; save to a .vekta file for 5s idle autosave."}
+              </TooltipContent>
+            </Tooltip>
+
             {recoveryError || recoveryPendingCount > 0 ? (
               <span
                 className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300"

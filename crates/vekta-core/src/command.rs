@@ -152,6 +152,15 @@ pub enum EditorCommand {
     },
     /// Removes an alignment guide from the specified page.
     DeleteGuide { page_id: NodeId, guide_id: NodeId },
+    /// Inserts a cloned/pasted subtree (`root_id` plus descendants in `nodes`) into `parent_id`
+    /// at optional child `index` (appending on top when `None`).
+    InsertSubtree {
+        parent_id: NodeId,
+        #[serde(default)]
+        index: Option<usize>,
+        root_id: NodeId,
+        nodes: Vec<Node>,
+    },
 }
 
 fn default_true_cmd() -> bool {
@@ -179,6 +188,7 @@ pub(crate) enum InverseAction {
     DeletePage { page_id: NodeId },
     RestorePage { index: usize, page: PageNode },
     RestorePageOrder { pages: Vec<NodeId> },
+    RemoveInsertedNode { node_id: NodeId },
 }
 
 /// Validates and applies `tx` atomically to a cloned copy of `doc`, returning
@@ -217,6 +227,7 @@ pub(crate) fn apply_transaction_atomic(
                 | EditorCommand::Ungroup { .. }
                 | EditorCommand::ReparentNodes { .. }
                 | EditorCommand::DeleteNodes { .. }
+                | EditorCommand::InsertSubtree { .. }
         ) {
             for pid in deferred_refits.drain(..) {
                 refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
@@ -1072,6 +1083,87 @@ pub(crate) fn apply_transaction_atomic(
                 });
                 deleted_nodes.push(*guide_id);
             }
+            EditorCommand::InsertSubtree {
+                parent_id,
+                index,
+                root_id,
+                nodes,
+            } => {
+                ensure_container_unlocked(&next, *parent_id)?;
+                if nodes.is_empty() {
+                    return Err(CoreError::EmptyTransaction);
+                }
+                let mut map = HashSet::new();
+                for n in nodes {
+                    if matches!(n, Node::Page(_)) {
+                        return Err(CoreError::CannotDeletePage(n.id()));
+                    }
+                    if !map.insert(n.id()) {
+                        return Err(CoreError::DuplicateNodeId(n.id()));
+                    }
+                    if next.nodes.contains_key(&n.id()) {
+                        return Err(CoreError::DuplicateNodeId(n.id()));
+                    }
+                    if let Some(pose) = match n {
+                        Node::Rect(r) => Some((r.x, r.y, r.width, r.height, r.rotation_deg)),
+                        Node::Frame(f) => Some((f.x, f.y, f.width, f.height, f.rotation_deg)),
+                        Node::Group(g) => Some((g.x, g.y, g.width, g.height, g.rotation_deg)),
+                        Node::Page(_) => None,
+                    } {
+                        validate_rect_geometry(n.id(), pose.0, pose.1, pose.2, pose.3, pose.4)?;
+                    }
+                }
+                if !map.contains(root_id) {
+                    return Err(CoreError::NodeNotFound(*root_id));
+                }
+                // Validate subtree connectivity & ensure zero dangling or cyclic child IDs.
+                let node_lookup: std::collections::HashMap<NodeId, &Node> =
+                    nodes.iter().map(|n| (n.id(), n)).collect();
+                let mut reachable = HashSet::new();
+                let mut stack = vec![*root_id];
+                while let Some(cur) = stack.pop() {
+                    if !reachable.insert(cur) {
+                        return Err(CoreError::CyclicReparent {
+                            node_id: cur,
+                            parent_id: *root_id,
+                        });
+                    }
+                    let node = node_lookup.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
+                    if let Some(children) = node.children() {
+                        for &cid in children {
+                            if !node_lookup.contains_key(&cid) {
+                                return Err(CoreError::NodeNotFound(cid));
+                            }
+                            stack.push(cid);
+                        }
+                    }
+                }
+                if reachable.len() != nodes.len() {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *root_id,
+                        reason: "inserted subtree contains unreachable nodes".to_string(),
+                    });
+                }
+
+                let prev_parent = next
+                    .nodes
+                    .get(parent_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(*parent_id))?;
+                inverse.push(InverseAction::ReplaceNode { node: prev_parent });
+                for n in nodes {
+                    next.nodes.insert(n.id(), n.clone());
+                    inverse.push(InverseAction::RemoveInsertedNode { node_id: n.id() });
+                }
+                if let Some(children) = next.nodes.get_mut(parent_id).and_then(Node::children_mut) {
+                    let at = index.unwrap_or(children.len()).min(children.len());
+                    children.insert(at, *root_id);
+                }
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
+                created_nodes.push(*root_id);
+            }
         }
     }
 
@@ -1126,6 +1218,9 @@ pub(crate) fn apply_inverse_actions(
             }
             InverseAction::RestorePageOrder { pages } => {
                 next.pages = pages.clone();
+            }
+            InverseAction::RemoveInsertedNode { node_id } => {
+                next.nodes.remove(node_id);
             }
         }
     }
