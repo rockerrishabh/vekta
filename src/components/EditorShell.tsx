@@ -19,6 +19,7 @@ import {
   EditorCanvas,
   type RendererPreference,
 } from "@/components/EditorCanvas";
+import { VektaMark } from "@/components/VektaMark";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -512,9 +513,7 @@ export function EditorShell() {
         <header className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-3">
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-2 pr-2">
-              <div className="flex h-6 w-6 items-center justify-center rounded bg-linear-to-br from-indigo-500 to-sky-400 text-[11px] font-bold text-zinc-950">
-                V
-              </div>
+              <VektaMark className="h-6 w-6 shrink-0" />
               <span className="text-xs font-semibold tracking-tight">Vekta</span>
             </div>
 
