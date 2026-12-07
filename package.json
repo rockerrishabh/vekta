@@ -16,7 +16,8 @@
     "lint": "oxlint .",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
-    "typecheck": "tsc -b --noEmit"
+    "typecheck": "tsc -b --noEmit",
+    "test:ui": "playwright test"
   },
   "dependencies": {
     "@tanstack/react-router": "1.170.46",
@@ -31,6 +32,7 @@
     "tailwind-merge": "^3.5.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "4.3.5",
     "@tauri-apps/cli": "2.13.0",
     "@types/node": "^26.6.11",

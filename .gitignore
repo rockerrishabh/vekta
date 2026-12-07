@@ -25,3 +25,6 @@ Thumbs.db
 # Test / Scratch artifacts
 *.vekta
 !fixtures/**/*.vekta
+/test-results/
+/playwright-report/
+/blob-report/

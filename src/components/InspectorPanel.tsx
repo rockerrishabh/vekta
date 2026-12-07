@@ -32,11 +32,16 @@ interface InspectorPanelProps {
   view: EditorViewState;
   commitPendingRef: RefObject<(() => void) | null>;
   onTransformNode: (nodeId: string, patch: InspectorTransformPatch) => void;
+  onPreviewTransformNode: (nodeId: string, patch: InspectorTransformPatch) => void;
   onSetFill: (nodeIds: string[], fill: RgbaColor) => void;
+  onPreviewSetFill: (nodeIds: string[], fill: RgbaColor) => void;
   onClearFill: (nodeIds: string[]) => void;
+  onPreviewClearFill: (nodeIds: string[]) => void;
   onSetFrameClip: (nodeId: string, clipContent: boolean) => void;
   onRenameNode: (nodeId: string, name: string) => void;
   onResizePage: (pageId: string, width: number, height: number) => void;
+  onPreviewResizePage: (pageId: string, width: number, height: number) => void;
+  onClearPreview: () => void;
   onDeleteNodes: (nodeIds: string[]) => void;
   onDeleteGuide: (pageId: string, guideId: string) => void;
   onToggleGuides: () => void;
@@ -59,11 +64,16 @@ export function InspectorPanel({
   view,
   commitPendingRef,
   onTransformNode,
+  onPreviewTransformNode,
   onSetFill,
+  onPreviewSetFill,
   onClearFill,
+  onPreviewClearFill,
   onSetFrameClip,
   onRenameNode,
   onResizePage,
+  onPreviewResizePage,
+  onClearPreview,
   onDeleteNodes,
   onDeleteGuide,
   onToggleGuides,
@@ -92,7 +102,10 @@ export function InspectorPanel({
             view={view}
             commitPendingRef={commitPendingRef}
             onSetFill={onSetFill}
+            onPreviewSetFill={onPreviewSetFill}
             onClearFill={onClearFill}
+            onPreviewClearFill={onPreviewClearFill}
+            onClearPreview={onClearPreview}
             onDeleteNodes={onDeleteNodes}
             onAlign={onAlign}
             onDistribute={onDistribute}
@@ -104,8 +117,12 @@ export function InspectorPanel({
             node={selectedNode}
             commitPendingRef={commitPendingRef}
             onTransformChange={(patch) => onTransformNode(selectedNode.id, patch)}
+            onPreviewTransformChange={(patch) => onPreviewTransformNode(selectedNode.id, patch)}
             onFillChange={(rgba) => onSetFill([selectedNode.id], rgba)}
+            onPreviewFillChange={(rgba) => onPreviewSetFill([selectedNode.id], rgba)}
             onClearFill={() => onClearFill([selectedNode.id])}
+            onPreviewClearFill={() => onPreviewClearFill([selectedNode.id])}
+            onClearPreview={onClearPreview}
             onClipChange={(clip) => onSetFrameClip(selectedNode.id, clip)}
             onUngroup={onUngroup}
             onRename={(name) => onRenameNode(selectedNode.id, name)}
@@ -124,7 +141,10 @@ export function InspectorPanel({
             commitPendingRef={commitPendingRef}
             onRename={(name) => onRenameNode(view.active_page_id, name)}
             onResize={(w, h) => onResizePage(view.active_page_id, w, h)}
+            onPreviewResize={(w, h) => onPreviewResizePage(view.active_page_id, w, h)}
             onBackgroundChange={(rgba) => onSetFill([view.active_page_id], rgba)}
+            onPreviewBackgroundChange={(rgba) => onPreviewSetFill([view.active_page_id], rgba)}
+            onClearPreview={onClearPreview}
             onToggleGuides={onToggleGuides}
             onDeleteGuide={(guideId) => onDeleteGuide(view.active_page_id, guideId)}
           />
@@ -140,8 +160,12 @@ interface NodeInspectorProps {
   node: NonNullable<EditorViewState["selected_node"]>;
   commitPendingRef: RefObject<(() => void) | null>;
   onTransformChange: (patch: InspectorTransformPatch) => void;
+  onPreviewTransformChange: (patch: InspectorTransformPatch) => void;
   onFillChange: (rgba: RgbaColor) => void;
+  onPreviewFillChange: (rgba: RgbaColor) => void;
   onClearFill: () => void;
+  onPreviewClearFill: () => void;
+  onClearPreview: () => void;
   onClipChange: (clipContent: boolean) => void;
   onUngroup: () => void;
   onRename: (name: string) => void;
@@ -152,8 +176,12 @@ function NodeInspector({
   node,
   commitPendingRef,
   onTransformChange,
+  onPreviewTransformChange,
   onFillChange,
+  onPreviewFillChange,
   onClearFill,
+  onPreviewClearFill,
+  onClearPreview,
   onClipChange,
   onUngroup,
   onRename,
@@ -203,77 +231,120 @@ function NodeInspector({
     (explicitField?: Exclude<NodeField, "name">) => {
       if (isLocked) return;
       const targets = new Set<Exclude<NodeField, "name">>();
-      for (const f of dirtyFieldsRef.current) {
-        if (f !== "name") targets.add(f);
-      }
       if (explicitField) {
-        targets.add(explicitField);
+        if (dirtyFieldsRef.current.has(explicitField)) {
+          targets.add(explicitField);
+        }
+      } else {
+        for (const f of dirtyFieldsRef.current) {
+          if (f !== "name") targets.add(f);
+        }
       }
       if (targets.size === 0) return;
+
+      const draftValues: Record<Exclude<NodeField, "name">, string> = { x, y, w, h, rot };
+      const setters: Record<Exclude<NodeField, "name">, (val: string) => void> = {
+        x: setX,
+        y: setY,
+        w: setW,
+        h: setH,
+        rot: setRot,
+      };
+      const authoritative: Record<Exclude<NodeField, "name">, number> = {
+        x: node.x,
+        y: node.y,
+        w: node.width,
+        h: node.height,
+        rot: node.rotation_deg,
+      };
+      const patchKeys: Record<Exclude<NodeField, "name">, keyof InspectorTransformPatch> = {
+        x: "x",
+        y: "y",
+        w: "width",
+        h: "height",
+        rot: "rotationDeg",
+      };
 
       const patch: InspectorTransformPatch = {};
       let hasChange = false;
 
-      if (targets.has("x")) {
-        dirtyFieldsRef.current.delete("x");
-        const nx = Number.parseFloat(x);
-        if (Number.isFinite(nx) && nx !== node.x && x !== formatNum(node.x)) {
-          patch.x = nx;
-          hasChange = true;
-        } else {
-          setX(formatNum(node.x));
-        }
-      }
-      if (targets.has("y")) {
-        dirtyFieldsRef.current.delete("y");
-        const ny = Number.parseFloat(y);
-        if (Number.isFinite(ny) && ny !== node.y && y !== formatNum(node.y)) {
-          patch.y = ny;
-          hasChange = true;
-        } else {
-          setY(formatNum(node.y));
-        }
-      }
-      if (targets.has("w")) {
-        dirtyFieldsRef.current.delete("w");
-        const nw = Number.parseFloat(w);
-        if (Number.isFinite(nw) && nw >= 1 && nw !== node.width && w !== formatNum(node.width)) {
-          patch.width = nw;
-          hasChange = true;
-        } else {
-          setW(formatNum(node.width));
-        }
-      }
-      if (targets.has("h")) {
-        dirtyFieldsRef.current.delete("h");
-        const nh = Number.parseFloat(h);
-        if (Number.isFinite(nh) && nh >= 1 && nh !== node.height && h !== formatNum(node.height)) {
-          patch.height = nh;
-          hasChange = true;
-        } else {
-          setH(formatNum(node.height));
-        }
-      }
-      if (targets.has("rot")) {
-        dirtyFieldsRef.current.delete("rot");
-        const nrot = Number.parseFloat(rot);
+      for (const field of targets) {
+        dirtyFieldsRef.current.delete(field);
+        const raw = draftValues[field];
+        const parsed = Number.parseFloat(raw);
+        const minOk = field === "w" || field === "h" ? parsed >= 1 : true;
         if (
-          Number.isFinite(nrot) &&
-          nrot !== node.rotation_deg &&
-          rot !== formatNum(node.rotation_deg)
+          Number.isFinite(parsed) &&
+          minOk &&
+          parsed !== authoritative[field] &&
+          raw !== formatNum(authoritative[field])
         ) {
-          patch.rotationDeg = nrot;
+          patch[patchKeys[field]] = parsed;
           hasChange = true;
         } else {
-          setRot(formatNum(node.rotation_deg));
+          setters[field](formatNum(authoritative[field]));
         }
       }
 
       if (hasChange) {
         onTransformChange(patch);
+      } else {
+        onClearPreview();
       }
     },
-    [h, isLocked, node, onTransformChange, rot, w, x, y],
+    [h, isLocked, node, onClearPreview, onTransformChange, rot, w, x, y],
+  );
+
+  const emitPreviewTransform = useCallback(
+    (overrides?: Partial<Record<Exclude<NodeField, "name">, string>>) => {
+      if (isLocked) return;
+      const draftValues: Record<Exclude<NodeField, "name">, string> = {
+        x: overrides?.x ?? x,
+        y: overrides?.y ?? y,
+        w: overrides?.w ?? w,
+        h: overrides?.h ?? h,
+        rot: overrides?.rot ?? rot,
+      };
+      const authoritative: Record<Exclude<NodeField, "name">, number> = {
+        x: node.x,
+        y: node.y,
+        w: node.width,
+        h: node.height,
+        rot: node.rotation_deg,
+      };
+      const patchKeys: Record<Exclude<NodeField, "name">, keyof InspectorTransformPatch> = {
+        x: "x",
+        y: "y",
+        w: "width",
+        h: "height",
+        rot: "rotationDeg",
+      };
+
+      const patch: InspectorTransformPatch = {};
+      let hasChange = false;
+      for (const field of dirtyFieldsRef.current) {
+        if (field === "name") continue;
+        const raw = draftValues[field];
+        const parsed = Number.parseFloat(raw);
+        const minOk = field === "w" || field === "h" ? parsed >= 1 : true;
+        if (
+          Number.isFinite(parsed) &&
+          minOk &&
+          parsed !== authoritative[field] &&
+          raw !== formatNum(authoritative[field])
+        ) {
+          patch[patchKeys[field]] = parsed;
+          hasChange = true;
+        }
+      }
+
+      if (hasChange) {
+        onPreviewTransformChange(patch);
+      } else {
+        onClearPreview();
+      }
+    },
+    [h, isLocked, node, onClearPreview, onPreviewTransformChange, rot, w, x, y],
   );
 
   useEffect(() => {
@@ -295,18 +366,23 @@ function NodeInspector({
         break;
       case "x":
         setX(formatNum(node.x));
+        emitPreviewTransform({ x: formatNum(node.x) });
         break;
       case "y":
         setY(formatNum(node.y));
+        emitPreviewTransform({ y: formatNum(node.y) });
         break;
       case "w":
         setW(formatNum(node.width));
+        emitPreviewTransform({ w: formatNum(node.width) });
         break;
       case "h":
         setH(formatNum(node.height));
+        emitPreviewTransform({ h: formatNum(node.height) });
         break;
       case "rot":
         setRot(formatNum(node.rotation_deg));
+        emitPreviewTransform({ rot: formatNum(node.rotation_deg) });
         break;
     }
   };
@@ -383,6 +459,7 @@ function NodeInspector({
               onChange={(e) => {
                 dirtyFieldsRef.current.add("x");
                 setX(e.target.value);
+                emitPreviewTransform({ x: e.target.value });
               }}
               onBlur={() => {
                 focusedFieldRef.current = null;
@@ -412,6 +489,7 @@ function NodeInspector({
               onChange={(e) => {
                 dirtyFieldsRef.current.add("y");
                 setY(e.target.value);
+                emitPreviewTransform({ y: e.target.value });
               }}
               onBlur={() => {
                 focusedFieldRef.current = null;
@@ -442,6 +520,7 @@ function NodeInspector({
               onChange={(e) => {
                 dirtyFieldsRef.current.add("w");
                 setW(e.target.value);
+                emitPreviewTransform({ w: e.target.value });
               }}
               onBlur={() => {
                 focusedFieldRef.current = null;
@@ -472,6 +551,7 @@ function NodeInspector({
               onChange={(e) => {
                 dirtyFieldsRef.current.add("h");
                 setH(e.target.value);
+                emitPreviewTransform({ h: e.target.value });
               }}
               onBlur={() => {
                 focusedFieldRef.current = null;
@@ -501,6 +581,7 @@ function NodeInspector({
               onChange={(e) => {
                 dirtyFieldsRef.current.add("rot");
                 setRot(e.target.value);
+                emitPreviewTransform({ rot: e.target.value });
               }}
               onBlur={() => {
                 focusedFieldRef.current = null;
@@ -560,7 +641,10 @@ function NodeInspector({
           disabled={isLocked}
           commitRef={fillCommitRef}
           onSolidChange={onFillChange}
+          onPreviewSolid={onPreviewFillChange}
           onClear={onClearFill}
+          onPreviewClear={onPreviewClearFill}
+          onClearPreview={onClearPreview}
         />
       )}
     </div>
@@ -578,7 +662,10 @@ interface PageInspectorProps {
   commitPendingRef: RefObject<(() => void) | null>;
   onRename: (name: string) => void;
   onResize: (width: number, height: number) => void;
+  onPreviewResize: (width: number, height: number) => void;
   onBackgroundChange: (rgba: RgbaColor) => void;
+  onPreviewBackgroundChange: (rgba: RgbaColor) => void;
+  onClearPreview: () => void;
   onToggleGuides: () => void;
   onDeleteGuide: (guideId: string) => void;
 }
@@ -596,7 +683,10 @@ function PageInspector({
   commitPendingRef,
   onRename,
   onResize,
+  onPreviewResize,
   onBackgroundChange,
+  onPreviewBackgroundChange,
+  onClearPreview,
   onToggleGuides,
   onDeleteGuide,
 }: PageInspectorProps) {
@@ -630,9 +720,12 @@ function PageInspector({
   const commitSize = useCallback(
     (explicit?: "width" | "height") => {
       const targets = new Set<"width" | "height">();
-      if (dirtyRef.current.has("width")) targets.add("width");
-      if (dirtyRef.current.has("height")) targets.add("height");
-      if (explicit) targets.add(explicit);
+      if (explicit) {
+        if (dirtyRef.current.has(explicit)) targets.add(explicit);
+      } else {
+        if (dirtyRef.current.has("width")) targets.add("width");
+        if (dirtyRef.current.has("height")) targets.add("height");
+      }
       if (targets.size === 0) return;
 
       let nextW = pageWidth;
@@ -661,9 +754,26 @@ function PageInspector({
       }
       if (changed) {
         onResize(nextW, nextH);
+      } else {
+        onClearPreview();
       }
     },
-    [h, onResize, pageHeight, pageWidth, w],
+    [h, onClearPreview, onResize, pageHeight, pageWidth, w],
+  );
+
+  const emitPreviewSize = useCallback(
+    (nextWStr: string, nextHStr: string) => {
+      const parsedW = dirtyRef.current.has("width") ? Number.parseFloat(nextWStr) : pageWidth;
+      const parsedH = dirtyRef.current.has("height") ? Number.parseFloat(nextHStr) : pageHeight;
+      const effW = Number.isFinite(parsedW) && parsedW >= 1 ? parsedW : pageWidth;
+      const effH = Number.isFinite(parsedH) && parsedH >= 1 ? parsedH : pageHeight;
+      if (effW !== pageWidth || effH !== pageHeight) {
+        onPreviewResize(effW, effH);
+      } else {
+        onClearPreview();
+      }
+    },
+    [onClearPreview, onPreviewResize, pageHeight, pageWidth],
   );
 
   useEffect(() => {
@@ -723,6 +833,7 @@ function PageInspector({
               onChange={(e) => {
                 dirtyRef.current.add("width");
                 setW(e.target.value);
+                emitPreviewSize(e.target.value, h);
               }}
               onBlur={() => {
                 focusedRef.current = null;
@@ -732,7 +843,9 @@ function PageInspector({
                 if (e.key === "Enter") commitSize("width");
                 if (e.key === "Escape") {
                   dirtyRef.current.delete("width");
-                  setW(formatNum(pageWidth));
+                  const resetW = formatNum(pageWidth);
+                  setW(resetW);
+                  emitPreviewSize(resetW, h);
                   (e.target as HTMLInputElement).blur();
                 }
               }}
@@ -752,6 +865,7 @@ function PageInspector({
               onChange={(e) => {
                 dirtyRef.current.add("height");
                 setH(e.target.value);
+                emitPreviewSize(w, e.target.value);
               }}
               onBlur={() => {
                 focusedRef.current = null;
@@ -761,7 +875,9 @@ function PageInspector({
                 if (e.key === "Enter") commitSize("height");
                 if (e.key === "Escape") {
                   dirtyRef.current.delete("height");
-                  setH(formatNum(pageHeight));
+                  const resetH = formatNum(pageHeight);
+                  setH(resetH);
+                  emitPreviewSize(w, resetH);
                   (e.target as HTMLInputElement).blur();
                 }
               }}
@@ -780,6 +896,8 @@ function PageInspector({
         disabled={false}
         commitRef={bgCommitRef}
         onSolidChange={onBackgroundChange}
+        onPreviewSolid={onPreviewBackgroundChange}
+        onClearPreview={onClearPreview}
       />
 
       {guides.length > 0 && (
@@ -832,7 +950,10 @@ interface MultiSelectInspectorProps {
   view: EditorViewState;
   commitPendingRef: RefObject<(() => void) | null>;
   onSetFill: (nodeIds: string[], fill: RgbaColor) => void;
+  onPreviewSetFill: (nodeIds: string[], fill: RgbaColor) => void;
   onClearFill: (nodeIds: string[]) => void;
+  onPreviewClearFill: (nodeIds: string[]) => void;
+  onClearPreview: () => void;
   onDeleteNodes: (nodeIds: string[]) => void;
   onAlign: (option: string) => void;
   onDistribute: (axis: string) => void;
@@ -843,7 +964,10 @@ function MultiSelectInspector({
   view,
   commitPendingRef,
   onSetFill,
+  onPreviewSetFill,
   onClearFill,
+  onPreviewClearFill,
+  onClearPreview,
   onDeleteNodes,
   onAlign,
   onDistribute,
@@ -979,7 +1103,10 @@ function MultiSelectInspector({
           disabled={false}
           commitRef={fillCommitRef}
           onSolidChange={(rgba) => onSetFill(view.selection, rgba)}
+          onPreviewSolid={(rgba) => onPreviewSetFill(view.selection, rgba)}
           onClear={() => onClearFill(view.selection)}
+          onPreviewClear={() => onPreviewClearFill(view.selection)}
+          onClearPreview={onClearPreview}
         />
       )}
 
@@ -1007,7 +1134,10 @@ interface FillSectionProps {
   disabled: boolean;
   commitRef: RefObject<(() => void) | null>;
   onSolidChange: (rgba: RgbaColor) => void;
+  onPreviewSolid?: (rgba: RgbaColor) => void;
   onClear?: () => void;
+  onPreviewClear?: () => void;
+  onClearPreview?: () => void;
 }
 
 const DEFAULT_FALLBACK_SOLID: RgbaColor = { r: 59, g: 130, b: 246, a: 255 };
@@ -1021,7 +1151,10 @@ function FillSection({
   disabled,
   commitRef,
   onSolidChange,
+  onPreviewSolid,
   onClear,
+  onPreviewClear,
+  onClearPreview,
 }: FillSectionProps) {
   const effectiveSolid = fill ?? DEFAULT_FALLBACK_SOLID;
   const authoritativeHex = mixed ? "" : fill ? rgbaToHex(fill) : "";
@@ -1185,7 +1318,31 @@ function FillSection({
           }}
           onChange={(e) => {
             dirtyRef.current.add("hex");
-            setHex(e.target.value);
+            const nextHex = e.target.value;
+            setHex(nextHex);
+            if (disabled) return;
+            const trimmed = nextHex.trim();
+            if (!trimmed) {
+              if (allowNone && canClear && onPreviewClear) {
+                onPreviewClear();
+              } else {
+                onClearPreview?.();
+              }
+              return;
+            }
+            const parsed = hexToRgba(trimmed);
+            if (!parsed) {
+              onClearPreview?.();
+              return;
+            }
+            const cleanLen = trimmed.replace(/^#/, "").length;
+            const withAlpha =
+              cleanLen !== 8 && fill && fill.a < 255 ? { ...parsed, a: fill.a } : parsed;
+            if (mixed || !fill || !sameRgba(withAlpha, fill)) {
+              onPreviewSolid?.(withAlpha);
+            } else {
+              onClearPreview?.();
+            }
           }}
           onBlur={() => {
             focusedRef.current = null;
@@ -1197,6 +1354,7 @@ function FillSection({
             } else if (e.key === "Escape") {
               dirtyRef.current.delete("hex");
               setHex(authoritativeHex);
+              onClearPreview?.();
               (e.target as HTMLInputElement).blur();
             }
           }}
@@ -1218,7 +1376,23 @@ function FillSection({
             }}
             onChange={(e) => {
               dirtyRef.current.add("alpha");
-              setAlphaPct(e.target.value);
+              const nextPct = e.target.value;
+              setAlphaPct(nextPct);
+              if (disabled) return;
+              const parsed = Number.parseFloat(nextPct);
+              if (!Number.isFinite(parsed)) {
+                onClearPreview?.();
+                return;
+              }
+              const clampedPct = Math.max(0, Math.min(100, parsed));
+              const nextAlpha = Math.round((clampedPct / 100) * 255);
+              const base = fill ?? DEFAULT_FALLBACK_SOLID;
+              const nextColor = { ...base, a: nextAlpha };
+              if (mixed || !fill || !sameRgba(nextColor, fill)) {
+                onPreviewSolid?.(nextColor);
+              } else {
+                onClearPreview?.();
+              }
             }}
             onBlur={() => {
               focusedRef.current = null;
@@ -1230,6 +1404,7 @@ function FillSection({
               } else if (e.key === "Escape") {
                 dirtyRef.current.delete("alpha");
                 setAlphaPct(authoritativeAlpha);
+                onClearPreview?.();
                 (e.target as HTMLInputElement).blur();
               }
             }}
