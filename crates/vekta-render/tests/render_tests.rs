@@ -2,8 +2,9 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
+use kurbo::{Point, Rect};
 use vekta_core::{EditorCommand, EditorSession, NodeId, RgbaColor, Transaction};
-use vekta_render::{CpuRenderer, GpuRenderer, Viewport, compare_rgba_images};
+use vekta_render::{CpuRenderer, GpuRenderer, MAX_ZOOM, MIN_ZOOM, Viewport, compare_rgba_images};
 
 fn noop_block_on<F: Future>(fut: F) -> F::Output {
     fn clone(_: *const ()) -> RawWaker {
@@ -145,4 +146,78 @@ fn gpu_and_cpu_renderers_match_within_tolerance_when_adapter_present() {
         mismatch_ratio < 0.01,
         "GPU vs CPU diff too high: {diff:?} (ratio {mismatch_ratio:.4})"
     );
+}
+
+#[test]
+fn cursor_centered_zoom_invariant_at_100_and_200_percent_scaling() {
+    for dpr in [1.0_f64, 2.0_f64] {
+        let mut vp = Viewport {
+            pan_x: -145.5,
+            pan_y: 82.25,
+            zoom: 1.35,
+            dpr,
+            width_px: (1280.0 * dpr) as u32,
+            height_px: (800.0 * dpr) as u32,
+        };
+
+        let cursor_css = Point::new(731.25, 419.5);
+        let initial_doc = vp.screen_css_to_doc(cursor_css.x, cursor_css.y);
+        let expected_pixel = Point::new(cursor_css.x * dpr, cursor_css.y * dpr);
+
+        for factor in [1.25, 1.8, 0.5, 0.75, 2.4] {
+            vp.zoom_by_factor_at_css(cursor_css.x, cursor_css.y, factor);
+
+            let doc_after = vp.screen_css_to_doc(cursor_css.x, cursor_css.y);
+            assert!(
+                (doc_after.x - initial_doc.x).abs() < 1e-9
+                    && (doc_after.y - initial_doc.y).abs() < 1e-9,
+                "dpr={dpr}: cursor doc point drifted from {initial_doc:?} to {doc_after:?}"
+            );
+
+            let pixel_after = vp.doc_to_pixel_affine() * initial_doc;
+            assert!(
+                (pixel_after.x - expected_pixel.x).abs() < 1e-7
+                    && (pixel_after.y - expected_pixel.y).abs() < 1e-7,
+                "dpr={dpr}: cursor physical pixel drifted from {expected_pixel:?} to {pixel_after:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fit_rect_and_zoom_steps_respect_bounds() {
+    let mut vp = Viewport {
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
+        dpr: 2.0,
+        width_px: 2000,
+        height_px: 1200,
+    };
+
+    // CSS bounds should be 1000x600 at dpr=2.0.
+    assert_eq!(vp.css_size(), (1000.0, 600.0));
+
+    let sel = Rect::new(300.0, 200.0, 400.0, 260.0);
+    vp.fit_rect(sel, 1000.0, 600.0, 8.0);
+    // Selection center should map to canvas CSS center (500, 300).
+    let center_doc = vp.screen_css_to_doc(500.0, 300.0);
+    assert!((center_doc.x - sel.center().x).abs() < 1e-9);
+    assert!((center_doc.y - sel.center().y).abs() < 1e-9);
+    assert!(vp.zoom <= 8.0 && vp.zoom >= MIN_ZOOM);
+
+    vp.zoom_100_around_center();
+    assert!((vp.zoom - 1.0).abs() < 1e-12);
+    let center_after_100 = vp.screen_css_to_doc(500.0, 300.0);
+    assert!((center_after_100.x - sel.center().x).abs() < 1e-9);
+
+    for _ in 0..40 {
+        vp.zoom_step_around_center(1);
+    }
+    assert!((vp.zoom - MAX_ZOOM).abs() < 1e-12);
+
+    for _ in 0..40 {
+        vp.zoom_step_around_center(-1);
+    }
+    assert!((vp.zoom - MIN_ZOOM).abs() < 1e-12);
 }

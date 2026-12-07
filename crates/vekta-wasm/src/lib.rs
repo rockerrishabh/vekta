@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use kurbo::Point;
+use kurbo::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use vekta_core::{
     Document, EditorCommand, EditorSession, Node, NodeId, RecoveryRecord, RecoverySnapshot,
@@ -8,7 +8,7 @@ use vekta_core::{
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
-use vekta_render::{CpuRenderer, RectPreview, Viewport};
+use vekta_render::{CameraState, CpuRenderer, MAX_ZOOM, MIN_ZOOM, RectPreview, Viewport};
 use wasm_bindgen::Clamped;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -23,6 +23,9 @@ enum ActiveTool {
 #[derive(Debug, Clone)]
 enum GestureState {
     Idle,
+    Panning {
+        last_css: Point,
+    },
     CreatingRect {
         start_doc: Point,
         current_doc: Point,
@@ -163,7 +166,20 @@ struct PointerDownResult {
 struct PointerUpResult {
     committed: bool,
     view_changed: bool,
+    camera_changed: bool,
     active_tool: &'static str,
+}
+
+#[derive(Serialize)]
+struct CameraSnapshot {
+    pan_x: f64,
+    pan_y: f64,
+    zoom: f64,
+    dpr: f64,
+    css_width: f64,
+    css_height: f64,
+    min_zoom: f64,
+    max_zoom: f64,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +194,10 @@ struct RecoveryBundleInput {
 pub struct VektaWasmEngine {
     session: EditorSession,
     viewport: Viewport,
+    page_cameras: HashMap<NodeId, CameraState>,
+    camera_page_id: NodeId,
+    last_doc_active_page: NodeId,
+    space_pan: bool,
     tool: ActiveTool,
     default_fill: RgbaColor,
     gesture: GestureState,
@@ -205,9 +225,18 @@ impl std::fmt::Debug for VektaWasmEngine {
 impl VektaWasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
+        let session = EditorSession::new_untitled();
+        let active_page = session.document().active_page;
+        let viewport = Viewport::default();
+        let mut page_cameras = HashMap::new();
+        page_cameras.insert(active_page, viewport.camera());
         Self {
-            session: EditorSession::new_untitled(),
-            viewport: Viewport::default(),
+            session,
+            viewport,
+            page_cameras,
+            camera_page_id: active_page,
+            last_doc_active_page: active_page,
+            space_pan: false,
             tool: ActiveTool::Select,
             default_fill: RgbaColor::DEFAULT_RECT_FILL,
             gesture: GestureState::Idle,
@@ -294,11 +323,93 @@ impl VektaWasmEngine {
 
     /// Fits and centers the active page within the canvas CSS bounds.
     pub fn fit_page(&mut self, css_width: f64, css_height: f64) -> Result<(), JsValue> {
+        self.sync_page_camera();
         if let Ok(page) = self.session.document().active_page_node() {
             self.viewport
                 .fit_page(page.width, page.height, css_width, css_height);
+            self.save_active_camera();
         }
         self.render()
+    }
+
+    /// Fits and centers the active page using the current viewport CSS size (`Ctrl+0` / `Shift+1`).
+    pub fn fit_active_page(&mut self) -> Result<(), JsValue> {
+        let (css_w, css_h) = self.viewport.css_size();
+        self.fit_page(css_w, css_h)
+    }
+
+    /// Updates Space-key pan override state without touching document state or history.
+    pub fn set_space_pan(&mut self, active: bool) {
+        self.space_pan = active;
+    }
+
+    /// Pans the canvas by `(dx_css, dy_css)` CSS pixels without affecting undo/dirty state.
+    pub fn pan_by(&mut self, dx_css: f64, dy_css: f64) -> Result<(), JsValue> {
+        self.sync_page_camera();
+        self.viewport.pan_by_css(dx_css, dy_css);
+        self.save_active_camera();
+        self.render()
+    }
+
+    /// Zooms by multiplicative `factor` centered on canvas CSS point `(css_x, css_y)`.
+    pub fn zoom_at(&mut self, css_x: f64, css_y: f64, factor: f64) -> Result<(), JsValue> {
+        self.sync_page_camera();
+        self.viewport.zoom_by_factor_at_css(css_x, css_y, factor);
+        self.save_active_camera();
+        self.render()
+    }
+
+    /// Zooms to exact `zoom` centered on canvas CSS point `(css_x, css_y)`.
+    pub fn zoom_to_at(&mut self, css_x: f64, css_y: f64, zoom: f64) -> Result<(), JsValue> {
+        self.sync_page_camera();
+        self.viewport.zoom_at_css(css_x, css_y, zoom);
+        self.save_active_camera();
+        self.render()
+    }
+
+    /// Steps zoom in (`direction > 0`) or out (`direction < 0`) around the canvas center (`Ctrl+=/−`).
+    pub fn zoom_step(&mut self, direction: i32) -> Result<(), JsValue> {
+        self.sync_page_camera();
+        self.viewport.zoom_step_around_center(direction);
+        self.save_active_camera();
+        self.render()
+    }
+
+    /// Resets zoom to 100% (`1.0`) centered on the current viewport (`Ctrl+1`).
+    pub fn zoom_100(&mut self) -> Result<(), JsValue> {
+        self.sync_page_camera();
+        self.viewport.zoom_100_around_center();
+        self.save_active_camera();
+        self.render()
+    }
+
+    /// Fits the current selection into the viewport (`Shift+2`); returns `false` if selection is empty.
+    pub fn zoom_selection(&mut self) -> Result<bool, JsValue> {
+        self.sync_page_camera();
+        let Some(bounds) = self.selection_bounds_on_active_page() else {
+            return Ok(false);
+        };
+        let (css_w, css_h) = self.viewport.css_size();
+        self.viewport.fit_rect(bounds, css_w, css_h, 8.0);
+        self.save_active_camera();
+        self.render()?;
+        Ok(true)
+    }
+
+    /// Returns the current camera pose and CSS viewport bounds as JSON.
+    pub fn camera_state_json(&self) -> Result<String, JsValue> {
+        let (css_width, css_height) = self.viewport.css_size();
+        let snapshot = CameraSnapshot {
+            pan_x: self.viewport.pan_x,
+            pan_y: self.viewport.pan_y,
+            zoom: self.viewport.zoom,
+            dpr: self.viewport.dpr,
+            css_width,
+            css_height,
+            min_zoom: MIN_ZOOM,
+            max_zoom: MAX_ZOOM,
+        };
+        serde_json::to_string(&snapshot).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn set_tool(&mut self, tool: &str) {
@@ -316,6 +427,17 @@ impl VektaWasmEngine {
     }
 
     pub fn pointer_down(&mut self, css_x: f64, css_y: f64, button: i16) -> Result<String, JsValue> {
+        if button == 1 || (button == 0 && self.space_pan) {
+            self.gesture = GestureState::Panning {
+                last_css: Point::new(css_x, css_y),
+            };
+            return serde_json::to_string(&PointerDownResult {
+                selection_changed: false,
+                cursor: "grabbing",
+            })
+            .map_err(|e| JsValue::from_str(&e.to_string()));
+        }
+
         if button != 0 {
             return serde_json::to_string(&PointerDownResult {
                 selection_changed: false,
@@ -377,16 +499,24 @@ impl VektaWasmEngine {
     }
 
     pub fn pointer_move(&mut self, css_x: f64, css_y: f64) -> Result<bool, JsValue> {
-        let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
         match &mut self.gesture {
             GestureState::Idle => Ok(false),
+            GestureState::Panning { last_css } => {
+                let dx = css_x - last_css.x;
+                let dy = css_y - last_css.y;
+                *last_css = Point::new(css_x, css_y);
+                self.viewport.pan_by_css(dx, dy);
+                self.save_active_camera();
+                self.render()?;
+                Ok(true)
+            }
             GestureState::CreatingRect { current_doc, .. } => {
-                *current_doc = doc_pt;
+                *current_doc = self.viewport.screen_css_to_doc(css_x, css_y);
                 self.render()?;
                 Ok(true)
             }
             GestureState::DraggingNodes { last_doc, .. } => {
-                *last_doc = doc_pt;
+                *last_doc = self.viewport.screen_css_to_doc(css_x, css_y);
                 self.render()?;
                 Ok(true)
             }
@@ -398,9 +528,13 @@ impl VektaWasmEngine {
         let gesture = std::mem::replace(&mut self.gesture, GestureState::Idle);
         let mut committed = false;
         let mut view_changed = false;
+        let mut camera_changed = false;
 
         match gesture {
             GestureState::Idle => {}
+            GestureState::Panning { .. } => {
+                camera_changed = true;
+            }
             GestureState::CreatingRect { start_doc, .. } => {
                 let raw_w = (doc_pt.x - start_doc.x).abs();
                 let raw_h = (doc_pt.y - start_doc.y).abs();
@@ -473,6 +607,7 @@ impl VektaWasmEngine {
         serde_json::to_string(&PointerUpResult {
             committed,
             view_changed,
+            camera_changed,
             active_tool,
         })
         .map_err(|e| JsValue::from_str(&e.to_string()))
@@ -507,6 +642,7 @@ impl VektaWasmEngine {
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
         self.render()?;
         serde_json::to_string(&res.summary).map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -517,6 +653,7 @@ impl VektaWasmEngine {
             .undo()
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
         self.render()?;
         serde_json::to_string(&res.summary).map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -527,6 +664,7 @@ impl VektaWasmEngine {
             .redo()
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
         self.render()?;
         serde_json::to_string(&res.summary).map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -588,6 +726,7 @@ impl VektaWasmEngine {
         self.session = EditorSession::from_document(doc, is_clean);
         self.gesture = GestureState::Idle;
         self.pending_journal.clear();
+        self.reset_cameras_for_session();
         self.render()
     }
 
@@ -600,6 +739,7 @@ impl VektaWasmEngine {
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.gesture = GestureState::Idle;
         self.pending_journal.clear();
+        self.reset_cameras_for_session();
         self.render()
     }
 
@@ -607,6 +747,7 @@ impl VektaWasmEngine {
         self.session = EditorSession::new_untitled();
         self.gesture = GestureState::Idle;
         self.pending_journal.clear();
+        self.reset_cameras_for_session();
         self.render()
     }
 
@@ -672,13 +813,101 @@ impl VektaWasmEngine {
 }
 
 impl VektaWasmEngine {
+    /// Returns the saved camera state for `page_id` if present.
+    pub fn saved_page_camera(&self, page_id: NodeId) -> Option<CameraState> {
+        if page_id == self.camera_page_id {
+            Some(self.viewport.camera())
+        } else {
+            self.page_cameras.get(&page_id).copied()
+        }
+    }
+
+    /// Switches camera tracking to `page_id`, saving the previous page camera and restoring or
+    /// fitting the target page camera without touching `Document`, revision, or undo history.
+    pub fn switch_camera_page(&mut self, target_page: NodeId) -> bool {
+        let Some(Node::Page(target_node)) = self.session.document().nodes.get(&target_page) else {
+            return false;
+        };
+        let target_w = target_node.width;
+        let target_h = target_node.height;
+        if target_page == self.camera_page_id {
+            return true;
+        }
+        if self
+            .session
+            .document()
+            .nodes
+            .contains_key(&self.camera_page_id)
+        {
+            self.page_cameras
+                .insert(self.camera_page_id, self.viewport.camera());
+        }
+        self.camera_page_id = target_page;
+        if let Some(&saved) = self.page_cameras.get(&target_page) {
+            self.viewport.set_camera(saved);
+        } else {
+            let (css_w, css_h) = self.viewport.css_size();
+            self.viewport.fit_page(target_w, target_h, css_w, css_h);
+            self.page_cameras
+                .insert(target_page, self.viewport.camera());
+        }
+        true
+    }
+
+    fn save_active_camera(&mut self) {
+        self.page_cameras
+            .insert(self.camera_page_id, self.viewport.camera());
+    }
+
+    fn sync_page_camera(&mut self) {
+        let doc_active = self.session.document().active_page;
+        if doc_active == self.last_doc_active_page {
+            return;
+        }
+        self.last_doc_active_page = doc_active;
+        let _ = self.switch_camera_page(doc_active);
+    }
+
+    fn reset_cameras_for_session(&mut self) {
+        self.page_cameras.clear();
+        let active = self.session.document().active_page;
+        self.camera_page_id = active;
+        self.last_doc_active_page = active;
+        if let Ok(page) = self.session.document().active_page_node() {
+            let (css_w, css_h) = self.viewport.css_size();
+            self.viewport
+                .fit_page(page.width, page.height, css_w, css_h);
+        }
+        self.page_cameras
+            .insert(self.camera_page_id, self.viewport.camera());
+    }
+
+    fn selection_bounds_on_active_page(&self) -> Option<Rect> {
+        let page = self.session.document().active_page_node().ok()?;
+        let mut union: Option<Rect> = None;
+        for &id in self.session.selection() {
+            if page.children.contains(&id)
+                && let Some(Node::Rect(rect)) = self.session.document().nodes.get(&id)
+            {
+                let r = rect.to_kurbo_rect();
+                union = Some(match union {
+                    Some(acc) => acc.union(r),
+                    None => r,
+                });
+            }
+        }
+        union
+    }
+
     fn build_render_inputs<'a>(
         session: &'a EditorSession,
         gesture: &GestureState,
         default_fill: RgbaColor,
     ) -> (std::borrow::Cow<'a, Document>, Option<RectPreview>) {
         match gesture {
-            GestureState::Idle => (std::borrow::Cow::Borrowed(session.document()), None),
+            GestureState::Idle | GestureState::Panning { .. } => {
+                (std::borrow::Cow::Borrowed(session.document()), None)
+            }
             GestureState::CreatingRect {
                 start_doc,
                 current_doc,
