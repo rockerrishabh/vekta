@@ -2,14 +2,21 @@ use std::collections::{HashMap, VecDeque};
 
 use kurbo::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vekta_core::math::{transformed_aabb, world_delta_to_local};
+use vekta_core::math::{NodePose, transformed_aabb, world_delta_to_local};
+use vekta_core::ops::{
+    AlignOption, DistributeAxis, SnapGuideLine, apply_preview_commands, build_align_commands,
+    build_distribute_commands, build_resize_multi_commands, build_resize_node_commands,
+    build_rotate_nodes_commands, movable_selected_roots, snap_drag_delta, solve_single_obb_resize,
+};
 use vekta_core::{
-    Document, EditorCommand, EditorSession, Node, NodeId, RecoveryRecord, RecoverySnapshot,
-    RgbaColor, Transaction, parse_recovery_journal,
+    Document, EditorCommand, EditorSession, GuideAxis, Node, NodeId, RecoveryRecord,
+    RecoverySnapshot, RgbaColor, Transaction, parse_recovery_journal,
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
-use vekta_render::{CameraState, CpuRenderer, MAX_ZOOM, MIN_ZOOM, RectPreview, Viewport};
+use vekta_render::{
+    CameraState, CpuRenderer, MAX_ZOOM, MIN_ZOOM, RectPreview, RenderOverlays, Viewport,
+};
 use wasm_bindgen::Clamped;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -31,10 +38,55 @@ enum GestureState {
         start_doc: Point,
         current_doc: Point,
     },
+    Marquee {
+        start_doc: Point,
+        current_doc: Point,
+        additive: bool,
+        initial_selection: Vec<NodeId>,
+    },
     DraggingNodes {
         start_doc: Point,
-        last_doc: Point,
+        current_doc: Point,
+        has_dragged: bool,
+        ctrl_bypass: bool,
+        pending_narrow: Option<NodeId>,
+        start_aabb: Rect,
         original_positions: Vec<(NodeId, f64, f64, Affine)>,
+        snap_lines: Vec<SnapGuideLine>,
+    },
+    ResizingSingle {
+        node_id: NodeId,
+        handle_frac: (f64, f64),
+        pose0: NodePose,
+        parent_world: Affine,
+        proportional_only: bool,
+        last_commands: Vec<EditorCommand>,
+    },
+    ResizingMulti {
+        roots: Vec<NodeId>,
+        handle_frac: (f64, f64),
+        start_aabb: Rect,
+        proportional_only: bool,
+        last_commands: Vec<EditorCommand>,
+    },
+    RotatingSelection {
+        roots: Vec<NodeId>,
+        pivot_doc: Point,
+        start_angle_deg: f64,
+        single_base_rot: Option<f64>,
+        last_commands: Vec<EditorCommand>,
+    },
+    CreatingGuide {
+        axis: GuideAxis,
+        position: f64,
+        over_canvas: bool,
+    },
+    DraggingGuide {
+        guide_id: NodeId,
+        axis: GuideAxis,
+        start_position: f64,
+        current_position: f64,
+        delete_on_release: bool,
     },
 }
 
@@ -437,6 +489,21 @@ impl VektaWasmEngine {
     }
 
     pub fn pointer_down(&mut self, css_x: f64, css_y: f64, button: i16) -> Result<String, JsValue> {
+        self.pointer_down_ex(css_x, css_y, button, false, false, false, 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_down_ex(
+        &mut self,
+        css_x: f64,
+        css_y: f64,
+        button: i16,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        click_count: u32,
+    ) -> Result<String, JsValue> {
+        let _ = alt;
         if button == 1 || (button == 0 && self.space_pan) {
             self.gesture = GestureState::Panning {
                 last_css: Point::new(css_x, css_y),
@@ -469,38 +536,191 @@ impl VektaWasmEngine {
                 cursor = "crosshair";
             }
             ActiveTool::Select => {
-                let active_page = self.session.active_page();
-                if let Some(hit_id) =
-                    self.session
-                        .document()
-                        .hit_test_page(active_page, doc_pt.x, doc_pt.y)
-                {
-                    if self.session.selection() != [hit_id] {
-                        self.session.set_selection(vec![hit_id]);
-                        selection_changed = true;
+                if let Some(control) = self.hit_test_selection_controls(doc_pt) {
+                    match control {
+                        HitControl::ResizeSingle {
+                            node_id,
+                            handle_frac,
+                            pose0,
+                            parent_world,
+                            proportional_only,
+                            cursor: hit_cursor,
+                        } => {
+                            self.gesture = GestureState::ResizingSingle {
+                                node_id,
+                                handle_frac,
+                                pose0,
+                                parent_world,
+                                proportional_only,
+                                last_commands: Vec::new(),
+                            };
+                            cursor = hit_cursor;
+                        }
+                        HitControl::ResizeMulti {
+                            roots,
+                            handle_frac,
+                            start_aabb,
+                            proportional_only,
+                            cursor: hit_cursor,
+                        } => {
+                            self.gesture = GestureState::ResizingMulti {
+                                roots,
+                                handle_frac,
+                                start_aabb,
+                                proportional_only,
+                                last_commands: Vec::new(),
+                            };
+                            cursor = hit_cursor;
+                        }
+                        HitControl::Rotate {
+                            roots,
+                            pivot_doc,
+                            single_base_rot,
+                        } => {
+                            let start_angle_deg = (doc_pt.y - pivot_doc.y)
+                                .atan2(doc_pt.x - pivot_doc.x)
+                                .to_degrees();
+                            self.gesture = GestureState::RotatingSelection {
+                                roots,
+                                pivot_doc,
+                                start_angle_deg,
+                                single_base_rot,
+                                last_commands: Vec::new(),
+                            };
+                            cursor = "grabbing";
+                        }
                     }
-                    let mut orig = Vec::new();
-                    if let Some((ox, oy)) = node_local_origin(self.session.document(), hit_id) {
-                        let parent_world = self
+                } else if let Some((guide_id, axis, pos)) = self.hit_test_guide(doc_pt) {
+                    self.gesture = GestureState::DraggingGuide {
+                        guide_id,
+                        axis,
+                        start_position: pos,
+                        current_position: pos,
+                        delete_on_release: false,
+                    };
+                    cursor = match axis {
+                        GuideAxis::Vertical => "col-resize",
+                        GuideAxis::Horizontal => "row-resize",
+                    };
+                } else {
+                    let active_page = self.session.active_page();
+                    let scope_id = self.session.editing_scope();
+                    let hit_opt = if ctrl {
+                        self.session
+                            .document()
+                            .hit_test_deepest(active_page, doc_pt.x, doc_pt.y)
+                    } else {
+                        self.session
+                            .document()
+                            .hit_test_scope(scope_id, doc_pt.x, doc_pt.y)
+                    };
+
+                    if !ctrl
+                        && !shift
+                        && click_count >= 2
+                        && let Some(hit_id) = hit_opt
+                        && matches!(
+                            self.session.document().nodes.get(&hit_id),
+                            Some(Node::Frame(_) | Node::Group(_))
+                        )
+                    {
+                        let _ = self.session.enter_scope(hit_id);
+                        let inner_hit = self
                             .session
                             .document()
-                            .parent_world_transform(hit_id)
-                            .unwrap_or(Affine::IDENTITY);
-                        orig.push((hit_id, ox, oy, parent_world));
-                    }
-                    self.gesture = GestureState::DraggingNodes {
-                        start_doc: doc_pt,
-                        last_doc: doc_pt,
-                        original_positions: orig,
-                    };
-                    cursor = "move";
-                } else {
-                    if !self.session.selection().is_empty() {
-                        self.session.set_selection(Vec::new());
+                            .hit_test_scope(hit_id, doc_pt.x, doc_pt.y);
+                        let next_sel = inner_hit.map_or_else(Vec::new, |id| vec![id]);
+                        if self.session.selection() != next_sel.as_slice() {
+                            self.session.set_selection(next_sel);
+                        }
                         selection_changed = true;
+                        self.gesture = GestureState::Idle;
+                        cursor = "default";
+                    } else if let Some(hit_id) = hit_opt {
+                        let mut drag_allowed = true;
+                        if shift {
+                            let mut next_sel = self.session.selection().to_vec();
+                            if let Some(idx) = next_sel.iter().position(|&id| id == hit_id) {
+                                next_sel.remove(idx);
+                                drag_allowed = false;
+                            } else {
+                                next_sel.push(hit_id);
+                            }
+                            self.session.set_selection(next_sel);
+                            selection_changed = true;
+                        } else if !self.session.selection().contains(&hit_id) || ctrl {
+                            self.session.set_selection(vec![hit_id]);
+                            selection_changed = true;
+                        }
+                        let pending_narrow = if !shift
+                            && !ctrl
+                            && self.session.selection().len() > 1
+                            && self.session.selection().contains(&hit_id)
+                        {
+                            Some(hit_id)
+                        } else {
+                            None
+                        };
+
+                        if drag_allowed && !self.session.selection().is_empty() {
+                            let roots = movable_selected_roots(
+                                self.session.document(),
+                                active_page,
+                                self.session.selection(),
+                            );
+                            let mut orig = Vec::with_capacity(roots.len());
+                            for &rid in &roots {
+                                if let Some((ox, oy)) =
+                                    node_local_origin(self.session.document(), rid)
+                                {
+                                    let parent_world = self
+                                        .session
+                                        .document()
+                                        .parent_world_transform(rid)
+                                        .unwrap_or(Affine::IDENTITY);
+                                    orig.push((rid, ox, oy, parent_world));
+                                }
+                            }
+                            if let Some(start_aabb) = self.roots_world_aabb(&roots)
+                                && !orig.is_empty()
+                            {
+                                self.gesture = GestureState::DraggingNodes {
+                                    start_doc: doc_pt,
+                                    current_doc: doc_pt,
+                                    has_dragged: false,
+                                    ctrl_bypass: ctrl,
+                                    pending_narrow,
+                                    start_aabb,
+                                    original_positions: orig,
+                                    snap_lines: Vec::new(),
+                                };
+                                cursor = "move";
+                            } else {
+                                self.gesture = GestureState::Idle;
+                                cursor = "default";
+                            }
+                        } else {
+                            self.gesture = GestureState::Idle;
+                            cursor = "default";
+                        }
+                    } else {
+                        let initial_selection = if shift {
+                            self.session.selection().to_vec()
+                        } else {
+                            if !self.session.selection().is_empty() {
+                                self.session.set_selection(Vec::new());
+                                selection_changed = true;
+                            }
+                            Vec::new()
+                        };
+                        self.gesture = GestureState::Marquee {
+                            start_doc: doc_pt,
+                            current_doc: doc_pt,
+                            additive: shift,
+                            initial_selection,
+                        };
+                        cursor = "crosshair";
                     }
-                    self.gesture = GestureState::Idle;
-                    cursor = "default";
                 }
             }
         }
@@ -514,6 +734,23 @@ impl VektaWasmEngine {
     }
 
     pub fn pointer_move(&mut self, css_x: f64, css_y: f64) -> Result<bool, JsValue> {
+        self.pointer_move_ex(css_x, css_y, false, false, false)
+    }
+
+    pub fn pointer_move_ex(
+        &mut self,
+        css_x: f64,
+        css_y: f64,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
+        let active_page = self.session.active_page();
+        let zoom = self.viewport.zoom;
+        let guides_visible = self.session.guides_visible();
+        let doc = self.session.document();
+
         match &mut self.gesture {
             GestureState::Idle => Ok(false),
             GestureState::Panning { last_css } => {
@@ -526,12 +763,174 @@ impl VektaWasmEngine {
                 Ok(true)
             }
             GestureState::CreatingRect { current_doc, .. } => {
-                *current_doc = self.viewport.screen_css_to_doc(css_x, css_y);
+                *current_doc = doc_pt;
                 self.render()?;
                 Ok(true)
             }
-            GestureState::DraggingNodes { last_doc, .. } => {
-                *last_doc = self.viewport.screen_css_to_doc(css_x, css_y);
+            GestureState::Marquee {
+                start_doc,
+                current_doc,
+                additive,
+                initial_selection,
+            } => {
+                *current_doc = doc_pt;
+                let marquee_rect = Rect::from_points(*start_doc, *current_doc);
+                let scope_id = self.session.editing_scope();
+                let mut hit_ids = doc.hit_test_marquee(scope_id, marquee_rect);
+                if *additive {
+                    let mut combined = initial_selection.clone();
+                    for id in hit_ids {
+                        if let Some(pos) = combined.iter().position(|&existing| existing == id) {
+                            combined.remove(pos);
+                        } else {
+                            combined.push(id);
+                        }
+                    }
+                    hit_ids = combined;
+                }
+                self.session.set_selection(hit_ids);
+                self.render()?;
+                Ok(true)
+            }
+            GestureState::DraggingNodes {
+                start_doc,
+                current_doc,
+                has_dragged,
+                ctrl_bypass,
+                start_aabb,
+                original_positions,
+                snap_lines,
+                ..
+            } => {
+                *current_doc = doc_pt;
+                *ctrl_bypass = ctrl;
+                if !*has_dragged && (doc_pt - *start_doc).hypot() * zoom >= 1.5 {
+                    *has_dragged = true;
+                }
+                if *has_dragged {
+                    let roots: Vec<NodeId> =
+                        original_positions.iter().map(|&(id, _, _, _)| id).collect();
+                    let raw_dx = doc_pt.x - start_doc.x;
+                    let raw_dy = doc_pt.y - start_doc.y;
+                    let snap = snap_drag_delta(
+                        doc,
+                        active_page,
+                        &roots,
+                        *start_aabb,
+                        raw_dx,
+                        raw_dy,
+                        zoom,
+                        guides_visible,
+                        ctrl,
+                    );
+                    *snap_lines = snap.guides;
+                } else {
+                    snap_lines.clear();
+                }
+                self.render()?;
+                Ok(true)
+            }
+            GestureState::ResizingSingle {
+                node_id,
+                handle_frac,
+                pose0,
+                parent_world,
+                proportional_only,
+                last_commands,
+            } => {
+                let (anchor_frac, new_size) = solve_single_obb_resize(
+                    *pose0,
+                    *parent_world,
+                    *handle_frac,
+                    doc_pt,
+                    shift || *proportional_only,
+                    alt,
+                );
+                *last_commands = build_resize_node_commands(doc, *node_id, anchor_frac, new_size);
+                self.render()?;
+                Ok(true)
+            }
+            GestureState::ResizingMulti {
+                roots,
+                handle_frac,
+                start_aabb,
+                proportional_only,
+                last_commands,
+            } => {
+                let box_pose = NodePose {
+                    x: start_aabb.x0,
+                    y: start_aabb.y0,
+                    width: start_aabb.width(),
+                    height: start_aabb.height(),
+                    rotation_deg: 0.0,
+                };
+                let (anchor_frac, new_size) = solve_single_obb_resize(
+                    box_pose,
+                    Affine::IDENTITY,
+                    *handle_frac,
+                    doc_pt,
+                    shift || *proportional_only,
+                    alt,
+                );
+                let (nx, ny) =
+                    vekta_core::math::resize_with_fixed_anchor(box_pose, anchor_frac, new_size);
+                let new_aabb = Rect::new(nx, ny, nx + new_size.0, ny + new_size.1);
+                *last_commands = build_resize_multi_commands(doc, roots, *start_aabb, new_aabb);
+                self.render()?;
+                Ok(true)
+            }
+            GestureState::RotatingSelection {
+                roots,
+                pivot_doc,
+                start_angle_deg,
+                single_base_rot,
+                last_commands,
+            } => {
+                let cur_angle = (doc_pt.y - pivot_doc.y)
+                    .atan2(doc_pt.x - pivot_doc.x)
+                    .to_degrees();
+                let raw_delta = cur_angle - *start_angle_deg;
+                let delta_deg = if shift {
+                    if let Some(base) = *single_base_rot {
+                        let snapped_total = ((base + raw_delta) / 15.0).round() * 15.0;
+                        snapped_total - base
+                    } else {
+                        (raw_delta / 15.0).round() * 15.0
+                    }
+                } else {
+                    raw_delta
+                };
+                *last_commands = build_rotate_nodes_commands(doc, roots, *pivot_doc, delta_deg);
+                self.render()?;
+                Ok(true)
+            }
+            GestureState::CreatingGuide {
+                axis,
+                position,
+                over_canvas,
+            } => {
+                *over_canvas = css_x >= 0.0 && css_y >= 0.0;
+                *position = match axis {
+                    GuideAxis::Vertical => doc_pt.x,
+                    GuideAxis::Horizontal => doc_pt.y,
+                };
+                self.render()?;
+                Ok(true)
+            }
+            GestureState::DraggingGuide {
+                axis,
+                current_position,
+                delete_on_release,
+                ..
+            } => {
+                *delete_on_release = match axis {
+                    GuideAxis::Vertical => css_x < 0.0,
+                    GuideAxis::Horizontal => css_y < 0.0,
+                };
+                *current_position = match axis {
+                    GuideAxis::Vertical => doc_pt.x,
+                    GuideAxis::Horizontal => doc_pt.y,
+                };
                 self.render()?;
                 Ok(true)
             }
@@ -539,6 +938,17 @@ impl VektaWasmEngine {
     }
 
     pub fn pointer_up(&mut self, css_x: f64, css_y: f64) -> Result<String, JsValue> {
+        self.pointer_up_ex(css_x, css_y, false, false, false)
+    }
+
+    pub fn pointer_up_ex(
+        &mut self,
+        css_x: f64,
+        css_y: f64,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<String, JsValue> {
         let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
         let gesture = std::mem::replace(&mut self.gesture, GestureState::Idle);
         let mut committed = false;
@@ -590,31 +1000,250 @@ impl VektaWasmEngine {
                 committed = true;
                 view_changed = true;
             }
+            GestureState::Marquee { .. } => {
+                view_changed = true;
+            }
             GestureState::DraggingNodes {
                 start_doc,
+                has_dragged,
+                pending_narrow,
+                start_aabb,
                 original_positions,
                 ..
             } => {
-                let world_dx = doc_pt.x - start_doc.x;
-                let world_dy = doc_pt.y - start_doc.y;
-                if (world_dx.abs() > 0.25 || world_dy.abs() > 0.25)
-                    && !original_positions.is_empty()
-                {
-                    let mut commands = Vec::with_capacity(original_positions.len());
-                    for &(node_id, _, _, parent_world) in &original_positions {
-                        if let Some(local_delta) =
-                            world_delta_to_local(parent_world, world_dx, world_dy)
-                        {
-                            commands.push(EditorCommand::MoveNodes {
-                                node_ids: vec![node_id],
-                                dx: local_delta.x,
-                                dy: local_delta.y,
-                            });
+                let moved = has_dragged || (doc_pt - start_doc).hypot() * self.viewport.zoom >= 1.5;
+                if !moved {
+                    if let Some(narrow_id) = pending_narrow {
+                        self.session.set_selection(vec![narrow_id]);
+                        view_changed = true;
+                    }
+                } else if !original_positions.is_empty() {
+                    let roots: Vec<NodeId> =
+                        original_positions.iter().map(|&(id, _, _, _)| id).collect();
+                    let raw_dx = doc_pt.x - start_doc.x;
+                    let raw_dy = doc_pt.y - start_doc.y;
+                    let snap = snap_drag_delta(
+                        self.session.document(),
+                        self.session.active_page(),
+                        &roots,
+                        start_aabb,
+                        raw_dx,
+                        raw_dy,
+                        self.viewport.zoom,
+                        self.session.guides_visible(),
+                        ctrl,
+                    );
+                    if snap.dx.abs() > 1e-6 || snap.dy.abs() > 1e-6 {
+                        let mut commands = Vec::with_capacity(original_positions.len());
+                        for &(node_id, _, _, parent_world) in &original_positions {
+                            if let Some(local_delta) =
+                                world_delta_to_local(parent_world, snap.dx, snap.dy)
+                            {
+                                commands.push(EditorCommand::MoveNodes {
+                                    node_ids: vec![node_id],
+                                    dx: local_delta.x,
+                                    dy: local_delta.y,
+                                });
+                            }
+                        }
+                        if !commands.is_empty() {
+                            let tx = Transaction::new(
+                                self.session.revision(),
+                                "Move Selection",
+                                commands,
+                            );
+                            let res = self
+                                .session
+                                .apply_transaction(tx)
+                                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                            self.pending_journal.push_back(res.recovery_record);
+                            committed = true;
+                            view_changed = true;
                         }
                     }
-                    if !commands.is_empty() {
-                        let tx =
-                            Transaction::new(self.session.revision(), "Move Selection", commands);
+                }
+            }
+            GestureState::ResizingSingle {
+                node_id,
+                handle_frac,
+                pose0,
+                parent_world,
+                proportional_only,
+                ..
+            } => {
+                let (anchor_frac, new_size) = solve_single_obb_resize(
+                    pose0,
+                    parent_world,
+                    handle_frac,
+                    doc_pt,
+                    shift || proportional_only,
+                    alt,
+                );
+                let commands = build_resize_node_commands(
+                    self.session.document(),
+                    node_id,
+                    anchor_frac,
+                    new_size,
+                );
+                if !commands.is_empty() {
+                    let tx =
+                        Transaction::new(self.session.revision(), "Resize Selection", commands);
+                    let res = self
+                        .session
+                        .apply_transaction(tx)
+                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    self.pending_journal.push_back(res.recovery_record);
+                    committed = true;
+                    view_changed = true;
+                }
+            }
+            GestureState::ResizingMulti {
+                roots,
+                handle_frac,
+                start_aabb,
+                proportional_only,
+                ..
+            } => {
+                let box_pose = NodePose {
+                    x: start_aabb.x0,
+                    y: start_aabb.y0,
+                    width: start_aabb.width(),
+                    height: start_aabb.height(),
+                    rotation_deg: 0.0,
+                };
+                let (anchor_frac, new_size) = solve_single_obb_resize(
+                    box_pose,
+                    Affine::IDENTITY,
+                    handle_frac,
+                    doc_pt,
+                    shift || proportional_only,
+                    alt,
+                );
+                let (nx, ny) =
+                    vekta_core::math::resize_with_fixed_anchor(box_pose, anchor_frac, new_size);
+                let new_aabb = Rect::new(nx, ny, nx + new_size.0, ny + new_size.1);
+                let commands = build_resize_multi_commands(
+                    self.session.document(),
+                    &roots,
+                    start_aabb,
+                    new_aabb,
+                );
+                if !commands.is_empty() {
+                    let tx =
+                        Transaction::new(self.session.revision(), "Resize Selection", commands);
+                    let res = self
+                        .session
+                        .apply_transaction(tx)
+                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    self.pending_journal.push_back(res.recovery_record);
+                    committed = true;
+                    view_changed = true;
+                }
+            }
+            GestureState::RotatingSelection {
+                roots,
+                pivot_doc,
+                start_angle_deg,
+                single_base_rot,
+                ..
+            } => {
+                let cur_angle = (doc_pt.y - pivot_doc.y)
+                    .atan2(doc_pt.x - pivot_doc.x)
+                    .to_degrees();
+                let raw_delta = cur_angle - start_angle_deg;
+                let delta_deg = if shift {
+                    if let Some(base) = single_base_rot {
+                        ((base + raw_delta) / 15.0).round() * 15.0 - base
+                    } else {
+                        (raw_delta / 15.0).round() * 15.0
+                    }
+                } else {
+                    raw_delta
+                };
+                let commands = build_rotate_nodes_commands(
+                    self.session.document(),
+                    &roots,
+                    pivot_doc,
+                    delta_deg,
+                );
+                if !commands.is_empty() {
+                    let tx =
+                        Transaction::new(self.session.revision(), "Rotate Selection", commands);
+                    let res = self
+                        .session
+                        .apply_transaction(tx)
+                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    self.pending_journal.push_back(res.recovery_record);
+                    committed = true;
+                    view_changed = true;
+                }
+            }
+            GestureState::CreatingGuide { axis, .. } => {
+                let over_canvas = css_x >= 0.0 && css_y >= 0.0;
+                if over_canvas {
+                    let position = match axis {
+                        GuideAxis::Vertical => doc_pt.x,
+                        GuideAxis::Horizontal => doc_pt.y,
+                    };
+                    let page_id = self.session.active_page();
+                    let tx = Transaction::new(
+                        self.session.revision(),
+                        "Create Guide",
+                        vec![EditorCommand::CreateGuide {
+                            id: NodeId::new(),
+                            page_id,
+                            axis,
+                            position,
+                        }],
+                    );
+                    let res = self
+                        .session
+                        .apply_transaction(tx)
+                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    self.pending_journal.push_back(res.recovery_record);
+                    committed = true;
+                    view_changed = true;
+                }
+            }
+            GestureState::DraggingGuide {
+                guide_id,
+                axis,
+                start_position,
+                ..
+            } => {
+                let delete_on_release = match axis {
+                    GuideAxis::Vertical => css_x < 0.0,
+                    GuideAxis::Horizontal => css_y < 0.0,
+                };
+                let page_id = self.session.active_page();
+                if delete_on_release {
+                    let tx = Transaction::new(
+                        self.session.revision(),
+                        "Delete Guide",
+                        vec![EditorCommand::DeleteGuide { page_id, guide_id }],
+                    );
+                    let res = self
+                        .session
+                        .apply_transaction(tx)
+                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    self.pending_journal.push_back(res.recovery_record);
+                    committed = true;
+                    view_changed = true;
+                } else {
+                    let position = match axis {
+                        GuideAxis::Vertical => doc_pt.x,
+                        GuideAxis::Horizontal => doc_pt.y,
+                    };
+                    if (position - start_position).abs() > 1e-4 {
+                        let tx = Transaction::new(
+                            self.session.revision(),
+                            "Move Guide",
+                            vec![EditorCommand::MoveGuide {
+                                page_id,
+                                guide_id,
+                                position,
+                            }],
+                        );
                         let res = self
                             .session
                             .apply_transaction(tx)
@@ -639,6 +1268,170 @@ impl VektaWasmEngine {
             active_tool,
         })
         .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Returns the appropriate CSS cursor while hovering idle at `(css_x, css_y)`.
+    pub fn hover_cursor(&self, css_x: f64, css_y: f64) -> String {
+        if self.space_pan {
+            return "grab".to_string();
+        }
+        if self.tool == ActiveTool::Rectangle {
+            return "crosshair".to_string();
+        }
+        let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
+        if let Some(control) = self.hit_test_selection_controls(doc_pt) {
+            return match control {
+                HitControl::ResizeSingle { cursor, .. }
+                | HitControl::ResizeMulti { cursor, .. } => cursor.to_string(),
+                HitControl::Rotate { .. } => "grab".to_string(),
+            };
+        }
+        if let Some((_, axis, _)) = self.hit_test_guide(doc_pt) {
+            return match axis {
+                GuideAxis::Vertical => "col-resize".to_string(),
+                GuideAxis::Horizontal => "row-resize".to_string(),
+            };
+        }
+        "default".to_string()
+    }
+
+    pub fn start_ruler_guide(&mut self, axis: &str, css_x: f64, css_y: f64) -> Result<(), JsValue> {
+        let parsed = match axis {
+            "vertical" => GuideAxis::Vertical,
+            _ => GuideAxis::Horizontal,
+        };
+        let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
+        let position = match parsed {
+            GuideAxis::Vertical => doc_pt.x,
+            GuideAxis::Horizontal => doc_pt.y,
+        };
+        self.session.set_guides_visible(true);
+        self.gesture = GestureState::CreatingGuide {
+            axis: parsed,
+            position,
+            over_canvas: css_x >= 0.0 && css_y >= 0.0,
+        };
+        self.render()
+    }
+
+    pub fn move_ruler_guide(&mut self, css_x: f64, css_y: f64) -> Result<(), JsValue> {
+        let _ = self.pointer_move_ex(css_x, css_y, false, false, false)?;
+        Ok(())
+    }
+
+    pub fn finish_ruler_guide(&mut self, css_x: f64, css_y: f64) -> Result<bool, JsValue> {
+        let raw = self.pointer_up_ex(css_x, css_y, false, false, false)?;
+        let res: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(res["committed"].as_bool().unwrap_or(false))
+    }
+
+    pub fn enter_scope(&mut self, container_id: &str) -> Result<(), JsValue> {
+        let id: NodeId = serde_json::from_str(&format!("\"{container_id}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid container_id: {e}")))?;
+        self.session
+            .enter_scope(id)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.render()
+    }
+
+    pub fn exit_scope(&mut self) -> Result<bool, JsValue> {
+        let exited = self.session.exit_scope();
+        if exited {
+            self.render()?;
+        }
+        Ok(exited)
+    }
+
+    pub fn set_guides_visible(&mut self, visible: bool) -> Result<(), JsValue> {
+        self.session.set_guides_visible(visible);
+        self.render()
+    }
+
+    pub fn align_selection(&mut self, option: &str) -> Result<bool, JsValue> {
+        let opt = match option {
+            "left" => AlignOption::Left,
+            "center_x" => AlignOption::CenterX,
+            "right" => AlignOption::Right,
+            "top" => AlignOption::Top,
+            "middle_y" => AlignOption::MiddleY,
+            "bottom" => AlignOption::Bottom,
+            _ => {
+                return Err(JsValue::from_str(&format!(
+                    "unknown align option: {option}"
+                )));
+            }
+        };
+        let commands = build_align_commands(
+            self.session.document(),
+            self.session.active_page(),
+            self.session.selection(),
+            opt,
+        );
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        let label = format!("Align {}", option.replace('_', " "));
+        let tx = Transaction::new(self.session.revision(), label, commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
+    }
+
+    pub fn distribute_selection(&mut self, axis: &str) -> Result<bool, JsValue> {
+        let dist_axis = match axis {
+            "horizontal" => DistributeAxis::Horizontal,
+            "vertical" => DistributeAxis::Vertical,
+            _ => {
+                return Err(JsValue::from_str(&format!(
+                    "unknown distribute axis: {axis}"
+                )));
+            }
+        };
+        let commands = build_distribute_commands(
+            self.session.document(),
+            self.session.active_page(),
+            self.session.selection(),
+            dist_axis,
+        );
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        let label = match dist_axis {
+            DistributeAxis::Horizontal => "Distribute Horizontally",
+            DistributeAxis::Vertical => "Distribute Vertically",
+        };
+        let tx = Transaction::new(self.session.revision(), label, commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
+    }
+
+    pub fn toggle_select_node(&mut self, node_id: &str, shift: bool) -> Result<(), JsValue> {
+        let id: NodeId = serde_json::from_str(&format!("\"{node_id}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid node_id: {e}")))?;
+        if shift {
+            let mut sel = self.session.selection().to_vec();
+            if let Some(pos) = sel.iter().position(|&existing| existing == id) {
+                sel.remove(pos);
+            } else {
+                sel.push(id);
+            }
+            self.session.set_selection(sel);
+        } else {
+            self.session.set_selection(vec![id]);
+        }
+        self.render()
     }
 
     pub fn cancel_gesture(&mut self) -> Result<bool, JsValue> {
@@ -780,8 +1573,12 @@ impl VektaWasmEngine {
     }
 
     pub fn render(&mut self) -> Result<(), JsValue> {
-        let (render_doc, preview) =
-            Self::build_render_inputs(&self.session, &self.gesture, self.default_fill);
+        let (render_doc, overlays) = Self::build_render_inputs(
+            &self.session,
+            &self.gesture,
+            self.default_fill,
+            &self.viewport,
+        );
         let active_page = self.session.active_page();
         let selection = self.session.selection();
 
@@ -812,11 +1609,11 @@ impl VektaWasmEngine {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 gpu.renderer
-                    .render_to_surface_view(
+                    .render_to_surface_view_with_overlays(
                         render_doc.as_ref(),
                         active_page,
                         selection,
-                        preview,
+                        &overlays,
                         &self.viewport,
                         &view,
                         gpu.config.format,
@@ -826,11 +1623,11 @@ impl VektaWasmEngine {
                 Ok(())
             }
             RenderBackend::Cpu(ctx) => {
-                let (w, h, rgba) = self.cpu_renderer.render_rgba(
+                let (w, h, rgba) = self.cpu_renderer.render_rgba_with_overlays(
                     render_doc.as_ref(),
                     active_page,
                     selection,
-                    preview,
+                    &overlays,
                     &self.viewport,
                 );
                 let img = ImageData::new_with_u8_clamped_array_and_sh(Clamped(&rgba), w, h)
@@ -841,6 +1638,29 @@ impl VektaWasmEngine {
             }
         }
     }
+}
+
+enum HitControl {
+    ResizeSingle {
+        node_id: NodeId,
+        handle_frac: (f64, f64),
+        pose0: NodePose,
+        parent_world: Affine,
+        proportional_only: bool,
+        cursor: &'static str,
+    },
+    ResizeMulti {
+        roots: Vec<NodeId>,
+        handle_frac: (f64, f64),
+        start_aabb: Rect,
+        proportional_only: bool,
+        cursor: &'static str,
+    },
+    Rotate {
+        roots: Vec<NodeId>,
+        pivot_doc: Point,
+        single_base_rot: Option<f64>,
+    },
 }
 
 impl VektaWasmEngine {
@@ -941,14 +1761,176 @@ impl VektaWasmEngine {
         union
     }
 
+    fn roots_world_aabb(&self, roots: &[NodeId]) -> Option<Rect> {
+        let doc = self.session.document();
+        let mut union: Option<Rect> = None;
+        for &id in roots {
+            let node = doc.nodes.get(&id)?;
+            let world = doc.world_transform(id).ok()?;
+            let (w, h) = node.size();
+            let aabb = transformed_aabb(world, w, h);
+            union = Some(match union {
+                Some(acc) => acc.union(aabb),
+                None => aabb,
+            });
+        }
+        union
+    }
+
+    fn hit_test_guide(&self, doc_pt: Point) -> Option<(NodeId, GuideAxis, f64)> {
+        if !self.session.guides_visible() {
+            return None;
+        }
+        let page = self.session.active_page_node().ok()?;
+        let tol = 5.0 / self.viewport.zoom.max(1e-6);
+        for g in &page.guides {
+            let dist = match g.axis {
+                GuideAxis::Vertical => (doc_pt.x - g.position).abs(),
+                GuideAxis::Horizontal => (doc_pt.y - g.position).abs(),
+            };
+            if dist <= tol {
+                return Some((g.id, g.axis, g.position));
+            }
+        }
+        None
+    }
+
+    fn hit_test_selection_controls(&self, doc_pt: Point) -> Option<HitControl> {
+        let doc = self.session.document();
+        let active_page = self.session.active_page();
+        let roots: Vec<NodeId> = movable_selected_roots(doc, active_page, self.session.selection())
+            .into_iter()
+            .filter(|&id| doc.is_effectively_visible(id))
+            .collect();
+        if roots.is_empty() {
+            return None;
+        }
+
+        let proportional_only = doc.selection_requires_proportional_resize(&roots);
+        let zoom = self.viewport.zoom.max(1e-6);
+        let handle_tol_css = 6.5;
+
+        let handle_fracs: &[(f64, f64)] = if proportional_only {
+            &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        } else {
+            &[
+                (0.0, 0.0),
+                (0.5, 0.0),
+                (1.0, 0.0),
+                (1.0, 0.5),
+                (1.0, 1.0),
+                (0.5, 1.0),
+                (0.0, 1.0),
+                (0.0, 0.5),
+            ]
+        };
+
+        if roots.len() == 1 {
+            let id = roots[0];
+            let pose0 = doc.node_pose(id)?;
+            let world = doc.world_transform(id).ok()?;
+            let parent_world = doc.parent_world_transform(id).ok()?;
+            let [a, b, _, _, _, _] = world.as_coeffs();
+            let world_rot = b.atan2(a).to_degrees();
+
+            for &frac in handle_fracs {
+                let pt_doc = world * Point::new(frac.0 * pose0.width, frac.1 * pose0.height);
+                if (pt_doc - doc_pt).hypot() * zoom <= handle_tol_css {
+                    return Some(HitControl::ResizeSingle {
+                        node_id: id,
+                        handle_frac: frac,
+                        pose0,
+                        parent_world,
+                        proportional_only,
+                        cursor: resize_cursor_for_handle(frac, world_rot),
+                    });
+                }
+            }
+
+            let local_pt = world.inverse() * doc_pt;
+            let outside_box = local_pt.x < 0.0
+                || local_pt.x > pose0.width
+                || local_pt.y < 0.0
+                || local_pt.y > pose0.height;
+            if outside_box {
+                for &(fx, fy) in &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    let pt_doc = world * Point::new(fx * pose0.width, fy * pose0.height);
+                    let dist_css = (pt_doc - doc_pt).hypot() * zoom;
+                    if dist_css > handle_tol_css && dist_css <= 18.0 {
+                        let pivot_doc = world * Point::new(pose0.width * 0.5, pose0.height * 0.5);
+                        return Some(HitControl::Rotate {
+                            roots: vec![id],
+                            pivot_doc,
+                            single_base_rot: Some(pose0.rotation_deg),
+                        });
+                    }
+                }
+            }
+            None
+        } else {
+            let start_aabb = self.roots_world_aabb(&roots)?;
+            for &frac in handle_fracs {
+                let pt_doc = Point::new(
+                    start_aabb.x0 + frac.0 * start_aabb.width(),
+                    start_aabb.y0 + frac.1 * start_aabb.height(),
+                );
+                if (pt_doc - doc_pt).hypot() * zoom <= handle_tol_css {
+                    return Some(HitControl::ResizeMulti {
+                        roots,
+                        handle_frac: frac,
+                        start_aabb,
+                        proportional_only,
+                        cursor: resize_cursor_for_handle(frac, 0.0),
+                    });
+                }
+            }
+            if !start_aabb.contains(doc_pt) {
+                for &(fx, fy) in &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    let pt_doc = Point::new(
+                        start_aabb.x0 + fx * start_aabb.width(),
+                        start_aabb.y0 + fy * start_aabb.height(),
+                    );
+                    let dist_css = (pt_doc - doc_pt).hypot() * zoom;
+                    if dist_css > handle_tol_css && dist_css <= 18.0 {
+                        return Some(HitControl::Rotate {
+                            roots,
+                            pivot_doc: start_aabb.center(),
+                            single_base_rot: None,
+                        });
+                    }
+                }
+            }
+            None
+        }
+    }
+
     fn build_render_inputs<'a>(
         session: &'a EditorSession,
         gesture: &GestureState,
         default_fill: RgbaColor,
-    ) -> (std::borrow::Cow<'a, Document>, Option<RectPreview>) {
+        viewport: &Viewport,
+    ) -> (std::borrow::Cow<'a, Document>, RenderOverlays) {
+        let doc = session.document();
+        let active_page = session.active_page();
+        let roots = movable_selected_roots(doc, active_page, session.selection());
+        let proportional_handles_only = doc.selection_requires_proportional_resize(&roots);
+        let scope = session.editing_scope();
+        let editing_scope = if scope != active_page {
+            Some(scope)
+        } else {
+            None
+        };
+
+        let mut overlays = RenderOverlays {
+            guides_visible: session.guides_visible(),
+            editing_scope,
+            proportional_handles_only,
+            ..Default::default()
+        };
+
         match gesture {
             GestureState::Idle | GestureState::Panning { .. } => {
-                (std::borrow::Cow::Borrowed(session.document()), None)
+                (std::borrow::Cow::Borrowed(doc), overlays)
             }
             GestureState::CreatingRect {
                 start_doc,
@@ -958,28 +1940,54 @@ impl VektaWasmEngine {
                 let y = start_doc.y.min(current_doc.y);
                 let width = (current_doc.x - start_doc.x).abs().max(1.0);
                 let height = (current_doc.y - start_doc.y).abs().max(1.0);
-                (
-                    std::borrow::Cow::Borrowed(session.document()),
-                    Some(RectPreview {
-                        x,
-                        y,
-                        width,
-                        height,
-                        fill: default_fill,
-                    }),
-                )
+                overlays.preview = Some(RectPreview {
+                    x,
+                    y,
+                    width,
+                    height,
+                    fill: default_fill,
+                });
+                (std::borrow::Cow::Borrowed(doc), overlays)
+            }
+            GestureState::Marquee {
+                start_doc,
+                current_doc,
+                ..
+            } => {
+                overlays.marquee = Some(Rect::from_points(*start_doc, *current_doc));
+                (std::borrow::Cow::Borrowed(doc), overlays)
             }
             GestureState::DraggingNodes {
                 start_doc,
-                last_doc,
+                current_doc,
+                has_dragged,
+                ctrl_bypass,
+                start_aabb,
                 original_positions,
+                snap_lines,
                 ..
             } => {
-                let world_dx = last_doc.x - start_doc.x;
-                let world_dy = last_doc.y - start_doc.y;
-                let mut preview_doc = session.document().clone();
+                if !*has_dragged {
+                    return (std::borrow::Cow::Borrowed(doc), overlays);
+                }
+                let roots: Vec<NodeId> =
+                    original_positions.iter().map(|&(id, _, _, _)| id).collect();
+                let raw_dx = current_doc.x - start_doc.x;
+                let raw_dy = current_doc.y - start_doc.y;
+                let snap = snap_drag_delta(
+                    doc,
+                    active_page,
+                    &roots,
+                    *start_aabb,
+                    raw_dx,
+                    raw_dy,
+                    viewport.zoom,
+                    session.guides_visible(),
+                    *ctrl_bypass,
+                );
+                let mut preview_doc = doc.clone();
                 for &(node_id, ox, oy, parent_world) in original_positions {
-                    if let Some(delta) = world_delta_to_local(parent_world, world_dx, world_dy) {
+                    if let Some(delta) = world_delta_to_local(parent_world, snap.dx, snap.dy) {
                         set_node_local_origin(
                             &mut preview_doc,
                             node_id,
@@ -988,9 +1996,60 @@ impl VektaWasmEngine {
                         );
                     }
                 }
-                (std::borrow::Cow::Owned(preview_doc), None)
+                overlays.snap_lines = snap_lines.clone();
+                (std::borrow::Cow::Owned(preview_doc), overlays)
+            }
+            GestureState::ResizingSingle { last_commands, .. }
+            | GestureState::ResizingMulti { last_commands, .. }
+            | GestureState::RotatingSelection { last_commands, .. } => {
+                if last_commands.is_empty() {
+                    return (std::borrow::Cow::Borrowed(doc), overlays);
+                }
+                let mut preview_doc = doc.clone();
+                apply_preview_commands(&mut preview_doc, last_commands);
+                (std::borrow::Cow::Owned(preview_doc), overlays)
+            }
+            GestureState::CreatingGuide {
+                axis,
+                position,
+                over_canvas,
+            } => {
+                if *over_canvas {
+                    overlays.guide_preview = Some((*axis, *position));
+                }
+                (std::borrow::Cow::Borrowed(doc), overlays)
+            }
+            GestureState::DraggingGuide {
+                guide_id,
+                axis,
+                current_position,
+                delete_on_release,
+                ..
+            } => {
+                overlays.active_guide_id = Some(*guide_id);
+                if !*delete_on_release {
+                    overlays.guide_preview = Some((*axis, *current_position));
+                }
+                (std::borrow::Cow::Borrowed(doc), overlays)
             }
         }
+    }
+}
+
+fn resize_cursor_for_handle(frac: (f64, f64), world_rot_deg: f64) -> &'static str {
+    let base_angle = match frac {
+        (fx, fy) if (fx - 0.5).abs() > 0.25 || (fy - 0.5).abs() > 0.25 => {
+            (fy - 0.5).atan2(fx - 0.5).to_degrees()
+        }
+        _ => return "default",
+    };
+    let total = (base_angle + world_rot_deg).rem_euclid(180.0);
+    let sector = ((total + 22.5) / 45.0).floor() as i32 % 4;
+    match sector {
+        0 => "ew-resize",
+        1 => "nwse-resize",
+        2 => "ns-resize",
+        _ => "nesw-resize",
     }
 }
 

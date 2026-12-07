@@ -5,8 +5,10 @@ pub mod scene;
 pub use cpu::CpuRenderer;
 pub use gpu::{GpuRenderError, GpuRenderer};
 pub use scene::{
-    CameraState, MAX_ZOOM, MIN_ZOOM, PAGE_BORDER_COLOR, PAGE_SHADOW_COLOR, PASTEBOARD_COLOR,
-    RectPreview, SELECTION_ACCENT, SceneSink, Viewport, render_document_to_sink,
+    CameraState, GUIDE_COLOR, MAX_ZOOM, MIN_ZOOM, PAGE_BORDER_COLOR, PAGE_SHADOW_COLOR,
+    PASTEBOARD_COLOR, RectPreview, RenderOverlays, SCOPE_OUTLINE_COLOR, SELECTION_ACCENT,
+    SNAP_GUIDE_COLOR, SceneSink, Viewport, render_document_to_sink,
+    render_document_to_sink_with_overlays,
 };
 
 /// Pixel comparison summary between two RGBA8 buffers (`vello_cpu` vs `vello_gpu`).

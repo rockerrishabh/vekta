@@ -963,3 +963,481 @@ fn rotated_drag_resize_anchor_reparent_and_nested_group_refit() {
     session.undo().unwrap();
     assert!(session.document().nodes.contains_key(&grp_id));
 }
+
+#[test]
+fn guide_lifecycle_undo_redo_and_v2_archive_persistence() {
+    use vekta_core::{GuideAxis, read_vekta_archive, write_vekta_archive};
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let g_vert = NodeId::new();
+    let g_horiz = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Guides",
+            vec![
+                EditorCommand::CreateGuide {
+                    id: g_vert,
+                    page_id,
+                    axis: GuideAxis::Vertical,
+                    position: 320.0,
+                },
+                EditorCommand::CreateGuide {
+                    id: g_horiz,
+                    page_id,
+                    axis: GuideAxis::Horizontal,
+                    position: 180.0,
+                },
+            ],
+        ))
+        .unwrap();
+    assert_eq!(session.active_page_node().unwrap().guides.len(), 2);
+
+    // Toggle guide visibility -> zero revision bump, zero dirtying
+    let rev_before = session.revision();
+    session.set_guides_visible(false);
+    assert!(!session.view_state().guides_visible);
+    assert_eq!(session.revision(), rev_before);
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move Guide",
+            vec![EditorCommand::MoveGuide {
+                page_id,
+                guide_id: g_vert,
+                position: 480.0,
+            }],
+        ))
+        .unwrap();
+    assert!(
+        (session
+            .active_page_node()
+            .unwrap()
+            .guides
+            .iter()
+            .find(|g| g.id == g_vert)
+            .unwrap()
+            .position
+            - 480.0)
+            .abs()
+            < 1e-9
+    );
+
+    // Undo MoveGuide in 1 step
+    session.undo().unwrap();
+    assert!(
+        (session
+            .active_page_node()
+            .unwrap()
+            .guides
+            .iter()
+            .find(|g| g.id == g_vert)
+            .unwrap()
+            .position
+            - 320.0)
+            .abs()
+            < 1e-9
+    );
+    session.redo().unwrap();
+
+    // Persist in .vekta v2 archive and reopen
+    let pkg = vekta_core::VektaPackage::from_document(
+        session.document().clone(),
+        "0.1.0-alpha.3",
+        1,
+        1,
+        std::collections::BTreeMap::new(),
+    );
+    let mut buf = Vec::new();
+    write_vekta_archive(std::io::Cursor::new(&mut buf), &pkg).unwrap();
+    let reopened = read_vekta_archive(std::io::Cursor::new(&buf)).unwrap();
+    assert_eq!(
+        reopened.document.page_node(page_id).unwrap().guides.len(),
+        2
+    );
+
+    // DeleteGuide and undo
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Delete Guide",
+            vec![EditorCommand::DeleteGuide {
+                page_id,
+                guide_id: g_horiz,
+            }],
+        ))
+        .unwrap();
+    assert_eq!(session.active_page_node().unwrap().guides.len(), 1);
+    session.undo().unwrap();
+    assert_eq!(session.active_page_node().unwrap().guides.len(), 2);
+}
+
+#[test]
+fn align_top_and_distribute_in_30_deg_frame_and_mixed_parents() {
+    use vekta_core::math::transformed_aabb;
+    use vekta_core::ops::{
+        AlignOption, DistributeAxis, build_align_commands, build_distribute_commands,
+    };
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let f30_id = NodeId::new();
+    let r1_id = NodeId::new();
+    let r2_id = NodeId::new();
+    let r3_id = NodeId::new();
+    let outside_id = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Setup 30 deg Frame Children",
+            vec![
+                EditorCommand::CreateFrame {
+                    id: f30_id,
+                    parent_id: page_id,
+                    name: Some("Frame 30".into()),
+                    x: 300.0,
+                    y: 200.0,
+                    width: 500.0,
+                    height: 300.0,
+                    rotation_deg: 30.0,
+                    fill: Some(RgbaColor::WHITE),
+                    clip_content: false,
+                },
+                EditorCommand::CreateRectangle {
+                    id: r1_id,
+                    page_id: f30_id,
+                    name: Some("R1".into()),
+                    x: 20.0,
+                    y: 30.0,
+                    width: 60.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: r2_id,
+                    page_id: f30_id,
+                    name: Some("R2".into()),
+                    x: 150.0,
+                    y: 90.0,
+                    width: 80.0,
+                    height: 50.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: r3_id,
+                    page_id: f30_id,
+                    name: Some("R3".into()),
+                    x: 340.0,
+                    y: 60.0,
+                    width: 60.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::SetNodeTransform {
+                    node_id: r2_id,
+                    x: 150.0,
+                    y: 90.0,
+                    width: 80.0,
+                    height: 50.0,
+                    rotation_deg: 15.0,
+                },
+                EditorCommand::CreateRectangle {
+                    id: outside_id,
+                    page_id,
+                    name: Some("Outside".into()),
+                    x: 900.0,
+                    y: 80.0,
+                    width: 60.0,
+                    height: 40.0,
+                    fill: RgbaColor::BLACK,
+                },
+            ],
+        ))
+        .unwrap();
+
+    // Shared-parent Align Top inside 30° frame aligns transformed local y0 along frame's local X axis
+    let align_cmds = build_align_commands(
+        session.document(),
+        page_id,
+        &[r1_id, r2_id, r3_id],
+        AlignOption::Top,
+    );
+    assert!(!align_cmds.is_empty());
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Align Top",
+            align_cmds,
+        ))
+        .unwrap();
+
+    let a1 = transformed_aabb(session.document().nodes[&r1_id].local_affine(), 60.0, 40.0);
+    let a2 = transformed_aabb(session.document().nodes[&r2_id].local_affine(), 80.0, 50.0);
+    let a3 = transformed_aabb(session.document().nodes[&r3_id].local_affine(), 60.0, 40.0);
+    assert!((a1.y0 - a2.y0).abs() < 1e-9);
+    assert!((a1.y0 - a3.y0).abs() < 1e-9);
+
+    // Distribute Horizontal inside 30° frame keeps outermost two (r1, r3) fixed and equalizes gaps
+    let x1_before = a1.x0;
+    let x3_before = a3.x1;
+    let dist_cmds = build_distribute_commands(
+        session.document(),
+        page_id,
+        &[r1_id, r2_id, r3_id],
+        DistributeAxis::Horizontal,
+    );
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Distribute H",
+            dist_cmds,
+        ))
+        .unwrap();
+    let d1 = transformed_aabb(session.document().nodes[&r1_id].local_affine(), 60.0, 40.0);
+    let d2 = transformed_aabb(session.document().nodes[&r2_id].local_affine(), 80.0, 50.0);
+    let d3 = transformed_aabb(session.document().nodes[&r3_id].local_affine(), 60.0, 40.0);
+    assert!((d1.x0 - x1_before).abs() < 1e-9);
+    assert!((d3.x1 - x3_before).abs() < 1e-9);
+    let gap12 = d2.x0 - d1.x1;
+    let gap23 = d3.x0 - d2.x1;
+    assert!((gap12 - gap23).abs() < 1e-9, "gap12={gap12} gap23={gap23}");
+
+    // Undo Distribute in 1 step
+    session.undo().unwrap();
+    let a2_undone = transformed_aabb(session.document().nodes[&r2_id].local_affine(), 80.0, 50.0);
+    assert!((a2_undone.x0 - a2.x0).abs() < 1e-9);
+
+    // Mixed-parent Align Top aligns world page-space y0 across frame child and page child
+    let mixed_cmds = build_align_commands(
+        session.document(),
+        page_id,
+        &[r1_id, outside_id],
+        AlignOption::Top,
+    );
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Mixed Align Top",
+            mixed_cmds,
+        ))
+        .unwrap();
+    let w_r1 = transformed_aabb(
+        session.document().world_transform(r1_id).unwrap(),
+        60.0,
+        40.0,
+    );
+    let w_out = transformed_aabb(
+        session.document().world_transform(outside_id).unwrap(),
+        60.0,
+        40.0,
+    );
+    assert!((w_r1.y0 - w_out.y0).abs() < 1e-6);
+}
+
+#[test]
+fn drag_snap_zoom_thresholds_locked_visible_hidden_and_group_resize() {
+    use vekta_core::ops::{build_resize_node_commands, snap_drag_delta};
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let target_locked = NodeId::new();
+    let hidden_id = NodeId::new();
+    let mover_id = NodeId::new();
+    let grp_id = NodeId::new();
+    let g_child1 = NodeId::new();
+    let g_child2 = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Snap & Group Fixture",
+            vec![
+                EditorCommand::CreateRectangle {
+                    id: target_locked,
+                    page_id,
+                    name: None,
+                    x: 300.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 80.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::SetLocked {
+                    node_id: target_locked,
+                    locked: true,
+                },
+                EditorCommand::CreateRectangle {
+                    id: hidden_id,
+                    page_id,
+                    name: None,
+                    x: 700.0,
+                    y: 100.0,
+                    width: 80.0,
+                    height: 80.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::SetVisibility {
+                    node_id: hidden_id,
+                    visible: false,
+                },
+                EditorCommand::CreateRectangle {
+                    id: mover_id,
+                    page_id,
+                    name: None,
+                    x: 100.0,
+                    y: 100.0,
+                    width: 60.0,
+                    height: 60.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: g_child1,
+                    page_id,
+                    name: None,
+                    x: 200.0,
+                    y: 400.0,
+                    width: 50.0,
+                    height: 50.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: g_child2,
+                    page_id,
+                    name: None,
+                    x: 250.0,
+                    y: 400.0,
+                    width: 50.0,
+                    height: 50.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateGroup {
+                    id: grp_id,
+                    parent_id: page_id,
+                    name: Some("G".into()),
+                    child_ids: vec![g_child1, g_child2],
+                },
+            ],
+        ))
+        .unwrap();
+
+    let mover_aabb = kurbo::Rect::new(100.0, 100.0, 160.0, 160.0);
+    // Align mover's left edge (100 + dx) toward locked target_locked.x0 (300) -> exact delta = 200.
+    // At 50% zoom (tol = 12.0), raw_dx = 188.5 (dist 11.5 <= 12) snaps to 200.0.
+    let s50 = snap_drag_delta(
+        session.document(),
+        page_id,
+        &[mover_id],
+        mover_aabb,
+        188.5,
+        0.0,
+        0.5,
+        true,
+        false,
+    );
+    assert!((s50.dx - 200.0).abs() < 1e-9);
+    assert!(!s50.guides.is_empty());
+
+    // At 200% zoom (tol = 3.0), raw_dx = 196.5 (dist 3.5 > 3.0) does NOT snap; 197.5 snaps.
+    let no200 = snap_drag_delta(
+        session.document(),
+        page_id,
+        &[mover_id],
+        mover_aabb,
+        196.5,
+        0.0,
+        2.0,
+        true,
+        false,
+    );
+    assert!((no200.dx - 196.5).abs() < 1e-9);
+    let yes200 = snap_drag_delta(
+        session.document(),
+        page_id,
+        &[mover_id],
+        mover_aabb,
+        197.5,
+        0.0,
+        2.0,
+        true,
+        false,
+    );
+    assert!((yes200.dx - 200.0).abs() < 1e-9);
+
+    // Hidden node at x=700 must NOT attract snap
+    let hidden_miss = snap_drag_delta(
+        session.document(),
+        page_id,
+        &[mover_id],
+        mover_aabb,
+        598.0,
+        0.0,
+        1.0,
+        true,
+        false,
+    );
+    assert!((hidden_miss.dx - 598.0).abs() < 1e-9);
+
+    // Ctrl bypass disables snapping dynamically
+    let bypassed = snap_drag_delta(
+        session.document(),
+        page_id,
+        &[mover_id],
+        mover_aabb,
+        197.5,
+        0.0,
+        2.0,
+        true,
+        true,
+    );
+    assert!((bypassed.dx - 197.5).abs() < 1e-9);
+
+    // Rotate g_child1 25° -> Group now requires proportional corner handles only!
+    let pose_c1 = session.document().node_pose(g_child1).unwrap();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Rotate Child",
+            vec![EditorCommand::SetNodeTransform {
+                node_id: g_child1,
+                x: pose_c1.x,
+                y: pose_c1.y,
+                width: pose_c1.width,
+                height: pose_c1.height,
+                rotation_deg: 25.0,
+            }],
+        ))
+        .unwrap();
+    assert!(
+        session
+            .document()
+            .selection_requires_proportional_resize(&[grp_id])
+    );
+
+    // Resize rotated group proportionally 2x from top-left anchor -> children scale without shear and undo in 1 step
+    let g_pose = session.document().node_pose(grp_id).unwrap();
+    let tl_before = session.document().world_corners(grp_id).unwrap()[0];
+    let resize_cmds = build_resize_node_commands(
+        session.document(),
+        grp_id,
+        (0.0, 0.0),
+        (g_pose.width * 2.0, g_pose.height * 2.0),
+    );
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Resize Group 2x",
+            resize_cmds,
+        ))
+        .unwrap();
+    let tl_after = session.document().world_corners(grp_id).unwrap()[0];
+    assert!((tl_after.x - tl_before.x).abs() < 1e-6);
+    assert!((tl_after.y - tl_before.y).abs() < 1e-6);
+    assert!((session.document().node_pose(g_child1).unwrap().width - 100.0).abs() < 1e-6);
+
+    session.undo().unwrap();
+    assert!((session.document().node_pose(g_child1).unwrap().width - 50.0).abs() < 1e-6);
+}

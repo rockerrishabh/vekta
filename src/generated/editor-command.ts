@@ -125,11 +125,36 @@ export type EditorCommand =
       node_id: NodeId;
       type: "rename_node";
       [k: string]: unknown;
+    }
+  | {
+      axis: GuideAxis;
+      id: NodeId;
+      page_id: NodeId;
+      position: number;
+      type: "create_guide";
+      [k: string]: unknown;
+    }
+  | {
+      guide_id: NodeId;
+      page_id: NodeId;
+      position: number;
+      type: "move_guide";
+      [k: string]: unknown;
+    }
+  | {
+      guide_id: NodeId;
+      page_id: NodeId;
+      type: "delete_guide";
+      [k: string]: unknown;
     };
 /**
  * Stable identifier for any node in the scene graph.
  */
 export type NodeId = string;
+/**
+ * Orientation axis for a page guide line.
+ */
+export type GuideAxis = "horizontal" | "vertical";
 /**
  * Unique identifier for a committed editor transaction.
  */

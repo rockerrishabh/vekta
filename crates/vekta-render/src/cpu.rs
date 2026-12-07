@@ -4,7 +4,7 @@ use vello_cpu::{
     Level, Pixmap, RasterizerSettings, RenderContext, RenderMode, RenderSettings, Resources,
 };
 
-use crate::scene::{RectPreview, Viewport, render_document_to_sink};
+use crate::scene::{RectPreview, RenderOverlays, Viewport, render_document_to_sink_with_overlays};
 
 /// Reusable `vello_cpu` renderer for GPU-less headless tests and runtime CPU fallback.
 pub struct CpuRenderer {
@@ -66,14 +66,30 @@ impl CpuRenderer {
         preview: Option<RectPreview>,
         viewport: &Viewport,
     ) -> (u32, u32, Vec<u8>) {
+        let overlays = RenderOverlays {
+            preview,
+            ..Default::default()
+        };
+        self.render_rgba_with_overlays(doc, active_page, selection, &overlays, viewport)
+    }
+
+    /// Renders `doc` with interactive overlays into straight (unpremultiplied) RGBA8 bytes.
+    pub fn render_rgba_with_overlays(
+        &mut self,
+        doc: &Document,
+        active_page: NodeId,
+        selection: &[NodeId],
+        overlays: &RenderOverlays,
+        viewport: &Viewport,
+    ) -> (u32, u32, Vec<u8>) {
         self.ensure_size(viewport.width_px, viewport.height_px);
         self.ctx.reset();
-        render_document_to_sink(
+        render_document_to_sink_with_overlays(
             &mut self.ctx,
             doc,
             active_page,
             selection,
-            preview,
+            overlays,
             viewport,
         );
         self.ctx.flush();

@@ -9,6 +9,10 @@ export type NodeId = string;
  * Unique identifier for a Vekta document.
  */
 export type DocumentId = string;
+/**
+ * Orientation axis for a page guide line.
+ */
+export type GuideAxis = "horizontal" | "vertical";
 
 /**
  * Derived read-only view of the editor state exposed to React UI panels.
@@ -19,6 +23,9 @@ export interface EditorViewState {
   can_undo: boolean;
   dirty: boolean;
   document_id: DocumentId;
+  editing_scope_id: NodeId;
+  guides: Guide[];
+  guides_visible: boolean;
   layers: LayerItemView[];
   page_background: RgbaColor;
   page_height: number;
@@ -27,10 +34,20 @@ export interface EditorViewState {
   pages: PageSummaryView[];
   redo_label?: string | null;
   revision: number;
+  selected_node?: SelectedNodeView | null;
   selected_rect?: SelectedRectView | null;
   selection: NodeId[];
   title: string;
   undo_label?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * A per-page alignment guide positioned in page coordinates.
+ */
+export interface Guide {
+  axis: GuideAxis;
+  id: NodeId;
+  position: number;
   [k: string]: unknown;
 }
 /**
@@ -65,6 +82,24 @@ export interface PageSummaryView {
   id: NodeId;
   name: string;
   width: number;
+  [k: string]: unknown;
+}
+/**
+ * Selected node details for the inspector panel (`rectangle`, `frame`, or `group`).
+ */
+export interface SelectedNodeView {
+  clip_content?: boolean | null;
+  fill?: RgbaColor | null;
+  height: number;
+  id: NodeId;
+  kind: string;
+  locked: boolean;
+  name: string;
+  rotation_deg: number;
+  visible: boolean;
+  width: number;
+  x: number;
+  y: number;
   [k: string]: unknown;
 }
 /**

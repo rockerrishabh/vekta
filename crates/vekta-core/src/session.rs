@@ -8,7 +8,7 @@ use crate::command::{
 };
 use crate::error::CoreError;
 use crate::format::{HistoryEntry, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot};
-use crate::model::{Document, DocumentId, Node, NodeId, PageNode, RgbaColor, TransactionId};
+use crate::model::{Document, DocumentId, Guide, Node, NodeId, PageNode, RgbaColor, TransactionId};
 
 /// Compact page metadata exposed to the UI page bar and view state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -27,6 +27,9 @@ pub struct EditorViewState {
     pub revision: u64,
     pub dirty: bool,
     pub active_page_id: NodeId,
+    pub editing_scope_id: NodeId,
+    pub guides_visible: bool,
+    pub guides: Vec<Guide>,
     pub pages: Vec<PageSummaryView>,
     pub page_name: String,
     pub page_width: f64,
@@ -35,6 +38,7 @@ pub struct EditorViewState {
     pub layers: Vec<LayerItemView>,
     pub selection: Vec<NodeId>,
     pub selected_rect: Option<SelectedRectView>,
+    pub selected_node: Option<SelectedNodeView>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub undo_label: Option<String>,
@@ -52,6 +56,23 @@ pub struct LayerItemView {
     pub visible: bool,
     pub locked: bool,
     pub fill: Option<RgbaColor>,
+}
+
+/// Selected node details for the inspector panel (`rectangle`, `frame`, or `group`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectedNodeView {
+    pub id: NodeId,
+    pub kind: String,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub rotation_deg: f64,
+    pub fill: Option<RgbaColor>,
+    pub clip_content: Option<bool>,
+    pub visible: bool,
+    pub locked: bool,
 }
 
 /// Selected rectangle details for the inspector panel.
@@ -80,7 +101,10 @@ pub struct CommittedMutation {
 pub struct EditorSession {
     document: Document,
     active_page: NodeId,
+    editing_scope: NodeId,
+    page_scopes: HashMap<NodeId, NodeId>,
     page_selections: HashMap<NodeId, Vec<NodeId>>,
+    guides_visible: bool,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     selection: Vec<NodeId>,
@@ -101,7 +125,10 @@ impl EditorSession {
         Self {
             document,
             active_page,
+            editing_scope: active_page,
+            page_scopes: HashMap::new(),
             page_selections: HashMap::new(),
+            guides_visible: true,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             selection: Vec::new(),
@@ -125,7 +152,10 @@ impl EditorSession {
         let mut session = Self {
             document: snapshot.document,
             active_page: initial_page,
+            editing_scope: initial_page,
+            page_scopes: HashMap::new(),
             page_selections: HashMap::new(),
+            guides_visible: true,
             undo_stack: snapshot.undo_stack,
             redo_stack: snapshot.redo_stack,
             selection: Vec::new(),
@@ -133,6 +163,7 @@ impl EditorSession {
         };
         session.replay_recovery_records(records)?;
         session.ensure_valid_active_page();
+        session.ensure_valid_editing_scope();
         Ok(session)
     }
 
@@ -144,6 +175,49 @@ impl EditorSession {
     #[must_use]
     pub fn active_page(&self) -> NodeId {
         self.active_page
+    }
+
+    #[must_use]
+    pub fn editing_scope(&self) -> NodeId {
+        self.editing_scope
+    }
+
+    #[must_use]
+    pub fn guides_visible(&self) -> bool {
+        self.guides_visible
+    }
+
+    pub fn set_guides_visible(&mut self, visible: bool) {
+        self.guides_visible = visible;
+    }
+
+    /// Enters a `Frame` or `Group` container on the active page as the current editing scope.
+    pub fn enter_scope(&mut self, container_id: NodeId) -> Result<(), CoreError> {
+        if self.document.parent_page_of(container_id) != Some(self.active_page) {
+            return Err(CoreError::NodeNotFound(container_id));
+        }
+        match self.document.nodes.get(&container_id) {
+            Some(Node::Page(_) | Node::Frame(_) | Node::Group(_)) => {}
+            Some(_) => return Err(CoreError::NotAContainer(container_id)),
+            None => return Err(CoreError::NodeNotFound(container_id)),
+        }
+        self.editing_scope = container_id;
+        self.page_scopes.insert(self.active_page, container_id);
+        Ok(())
+    }
+
+    /// Exits the current container scope one level up toward the active page without touching document state.
+    pub fn exit_scope(&mut self) -> bool {
+        if self.editing_scope == self.active_page {
+            return false;
+        }
+        self.editing_scope = self
+            .document
+            .parent_of(self.editing_scope)
+            .unwrap_or(self.active_page);
+        self.ensure_valid_editing_scope();
+        self.set_selection(Vec::new());
+        true
     }
 
     pub fn active_page_node(&self) -> Result<&PageNode, CoreError> {
@@ -185,7 +259,11 @@ impl EditorSession {
         }
         self.page_selections
             .insert(self.active_page, self.selection.clone());
+        self.page_scopes
+            .insert(self.active_page, self.editing_scope);
         self.active_page = page_id;
+        self.editing_scope = self.page_scopes.get(&page_id).copied().unwrap_or(page_id);
+        self.ensure_valid_editing_scope();
         let restored = self
             .page_selections
             .get(&page_id)
@@ -268,6 +346,7 @@ impl EditorSession {
         self.redo_stack.clear();
         self.document = next_doc;
         self.ensure_valid_active_page();
+        self.ensure_valid_editing_scope();
 
         // Prune deleted nodes from selection; auto-select newly created non-page nodes on active page.
         self.selection.retain(|id| {
@@ -315,6 +394,7 @@ impl EditorSession {
         self.document = next_doc;
         self.redo_stack.push(entry);
         self.ensure_valid_active_page();
+        self.ensure_valid_editing_scope();
         self.selection.retain(|id| {
             self.document.nodes.contains_key(id)
                 && self.document.parent_page_of(*id) == Some(self.active_page)
@@ -365,6 +445,7 @@ impl EditorSession {
             inverse,
         });
         self.ensure_valid_active_page();
+        self.ensure_valid_editing_scope();
         self.selection.retain(|id| {
             self.document.nodes.contains_key(id)
                 && self.document.parent_page_of(*id) == Some(self.active_page)
@@ -473,12 +554,13 @@ impl EditorSession {
             .collect();
 
         let page = self.active_page_node();
-        let (page_name, page_width, page_height, page_background, children) = match page {
+        let (page_name, page_width, page_height, page_background, guides, children) = match page {
             Ok(p) => (
                 p.name.clone(),
                 p.width,
                 p.height,
                 p.background,
+                p.guides.clone(),
                 p.children.as_slice(),
             ),
             Err(_) => (
@@ -486,6 +568,7 @@ impl EditorSession {
                 Document::DEFAULT_PAGE_WIDTH,
                 Document::DEFAULT_PAGE_HEIGHT,
                 RgbaColor::WHITE,
+                Vec::new(),
                 &[][..],
             ),
         };
@@ -510,12 +593,67 @@ impl EditorSession {
             }
         });
 
+        let selected_node = if self.selection.len() == 1 {
+            self.selection
+                .first()
+                .and_then(|id| match self.document.nodes.get(id) {
+                    Some(Node::Rect(r)) => Some(SelectedNodeView {
+                        id: r.id,
+                        kind: "rectangle".to_string(),
+                        name: r.name.clone(),
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                        rotation_deg: r.rotation_deg,
+                        fill: Some(r.fill),
+                        clip_content: None,
+                        visible: r.visible,
+                        locked: r.locked,
+                    }),
+                    Some(Node::Frame(f)) => Some(SelectedNodeView {
+                        id: f.id,
+                        kind: "frame".to_string(),
+                        name: f.name.clone(),
+                        x: f.x,
+                        y: f.y,
+                        width: f.width,
+                        height: f.height,
+                        rotation_deg: f.rotation_deg,
+                        fill: f.fill,
+                        clip_content: Some(f.clip_content),
+                        visible: f.visible,
+                        locked: f.locked,
+                    }),
+                    Some(Node::Group(g)) => Some(SelectedNodeView {
+                        id: g.id,
+                        kind: "group".to_string(),
+                        name: g.name.clone(),
+                        x: g.x,
+                        y: g.y,
+                        width: g.width,
+                        height: g.height,
+                        rotation_deg: g.rotation_deg,
+                        fill: None,
+                        clip_content: None,
+                        visible: g.visible,
+                        locked: g.locked,
+                    }),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
         EditorViewState {
             document_id: self.document.id,
             title: self.document.title.clone(),
             revision: self.document.revision,
             dirty: self.is_dirty(),
             active_page_id: self.active_page,
+            editing_scope_id: self.editing_scope,
+            guides_visible: self.guides_visible,
+            guides,
             pages,
             page_name,
             page_width,
@@ -524,6 +662,7 @@ impl EditorSession {
             layers,
             selection: self.selection.clone(),
             selected_rect,
+            selected_node,
             can_undo: !self.undo_stack.is_empty(),
             can_redo: !self.redo_stack.is_empty(),
             undo_label: self.undo_stack.last().map(|e| e.label.clone()),
@@ -540,6 +679,19 @@ impl EditorSession {
         {
             self.active_page = self.document.initial_active_page().unwrap_or_default();
         }
+    }
+
+    fn ensure_valid_editing_scope(&mut self) {
+        let valid = self.document.parent_page_of(self.editing_scope) == Some(self.active_page)
+            && matches!(
+                self.document.nodes.get(&self.editing_scope),
+                Some(Node::Page(_) | Node::Frame(_) | Node::Group(_))
+            );
+        if !valid {
+            self.editing_scope = self.active_page;
+        }
+        self.page_scopes
+            .insert(self.active_page, self.editing_scope);
     }
 
     fn collect_layer_views(&self, children: &[NodeId], depth: usize, out: &mut Vec<LayerItemView>) {

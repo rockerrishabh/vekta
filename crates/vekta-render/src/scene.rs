@@ -1,6 +1,7 @@
-use kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke};
+use kurbo::{Affine, BezPath, Line, Point, Rect, Shape, Stroke};
 use peniko::Color;
-use vekta_core::{Document, Node, NodeId, RgbaColor};
+use vekta_core::math::transformed_aabb;
+use vekta_core::{Document, GuideAxis, Node, NodeId, RgbaColor, SnapGuideLine};
 
 /// Pasteboard background color behind pages in dark studio mode (`#18181B`).
 pub const PASTEBOARD_COLOR: Color = Color::from_rgba8(24, 24, 27, 255);
@@ -12,6 +13,12 @@ pub const PAGE_BORDER_COLOR: Color = Color::from_rgba8(63, 63, 70, 255);
 pub const FRAME_BORDER_COLOR: Color = Color::from_rgba8(113, 113, 122, 180);
 /// Selection outline and handle accent color (`#3B82F6`).
 pub const SELECTION_ACCENT: Color = Color::from_rgba8(59, 130, 246, 255);
+/// Persistent guide line color (`#06B6D4`).
+pub const GUIDE_COLOR: Color = Color::from_rgba8(6, 182, 212, 215);
+/// Active / snapped alignment guide color (`#F43F5E`).
+pub const SNAP_GUIDE_COLOR: Color = Color::from_rgba8(244, 63, 94, 240);
+/// Entered container scope outline color.
+pub const SCOPE_OUTLINE_COLOR: Color = Color::from_rgba8(148, 163, 184, 150);
 
 /// Minimum supported viewport zoom factor (2%).
 pub const MIN_ZOOM: f64 = 0.02;
@@ -207,10 +214,39 @@ pub struct RectPreview {
     pub fill: RgbaColor,
 }
 
+/// Interactive canvas overlays rendered identically on both `vello_gpu` and `vello_cpu`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderOverlays {
+    pub preview: Option<RectPreview>,
+    pub marquee: Option<Rect>,
+    pub guides_visible: bool,
+    pub active_guide_id: Option<NodeId>,
+    pub guide_preview: Option<(GuideAxis, f64)>,
+    pub snap_lines: Vec<SnapGuideLine>,
+    pub editing_scope: Option<NodeId>,
+    pub proportional_handles_only: bool,
+}
+
+impl Default for RenderOverlays {
+    fn default() -> Self {
+        Self {
+            preview: None,
+            marquee: None,
+            guides_visible: true,
+            active_guide_id: None,
+            guide_preview: None,
+            snap_lines: Vec::new(),
+            editing_scope: None,
+            proportional_handles_only: false,
+        }
+    }
+}
+
 /// Backend-agnostic 2D drawing sink implemented by both `vello_gpu::Scene` and `vello_cpu::RenderContext`.
 pub trait SceneSink {
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect);
     fn stroke_rect(&mut self, transform: Affine, color: Color, width: f64, rect: Rect);
+    fn stroke_line(&mut self, transform: Affine, color: Color, width: f64, p0: Point, p1: Point);
     fn push_clip_rect(&mut self, transform: Affine, rect: Rect);
     fn pop_clip(&mut self);
 }
@@ -227,6 +263,14 @@ impl SceneSink for vello_gpu::Scene {
         self.set_paint(color);
         self.set_stroke(Stroke::new(width));
         vello_gpu::Scene::stroke_rect(self, &rect);
+    }
+
+    fn stroke_line(&mut self, transform: Affine, color: Color, width: f64, p0: Point, p1: Point) {
+        let path: BezPath = Line::new(p0, p1).to_path(0.1);
+        self.set_transform(transform);
+        self.set_paint(color);
+        self.set_stroke(Stroke::new(width));
+        vello_gpu::Scene::stroke_path(self, &path);
     }
 
     fn push_clip_rect(&mut self, transform: Affine, rect: Rect) {
@@ -252,6 +296,14 @@ impl SceneSink for vello_cpu::RenderContext {
         self.set_paint(color);
         self.set_stroke(Stroke::new(width));
         vello_cpu::RenderContext::stroke_rect(self, &rect);
+    }
+
+    fn stroke_line(&mut self, transform: Affine, color: Color, width: f64, p0: Point, p1: Point) {
+        let path: BezPath = Line::new(p0, p1).to_path(0.1);
+        self.set_transform(transform);
+        self.set_paint(color);
+        self.set_stroke(Stroke::new(width));
+        vello_cpu::RenderContext::stroke_path(self, &path);
     }
 
     fn push_clip_rect(&mut self, transform: Affine, rect: Rect) {
@@ -321,6 +373,22 @@ pub fn render_document_to_sink<S: SceneSink>(
     preview: Option<RectPreview>,
     viewport: &Viewport,
 ) {
+    let overlays = RenderOverlays {
+        preview,
+        ..Default::default()
+    };
+    render_document_to_sink_with_overlays(sink, doc, active_page, selection, &overlays, viewport);
+}
+
+/// Builds the complete editor scene including guides, snap lines, marquee, and 8-handle OBB controls.
+pub fn render_document_to_sink_with_overlays<S: SceneSink>(
+    sink: &mut S,
+    doc: &Document,
+    active_page: NodeId,
+    selection: &[NodeId],
+    overlays: &RenderOverlays,
+    viewport: &Viewport,
+) {
     // 1. Fill full canvas pasteboard
     let full_canvas = Rect::new(
         0.0,
@@ -332,8 +400,11 @@ pub fn render_document_to_sink<S: SceneSink>(
 
     let doc_xform = viewport.doc_to_pixel_affine();
     let inv_zoom = 1.0 / viewport.zoom.max(0.01);
+    let (css_w, css_h) = viewport.css_size();
+    let view_min = viewport.screen_css_to_doc(0.0, 0.0);
+    let view_max = viewport.screen_css_to_doc(css_w, css_h);
 
-    // 2. Active page artboard
+    // 2. Active page artboard & children
     if let Ok(page) = doc.page_node(active_page) {
         let page_rect = page.to_kurbo_rect();
         let shadow_offset = 6.0 * inv_zoom;
@@ -351,42 +422,234 @@ pub fn render_document_to_sink<S: SceneSink>(
         for &child_id in &page.children {
             render_node_tree(sink, doc, child_id, Affine::IDENTITY, doc_xform, inv_zoom);
         }
+
+        // 4. Persistent user guides (spanning visible viewport)
+        if overlays.guides_visible {
+            let line_w = 1.0 * inv_zoom;
+            for guide in &page.guides {
+                if overlays.active_guide_id == Some(guide.id) && overlays.guide_preview.is_some() {
+                    continue;
+                }
+                match guide.axis {
+                    GuideAxis::Vertical => {
+                        sink.stroke_line(
+                            doc_xform,
+                            GUIDE_COLOR,
+                            line_w,
+                            Point::new(guide.position, view_min.y),
+                            Point::new(guide.position, view_max.y),
+                        );
+                    }
+                    GuideAxis::Horizontal => {
+                        sink.stroke_line(
+                            doc_xform,
+                            GUIDE_COLOR,
+                            line_w,
+                            Point::new(view_min.x, guide.position),
+                            Point::new(view_max.x, guide.position),
+                        );
+                    }
+                }
+            }
+        }
     }
 
-    // 4. Optional live creation preview
-    if let Some(p) = preview {
+    // Active live guide drag / creation preview
+    if let Some((axis, pos)) = overlays.guide_preview {
+        let line_w = 1.25 * inv_zoom;
+        match axis {
+            GuideAxis::Vertical => {
+                sink.stroke_line(
+                    doc_xform,
+                    GUIDE_COLOR,
+                    line_w,
+                    Point::new(pos, view_min.y),
+                    Point::new(pos, view_max.y),
+                );
+            }
+            GuideAxis::Horizontal => {
+                sink.stroke_line(
+                    doc_xform,
+                    GUIDE_COLOR,
+                    line_w,
+                    Point::new(view_min.x, pos),
+                    Point::new(view_max.x, pos),
+                );
+            }
+        }
+    }
+
+    // Highlight entered container scope when inside a Frame or Group
+    if let Some(scope_id) = overlays.editing_scope
+        && scope_id != active_page
+        && let Some(scope_node) = doc.nodes.get(&scope_id)
+        && let Ok(world) = doc.world_transform(scope_id)
+    {
+        let (sw, sh) = scope_node.size();
+        sink.stroke_rect(
+            doc_xform * world,
+            SCOPE_OUTLINE_COLOR,
+            1.0 * inv_zoom,
+            Rect::new(0.0, 0.0, sw, sh),
+        );
+    }
+
+    // 5. Optional live creation preview
+    if let Some(p) = overlays.preview {
         let preview_rect = Rect::new(p.x, p.y, p.x + p.width, p.y + p.height);
         let fill = Color::from_rgba8(p.fill.r, p.fill.g, p.fill.b, 140);
         sink.fill_rect(doc_xform, fill, preview_rect);
         sink.stroke_rect(doc_xform, SELECTION_ACCENT, 1.5 * inv_zoom, preview_rect);
     }
 
-    // 5. Crisp selection outline and corner handles
+    // 6. Active snap guide lines during drag
+    for line in &overlays.snap_lines {
+        let width = 1.0 * inv_zoom;
+        match line.axis {
+            GuideAxis::Vertical => {
+                sink.stroke_line(
+                    doc_xform,
+                    SNAP_GUIDE_COLOR,
+                    width,
+                    Point::new(line.position, line.start),
+                    Point::new(line.position, line.end),
+                );
+            }
+            GuideAxis::Horizontal => {
+                sink.stroke_line(
+                    doc_xform,
+                    SNAP_GUIDE_COLOR,
+                    width,
+                    Point::new(line.start, line.position),
+                    Point::new(line.end, line.position),
+                );
+            }
+        }
+    }
+
+    // 7. Crisp OBB / selection outlines and 4- or 8-handle squares
+    let visible_selected: Vec<NodeId> = doc
+        .dedup_selected_roots(selection)
+        .into_iter()
+        .filter(|&id| {
+            !matches!(doc.nodes.get(&id), Some(Node::Page(_)) | None)
+                && doc.parent_page_of(id) == Some(active_page)
+                && doc.is_effectively_visible(id)
+        })
+        .collect();
+
     let handle_half = 3.5 * inv_zoom;
     let stroke_w = 1.5 * inv_zoom;
-    for &selected_id in selection {
-        let Some(node) = doc.nodes.get(&selected_id) else {
-            continue;
-        };
-        if matches!(node, Node::Page(_)) || doc.parent_page_of(selected_id) != Some(active_page) {
-            continue;
+
+    if visible_selected.len() == 1 {
+        let selected_id = visible_selected[0];
+        if let Some(node) = doc.nodes.get(&selected_id)
+            && let Ok(world) = doc.world_transform(selected_id)
+        {
+            let (w, h) = node.size();
+            let r = Rect::new(0.0, 0.0, w, h);
+            sink.stroke_rect(doc_xform * world, SELECTION_ACCENT, stroke_w, r);
+            if !doc.is_effectively_locked(selected_id) {
+                draw_box_handles(
+                    sink,
+                    doc_xform,
+                    world,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    handle_half,
+                    inv_zoom,
+                    overlays.proportional_handles_only,
+                );
+            }
         }
-        let Ok(world) = doc.world_transform(selected_id) else {
-            continue;
-        };
-        let (w, h) = node.size();
-        let r = Rect::new(0.0, 0.0, w, h);
-        sink.stroke_rect(doc_xform * world, SELECTION_ACCENT, stroke_w, r);
-        for (lx, ly) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
-            let corner = world * Point::new(lx, ly);
-            let handle = Rect::new(
-                corner.x - handle_half,
-                corner.y - handle_half,
-                corner.x + handle_half,
-                corner.y + handle_half,
-            );
-            sink.fill_rect(doc_xform, Color::WHITE, handle);
-            sink.stroke_rect(doc_xform, SELECTION_ACCENT, 1.0 * inv_zoom, handle);
+    } else if visible_selected.len() > 1 {
+        let mut union: Option<Rect> = None;
+        let mut all_locked = true;
+        for &id in &visible_selected {
+            if !doc.is_effectively_locked(id) {
+                all_locked = false;
+            }
+            if let Some(node) = doc.nodes.get(&id)
+                && let Ok(world) = doc.world_transform(id)
+            {
+                let (w, h) = node.size();
+                sink.stroke_rect(
+                    doc_xform * world,
+                    Color::from_rgba8(59, 130, 246, 115),
+                    1.0 * inv_zoom,
+                    Rect::new(0.0, 0.0, w, h),
+                );
+                let aabb = transformed_aabb(world, w, h);
+                union = Some(match union {
+                    Some(acc) => acc.union(aabb),
+                    None => aabb,
+                });
+            }
         }
+        if let Some(u) = union {
+            sink.stroke_rect(doc_xform, SELECTION_ACCENT, stroke_w, u);
+            if !all_locked {
+                draw_box_handles(
+                    sink,
+                    doc_xform,
+                    Affine::IDENTITY,
+                    u.x0,
+                    u.y0,
+                    u.width(),
+                    u.height(),
+                    handle_half,
+                    inv_zoom,
+                    overlays.proportional_handles_only,
+                );
+            }
+        }
+    }
+
+    // 8. Marquee drag rectangle on top
+    if let Some(m) = overlays.marquee {
+        let norm = m.abs();
+        sink.fill_rect(doc_xform, Color::from_rgba8(59, 130, 246, 28), norm);
+        sink.stroke_rect(doc_xform, SELECTION_ACCENT, 1.0 * inv_zoom, norm);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_box_handles<S: SceneSink>(
+    sink: &mut S,
+    doc_xform: Affine,
+    world: Affine,
+    x0: f64,
+    y0: f64,
+    w: f64,
+    h: f64,
+    handle_half: f64,
+    inv_zoom: f64,
+    corners_only: bool,
+) {
+    let corners = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)];
+    let edges = [
+        (x0 + w * 0.5, y0),
+        (x0 + w, y0 + h * 0.5),
+        (x0 + w * 0.5, y0 + h),
+        (x0, y0 + h * 0.5),
+    ];
+    let mut points = Vec::with_capacity(8);
+    points.extend_from_slice(&corners);
+    if !corners_only {
+        points.extend_from_slice(&edges);
+    }
+
+    for (lx, ly) in points {
+        let pt = world * Point::new(lx, ly);
+        let handle = Rect::new(
+            pt.x - handle_half,
+            pt.y - handle_half,
+            pt.x + handle_half,
+            pt.y + handle_half,
+        );
+        sink.fill_rect(doc_xform, Color::WHITE, handle);
+        sink.stroke_rect(doc_xform, SELECTION_ACCENT, 1.0 * inv_zoom, handle);
     }
 }

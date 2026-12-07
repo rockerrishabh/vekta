@@ -19,6 +19,18 @@
     "document_id": {
       "$ref": "#/$defs/DocumentId"
     },
+    "editing_scope_id": {
+      "$ref": "#/$defs/NodeId"
+    },
+    "guides": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Guide"
+      }
+    },
+    "guides_visible": {
+      "type": "boolean"
+    },
     "layers": {
       "type": "array",
       "items": {
@@ -56,6 +68,16 @@
       "format": "uint64",
       "minimum": 0
     },
+    "selected_node": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SelectedNodeView"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "selected_rect": {
       "anyOf": [
         {
@@ -88,6 +110,9 @@
     "revision",
     "dirty",
     "active_page_id",
+    "editing_scope_id",
+    "guides_visible",
+    "guides",
     "pages",
     "page_name",
     "page_width",
@@ -103,6 +128,35 @@
       "description": "Unique identifier for a Vekta document.",
       "type": "string",
       "format": "uuid"
+    },
+    "Guide": {
+      "description": "A per-page alignment guide positioned in page coordinates.",
+      "type": "object",
+      "properties": {
+        "axis": {
+          "$ref": "#/$defs/GuideAxis"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "position": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "axis",
+        "position"
+      ]
+    },
+    "GuideAxis": {
+      "description": "Orientation axis for a page guide line.",
+      "type": "string",
+      "enum": [
+        "horizontal",
+        "vertical"
+      ]
     },
     "LayerItemView": {
       "description": "Layer tree item derived from Rust scene state.",
@@ -217,6 +271,75 @@
         "g",
         "b",
         "a"
+      ]
+    },
+    "SelectedNodeView": {
+      "description": "Selected node details for the inspector panel (`rectangle`, `frame`, or `group`).",
+      "type": "object",
+      "properties": {
+        "clip_content": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "fill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height",
+        "rotation_deg",
+        "visible",
+        "locked"
       ]
     },
     "SelectedRectView": {
