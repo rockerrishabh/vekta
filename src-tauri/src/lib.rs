@@ -234,7 +234,7 @@ fn save_vekta_document(
     snapshot.document.title = saved.title.clone();
     snapshot.saved_undo_depth = Some(snapshot.undo_stack.len());
 
-    store
+    let _ = store
         .checkpoint_after_save(saved.saved_revision, &snapshot)
         .map_err(|e| e.to_string())?;
 
@@ -311,6 +311,26 @@ fn recovery_append_records(
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
     store
         .append_records(doc_id, &records)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn recovery_compact_checkpoint(
+    app: tauri::AppHandle,
+    state: State<'_, AppRuntimeState>,
+    checkpoint_revision: u64,
+    snapshot_json: String,
+) -> Result<bool, String> {
+    let mut snapshot: RecoverySnapshot =
+        serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    if let Some(ref fp) = snapshot.file_path {
+        let verified = verify_authorized_path(&state, Path::new(fp))?;
+        snapshot.file_path = Some(verified.to_string_lossy().into_owned());
+    }
+    let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
+    let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    store
+        .compact_recovery(checkpoint_revision, &snapshot)
         .map_err(|e| e.to_string())
 }
 
@@ -399,6 +419,7 @@ pub fn run() {
             open_vekta_document,
             recovery_init_snapshot,
             recovery_append_records,
+            recovery_compact_checkpoint,
             recovery_retire_document,
             recovery_check_pending,
         ])

@@ -639,3 +639,381 @@ fn v1_file_open_leaves_source_untouched_and_save_upgrades_to_v2_preserving_asset
     // Source v1 file STILL untouched on disk
     assert_eq!(sha256_hex(&fs::read(&src_v1_path).unwrap()), orig_sha);
 }
+
+#[test]
+fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_save() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+    let file_path = dir.path().join("race-doc.vekta");
+    let file_path_str = file_path.to_string_lossy().into_owned();
+
+    let mut session = EditorSession::new_untitled();
+    let base_snapshot = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(1_000));
+    store.write_snapshot(&base_snapshot).unwrap();
+
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 60.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(session.document().id, &[m1.recovery_record])
+        .unwrap();
+
+    for step in 2..=25 {
+        let m = session
+            .apply_transaction(Transaction::new(
+                session.revision(),
+                format!("Move {step}"),
+                vec![EditorCommand::MoveNodes {
+                    node_ids: vec![rect_id],
+                    dx: 1.0,
+                    dy: 0.0,
+                }],
+            ))
+            .unwrap();
+        store
+            .append_records(session.document().id, &[m.recovery_record])
+            .unwrap();
+    }
+    assert_eq!(session.revision(), 25);
+
+    // Capture a delayed compaction snapshot prepared at revision 25 before tx 26 & save complete.
+    let delayed_snap_25 = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(1_000));
+
+    // Commit revision 26 and perform a durable .vekta file save + save checkpoint at r26.
+    let m26 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move 26",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 5.0,
+                dy: 0.0,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(session.document().id, &[m26.recovery_record])
+        .unwrap();
+
+    let saved = save_vekta_file_with_assets(
+        &file_path,
+        session.document().clone(),
+        "0.2.0-alpha.1",
+        Some(1_000),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    session.mark_saved_at_revision(saved.saved_revision, Some(saved.title.clone()));
+    let snap_26 =
+        session.to_recovery_snapshot(Some(saved.path.clone()), Some(saved.created_at_unix_ms));
+    assert_eq!(snap_26.saved_undo_depth, Some(26));
+    assert!(store.checkpoint_after_save(26, &snap_26).unwrap());
+
+    // Now execute the stale delayed compaction at r25 -> MUST no-op inside the lock.
+    let cloned_store = store.clone();
+    assert!(!cloned_store.compact_recovery(25, &delayed_snap_25).unwrap());
+
+    // Clean save point at r26 means startup sees no pending crash recovery and snapshot.json stays at r26.
+    assert!(
+        store.check_pending_recovery().unwrap().is_none(),
+        "clean save point at r26 must not be turned dirty by delayed r25 compaction"
+    );
+    let snap_bytes = fs::read(
+        dir.path()
+            .join("recovery")
+            .join(session.document().id.to_string())
+            .join("snapshot.json"),
+    )
+    .unwrap();
+    let on_disk_snap: vekta_core::RecoverySnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+    assert_eq!(on_disk_snap.document.revision, 26);
+    assert_eq!(on_disk_snap.saved_undo_depth, Some(26));
+
+    // Also verify if an edit r27 arrives and stale r25 compaction fires again, r26 clean point + r27 survive.
+    let m27 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move 27",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 3.0,
+                dy: 0.0,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(session.document().id, &[m27.recovery_record])
+        .unwrap();
+    assert!(!cloned_store.compact_recovery(25, &delayed_snap_25).unwrap());
+
+    let bundle = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(bundle.snapshot.document.revision, 26);
+    assert_eq!(bundle.snapshot.saved_undo_depth, Some(26));
+    let journal = parse_recovery_journal(&bundle.journal_text).unwrap();
+    let mut restored = EditorSession::from_recovery(bundle.snapshot, &journal).unwrap();
+    assert_eq!(restored.revision(), 27);
+    assert!(restored.is_dirty());
+    restored.undo().unwrap();
+    assert!(
+        !restored.is_dirty(),
+        "clean save point at r26 must remain intact"
+    );
+}
+
+#[test]
+fn compaction_at_25_tx_persists_snapshot_trims_journal_and_preserves_metadata_and_assets() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+    let file_path = dir.path().join("compaction-meta.vekta");
+    let file_path_str = file_path.to_string_lossy().into_owned();
+
+    let mut session = EditorSession::new_untitled();
+    let doc_id = session.document().id;
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+
+    // Commit r1 and save so saved_undo_depth = 1, file_path = Some(...), created_at = 5_000.
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 20.0,
+                y: 20.0,
+                width: 100.0,
+                height: 80.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let mut assets = BTreeMap::new();
+    let asset_bytes = b"STAGED_IMAGE_BYTES".to_vec();
+    let asset_sha = sha256_hex(&asset_bytes);
+    assets.insert(
+        asset_sha.clone(),
+        ("image/png".to_string(), asset_bytes.clone()),
+    );
+    store.stage_assets(doc_id, &assets).unwrap();
+
+    save_vekta_file_with_assets(
+        &file_path,
+        session.document().clone(),
+        "0.2.0-alpha.1",
+        Some(5_000),
+        assets.clone(),
+    )
+    .unwrap();
+    session.mark_saved_at_revision(1, Some("compaction-meta".into()));
+    let snap_1 = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(5_000));
+    store.checkpoint_after_save(1, &snap_1).unwrap();
+    let _ = m1;
+
+    // Perform 25 more committed transactions (r2..=r26)
+    for step in 2..=26 {
+        let m = session
+            .apply_transaction(Transaction::new(
+                session.revision(),
+                format!("Step {step}"),
+                vec![EditorCommand::MoveNodes {
+                    node_ids: vec![rect_id],
+                    dx: 2.0,
+                    dy: 1.0,
+                }],
+            ))
+            .unwrap();
+        store.append_records(doc_id, &[m.recovery_record]).unwrap();
+    }
+    assert_eq!(session.revision(), 26);
+    assert!(session.is_dirty());
+
+    let snap_26 = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(5_000));
+    assert!(store.compact_recovery(26, &snap_26).unwrap());
+
+    let bundle = store.check_pending_recovery().unwrap().unwrap();
+    assert!(
+        bundle.journal_text.is_empty(),
+        "journal entries <= 26 must be trimmed"
+    );
+    assert_eq!(bundle.snapshot.document.revision, 26);
+    assert_eq!(
+        bundle.snapshot.file_path.as_deref(),
+        Some(file_path_str.as_str())
+    );
+    assert_eq!(bundle.snapshot.created_at_unix_ms, Some(5_000));
+    assert_eq!(bundle.snapshot.saved_undo_depth, Some(1));
+
+    let restored = EditorSession::from_recovery(bundle.snapshot, &[]).unwrap();
+    assert!(
+        restored.is_dirty(),
+        "compaction must never clear dirty flag"
+    );
+    assert_eq!(
+        restored.to_recovery_snapshot(None, None).undo_stack.len(),
+        26
+    );
+
+    let loaded_assets = store.load_staged_assets(doc_id).unwrap();
+    assert_eq!(
+        loaded_assets.get(&asset_sha).map(|v| &v.1),
+        Some(&asset_bytes)
+    );
+}
+
+#[test]
+fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores_latest() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+    let doc_path = dir.path().join("autosave-discard.vekta");
+    let doc_path_str = doc_path.to_string_lossy().into_owned();
+
+    // Case A (Autosave OFF): Save r1 -> edit r2 -> forced exit restores r2; Discard drops r2 back to r1.
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 10.0,
+                width: 50.0,
+                height: 50.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let saved_r1 = save_vekta_file(
+        &doc_path,
+        session.document().clone(),
+        "0.2.0-alpha.1",
+        Some(100),
+    )
+    .unwrap();
+    session.mark_saved_at_revision(saved_r1.saved_revision, Some(saved_r1.title.clone()));
+    store
+        .checkpoint_after_save(
+            saved_r1.saved_revision,
+            &session.to_recovery_snapshot(Some(doc_path_str.clone()), Some(100)),
+        )
+        .unwrap();
+
+    let m2 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "MoveUnsaved",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 40.0,
+                dy: 0.0,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(session.document().id, &[m2.recovery_record])
+        .unwrap();
+
+    // Forced exit restores r2 (x = 50.0)
+    let forced_bundle = store.check_pending_recovery().unwrap().unwrap();
+    let forced_records = parse_recovery_journal(&forced_bundle.journal_text).unwrap();
+    let forced_session =
+        EditorSession::from_recovery(forced_bundle.snapshot, &forced_records).unwrap();
+    match forced_session.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.x, 50.0),
+        other => panic!("expected rect, got {other:?}"),
+    }
+
+    // Normal close with Discard retires recovery -> reopening .vekta drops r2 back to r1 (x = 10.0)
+    store.retire_document(session.document().id).unwrap();
+    assert!(store.check_pending_recovery().unwrap().is_none());
+    let loaded_after_discard = open_vekta_file(&doc_path).unwrap();
+    match loaded_after_discard.document.nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.x, 10.0),
+        other => panic!("expected rect, got {other:?}"),
+    }
+
+    // Case B (5s File Autosave ON): autosave writes r2 durably, then edit r3 arrives;
+    // forced exit restores r3 while Discard drops only r3 back to durable r2.
+    let mut autosaved_session = EditorSession::from_document(loaded_after_discard.document, true);
+    autosaved_session
+        .apply_transaction(Transaction::new(
+            autosaved_session.revision(),
+            "MoveAutosaved",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 90.0,
+                dy: 0.0,
+            }],
+        ))
+        .unwrap();
+    let saved_r2 = save_vekta_file(
+        &doc_path,
+        autosaved_session.document().clone(),
+        "0.2.0-alpha.1",
+        Some(loaded_after_discard.created_at_unix_ms),
+    )
+    .unwrap();
+    autosaved_session.mark_saved_at_revision(saved_r2.saved_revision, Some(saved_r2.title.clone()));
+    store
+        .checkpoint_after_save(
+            saved_r2.saved_revision,
+            &autosaved_session
+                .to_recovery_snapshot(Some(doc_path_str), Some(saved_r2.created_at_unix_ms)),
+        )
+        .unwrap();
+
+    let m3 = autosaved_session
+        .apply_transaction(Transaction::new(
+            autosaved_session.revision(),
+            "PostAutosaveEdit",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 15.0,
+                dy: 0.0,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(autosaved_session.document().id, &[m3.recovery_record])
+        .unwrap();
+
+    // Forced exit restores r3 (10 + 90 + 15 = 115)
+    let forced_b2 = store.check_pending_recovery().unwrap().unwrap();
+    let forced_rec2 = parse_recovery_journal(&forced_b2.journal_text).unwrap();
+    let restored_b2 = EditorSession::from_recovery(forced_b2.snapshot, &forced_rec2).unwrap();
+    match restored_b2.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.x, 115.0),
+        other => panic!("expected rect, got {other:?}"),
+    }
+
+    // Discard drops r3 back to autosaved r2 (x = 100.0)
+    store
+        .retire_document(autosaved_session.document().id)
+        .unwrap();
+    let reopened_b2 = open_vekta_file(&doc_path).unwrap();
+    match reopened_b2.document.nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.x, 100.0),
+        other => panic!("expected rect, got {other:?}"),
+    }
+}

@@ -1531,3 +1531,267 @@ fn page_reorder_and_layer_tree_view_metadata() {
     session.redo().unwrap();
     assert_eq!(session.document().pages, vec![p3, p1, p2]);
 }
+
+#[test]
+fn duplicate_clones_subtree_above_source_with_10_page_offset_in_1_undo() {
+    use vekta_core::build_duplicate_commands;
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let rect_bottom = NodeId::new();
+    let g_child = NodeId::new();
+    let grp_top = NodeId::new();
+    let sibling_above = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Setup Duplicate Layers",
+            vec![
+                EditorCommand::CreateRectangle {
+                    id: rect_bottom,
+                    page_id,
+                    name: Some("Bottom".into()),
+                    x: 40.0,
+                    y: 50.0,
+                    width: 80.0,
+                    height: 60.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: g_child,
+                    page_id,
+                    name: Some("Inner".into()),
+                    x: 150.0,
+                    y: 120.0,
+                    width: 90.0,
+                    height: 50.0,
+                    fill: RgbaColor::BLACK,
+                },
+                EditorCommand::CreateGroup {
+                    id: grp_top,
+                    parent_id: page_id,
+                    name: Some("Grp".into()),
+                    child_ids: vec![g_child],
+                },
+                EditorCommand::CreateRectangle {
+                    id: sibling_above,
+                    page_id,
+                    name: Some("TopSibling".into()),
+                    x: 400.0,
+                    y: 50.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::WHITE,
+                },
+            ],
+        ))
+        .unwrap();
+
+    let orig_bottom_corners = session.document().world_corners(rect_bottom).unwrap();
+    let orig_grp_corners = session.document().world_corners(grp_top).unwrap();
+    let orig_child_corners = session.document().world_corners(g_child).unwrap();
+
+    let (dup_cmds, dup_roots) =
+        build_duplicate_commands(session.document(), page_id, &[grp_top, rect_bottom]);
+    assert_eq!(dup_roots.len(), 2);
+    assert!(!dup_roots.contains(&rect_bottom));
+    assert!(!dup_roots.contains(&grp_top));
+
+    session
+        .apply_transaction(Transaction::new(session.revision(), "Duplicate", dup_cmds))
+        .unwrap();
+
+    let copy_bottom = dup_roots[0];
+    let copy_grp = dup_roots[1];
+
+    // Each copy must sit immediately above its source in layer order.
+    let children = match session.document().nodes.get(&page_id).unwrap() {
+        Node::Page(p) => p.children.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        children,
+        vec![rect_bottom, copy_bottom, grp_top, copy_grp, sibling_above]
+    );
+
+    // Duplicated group must have a freshly allocated child node inside its subtree.
+    let copy_child = match session.document().nodes.get(&copy_grp).unwrap() {
+        Node::Group(g) => {
+            assert_eq!(g.children.len(), 1);
+            assert_ne!(g.children[0], g_child);
+            g.children[0]
+        }
+        other => panic!("expected group, got {other:?}"),
+    };
+
+    // (+10, +10) page-unit offset verified on all world corners of both roots and subtree child.
+    let c_bottom = session.document().world_corners(copy_bottom).unwrap();
+    let c_grp = session.document().world_corners(copy_grp).unwrap();
+    let c_child = session.document().world_corners(copy_child).unwrap();
+    for i in 0..4 {
+        assert!((c_bottom[i].x - (orig_bottom_corners[i].x + 10.0)).abs() < 1e-6);
+        assert!((c_bottom[i].y - (orig_bottom_corners[i].y + 10.0)).abs() < 1e-6);
+        assert!((c_grp[i].x - (orig_grp_corners[i].x + 10.0)).abs() < 1e-6);
+        assert!((c_grp[i].y - (orig_grp_corners[i].y + 10.0)).abs() < 1e-6);
+        assert!((c_child[i].x - (orig_child_corners[i].x + 10.0)).abs() < 1e-6);
+        assert!((c_child[i].y - (orig_child_corners[i].y + 10.0)).abs() < 1e-6);
+    }
+
+    // Undo reverts the entire duplicate batch in 1 step.
+    session.undo().unwrap();
+    let restored = match session.document().nodes.get(&page_id).unwrap() {
+        Node::Page(p) => p.children.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(restored, vec![rect_bottom, grp_top, sibling_above]);
+    assert!(!session.document().nodes.contains_key(&copy_bottom));
+    assert!(!session.document().nodes.contains_key(&copy_grp));
+    assert!(!session.document().nodes.contains_key(&copy_child));
+}
+
+#[test]
+fn copy_paste_rotated_group_across_documents_and_rejects_unsupported_payload() {
+    use vekta_core::{
+        CLIPBOARD_FORMAT, build_paste_commands, copy_selection_to_clipboard,
+        parse_clipboard_payload,
+    };
+
+    let mut src = EditorSession::new_untitled();
+    let src_page = src.active_page();
+    let r1 = NodeId::new();
+    let r2 = NodeId::new();
+    let grp = NodeId::new();
+
+    src.apply_transaction(Transaction::new(
+        src.revision(),
+        "Build Source Group",
+        vec![
+            EditorCommand::CreateRectangle {
+                id: r1,
+                page_id: src_page,
+                name: Some("Child 1".into()),
+                x: 100.0,
+                y: 80.0,
+                width: 80.0,
+                height: 50.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::CreateRectangle {
+                id: r2,
+                page_id: src_page,
+                name: Some("Child 2".into()),
+                x: 200.0,
+                y: 140.0,
+                width: 60.0,
+                height: 40.0,
+                fill: RgbaColor::BLACK,
+            },
+            EditorCommand::CreateGroup {
+                id: grp,
+                parent_id: src_page,
+                name: Some("Rotated Group".into()),
+                child_ids: vec![r1, r2],
+            },
+        ],
+    ))
+    .unwrap();
+
+    let g_pose = src.document().node_pose(grp).unwrap();
+    src.apply_transaction(Transaction::new(
+        src.revision(),
+        "Rotate Group 28 deg",
+        vec![EditorCommand::SetNodeTransform {
+            node_id: grp,
+            x: g_pose.x,
+            y: g_pose.y,
+            width: g_pose.width,
+            height: g_pose.height,
+            rotation_deg: 28.0,
+        }],
+    ))
+    .unwrap();
+
+    let src_grp_corners = src.document().world_corners(grp).unwrap();
+    let src_r1_corners = src.document().world_corners(r1).unwrap();
+    let src_r2_corners = src.document().world_corners(r2).unwrap();
+
+    let payload = copy_selection_to_clipboard(src.document(), src_page, &[grp]).unwrap();
+    assert_eq!(payload.format, CLIPBOARD_FORMAT);
+    let json = serde_json::to_string(&payload).unwrap();
+    let parsed = parse_clipboard_payload(&json).unwrap();
+
+    // Destination document with a differently rotated Frame container
+    let mut dst = EditorSession::new_untitled();
+    let dst_page = dst.active_page();
+    let dst_frame = NodeId::new();
+    dst.apply_transaction(Transaction::new(
+        dst.revision(),
+        "Create Rotated Dest Frame",
+        vec![EditorCommand::CreateFrame {
+            id: dst_frame,
+            parent_id: dst_page,
+            name: Some("Target Frame".into()),
+            x: 320.0,
+            y: 210.0,
+            width: 500.0,
+            height: 400.0,
+            rotation_deg: -35.0,
+            fill: Some(RgbaColor::WHITE),
+            clip_content: false,
+        }],
+    ))
+    .unwrap();
+
+    let (paste_cmds, pasted_roots) =
+        build_paste_commands(dst.document(), dst_frame, &parsed, (0.0, 0.0));
+    assert_eq!(pasted_roots.len(), 1);
+    let pasted_grp = pasted_roots[0];
+    assert_ne!(pasted_grp, grp);
+
+    dst.apply_transaction(Transaction::new(dst.revision(), "Paste", paste_cmds))
+        .unwrap();
+
+    let (pasted_r1, pasted_r2) = match dst.document().nodes.get(&pasted_grp).unwrap() {
+        Node::Group(g) => {
+            assert_eq!(g.children.len(), 2);
+            assert_ne!(g.children[0], r1);
+            assert_ne!(g.children[1], r2);
+            (g.children[0], g.children[1])
+        }
+        other => panic!("expected pasted group, got {other:?}"),
+    };
+
+    let dst_grp_corners = dst.document().world_corners(pasted_grp).unwrap();
+    let dst_r1_corners = dst.document().world_corners(pasted_r1).unwrap();
+    let dst_r2_corners = dst.document().world_corners(pasted_r2).unwrap();
+    for i in 0..4 {
+        assert!((dst_grp_corners[i].x - src_grp_corners[i].x).abs() < 1e-6);
+        assert!((dst_grp_corners[i].y - src_grp_corners[i].y).abs() < 1e-6);
+        assert!((dst_r1_corners[i].x - src_r1_corners[i].x).abs() < 1e-6);
+        assert!((dst_r1_corners[i].y - src_r1_corners[i].y).abs() < 1e-6);
+        assert!((dst_r2_corners[i].x - src_r2_corners[i].x).abs() < 1e-6);
+        assert!((dst_r2_corners[i].y - src_r2_corners[i].y).abs() < 1e-6);
+    }
+
+    // Undo paste in 1 step
+    dst.undo().unwrap();
+    assert!(!dst.document().nodes.contains_key(&pasted_grp));
+    assert!(!dst.document().nodes.contains_key(&pasted_r1));
+    assert!(!dst.document().nodes.contains_key(&pasted_r2));
+
+    // Reject unsupported payloads cleanly
+    assert!(matches!(
+        parse_clipboard_payload("plain text from os"),
+        Err(CoreError::UnsupportedClipboardFormat(_))
+    ));
+    let wrong_fmt = serde_json::json!({
+        "format": "vekta/clipboard.v99",
+        "source_document_id": dst.document().id,
+        "items": []
+    });
+    assert!(matches!(
+        parse_clipboard_payload(&wrong_fmt.to_string()),
+        Err(CoreError::UnsupportedClipboardFormat(_))
+    ));
+}

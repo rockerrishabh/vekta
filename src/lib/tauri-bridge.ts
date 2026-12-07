@@ -69,6 +69,17 @@ export async function recoveryAppendRecordsNative(
   return invoke<number>("recovery_append_records", { documentId, recordsJson });
 }
 
+export async function recoveryCompactCheckpointNative(
+  checkpointRevision: number,
+  snapshotJson: string,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("recovery_compact_checkpoint", {
+    checkpointRevision,
+    snapshotJson,
+  });
+}
+
 export async function recoveryRetireDocumentNative(documentId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("recovery_retire_document", { documentId });

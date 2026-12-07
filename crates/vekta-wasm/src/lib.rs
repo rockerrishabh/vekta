@@ -2,6 +2,10 @@ use std::collections::{HashMap, VecDeque};
 
 use kurbo::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
+use vekta_core::clipboard::{
+    VektaClipboardPayload, build_duplicate_commands, build_paste_commands,
+    copy_selection_to_clipboard, parse_clipboard_payload,
+};
 use vekta_core::math::{
     NodePose, local_affine, recover_local_pose, transformed_aabb, world_delta_to_local,
 };
@@ -260,6 +264,8 @@ pub struct VektaWasmEngine {
     backend: RenderBackend,
     cpu_renderer: CpuRenderer,
     pending_journal: VecDeque<RecoveryRecord>,
+    internal_clipboard: Option<VektaClipboardPayload>,
+    last_paste_signature: Option<(String, NodeId, usize)>,
 }
 
 impl Default for VektaWasmEngine {
@@ -298,6 +304,8 @@ impl VektaWasmEngine {
             backend: RenderBackend::None,
             cpu_renderer: CpuRenderer::new(1, 1),
             pending_journal: VecDeque::new(),
+            internal_clipboard: None,
+            last_paste_signature: None,
         }
     }
 
@@ -1537,6 +1545,110 @@ impl VektaWasmEngine {
         Ok(true)
     }
 
+    /// Captures selected roots on the active page into versioned `vekta/clipboard.v1` JSON.
+    pub fn copy_selection_json(&mut self) -> Result<Option<String>, JsValue> {
+        let Some(payload) = copy_selection_to_clipboard(
+            self.session.document(),
+            self.session.active_page(),
+            self.session.selection(),
+        ) else {
+            return Ok(None);
+        };
+        let serialized =
+            serde_json::to_string(&payload).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.internal_clipboard = Some(payload);
+        self.last_paste_signature = None;
+        Ok(Some(serialized))
+    }
+
+    /// Pastes a serialized `vekta/clipboard.v1` JSON string (or falls back to the engine's
+    /// internal clipboard when `clipboard_json` is `None`). Unsupported payloads cleanly return
+    /// `Ok(false)` without mutating the document.
+    pub fn paste_clipboard_json(
+        &mut self,
+        clipboard_json: Option<String>,
+    ) -> Result<bool, JsValue> {
+        let payload = match clipboard_json {
+            Some(raw) => match parse_clipboard_payload(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => return Ok(false),
+            },
+            None => match &self.internal_clipboard {
+                Some(cached) => cached.clone(),
+                None => return Ok(false),
+            },
+        };
+
+        let doc = self.session.document();
+        let active_page = self.session.active_page();
+        let scope = self.session.editing_scope();
+        let destination_parent = if doc.parent_page_of(scope) == Some(active_page)
+            && matches!(
+                doc.nodes.get(&scope),
+                Some(Node::Page(_) | Node::Frame(_) | Node::Group(_))
+            ) {
+            scope
+        } else {
+            active_page
+        };
+        if doc.is_effectively_locked(destination_parent) {
+            return Ok(false);
+        }
+
+        let canonical_sig = serde_json::to_string(&payload).unwrap_or_default();
+        let step = match &self.last_paste_signature {
+            Some((prev_sig, prev_parent, prev_step))
+                if *prev_sig == canonical_sig && *prev_parent == destination_parent =>
+            {
+                prev_step + 1
+            }
+            _ => 0,
+        };
+        let offset = (step as f64 * 10.0, step as f64 * 10.0);
+
+        let (commands, pasted_roots) =
+            build_paste_commands(doc, destination_parent, &payload, offset);
+        if commands.is_empty() {
+            return Ok(false);
+        }
+
+        let tx = Transaction::new(self.session.revision(), "Paste", commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.session.set_selection(pasted_roots);
+        self.internal_clipboard = Some(payload);
+        self.last_paste_signature = Some((canonical_sig, destination_parent, step));
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
+    }
+
+    /// Duplicates movable selected roots immediately above each source in layer order with a
+    /// `(+10, +10)` page-unit offset in one undoable transaction.
+    pub fn duplicate_selection(&mut self) -> Result<bool, JsValue> {
+        let (commands, duplicated_roots) = build_duplicate_commands(
+            self.session.document(),
+            self.session.active_page(),
+            self.session.selection(),
+        );
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        let tx = Transaction::new(self.session.revision(), "Duplicate", commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.session.set_selection(duplicated_roots);
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
+    }
+
     pub fn create_page(&mut self, name: Option<String>) -> Result<String, JsValue> {
         let page_id = NodeId::new();
         let tx = Transaction::new(
@@ -1755,6 +1867,7 @@ impl VektaWasmEngine {
         self.session = EditorSession::from_document(doc, is_clean);
         self.gesture = GestureState::Idle;
         self.pending_journal.clear();
+        self.last_paste_signature = None;
         self.reset_cameras_for_session();
         self.render()
     }
@@ -1768,6 +1881,7 @@ impl VektaWasmEngine {
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.gesture = GestureState::Idle;
         self.pending_journal.clear();
+        self.last_paste_signature = None;
         self.reset_cameras_for_session();
         self.render()
     }
@@ -1776,6 +1890,7 @@ impl VektaWasmEngine {
         self.session = EditorSession::new_untitled();
         self.gesture = GestureState::Idle;
         self.pending_journal.clear();
+        self.last_paste_signature = None;
         self.reset_cameras_for_session();
         self.render()
     }

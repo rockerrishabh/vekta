@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod command;
 pub mod error;
 pub mod format;
@@ -6,6 +7,11 @@ pub mod model;
 pub mod ops;
 pub mod session;
 
+pub use clipboard::{
+    CLIPBOARD_FORMAT, ClipboardItem, DUPLICATE_OFFSET_PAGE_UNITS, VektaClipboardPayload,
+    build_duplicate_commands, build_paste_commands, copy_selection_to_clipboard,
+    parse_clipboard_payload, remap_subtree_fresh_ids,
+};
 pub use command::{COMMAND_SCHEMA_VERSION, EditorCommand, Transaction, TransactionSummary};
 pub use error::CoreError;
 pub use format::{

@@ -630,7 +630,194 @@
             "page_id",
             "guide_id"
           ]
+        },
+        {
+          "description": "Inserts a cloned/pasted subtree (`root_id` plus descendants in `nodes`) into `parent_id`\nat optional child `index` (appending on top when `None`).",
+          "type": "object",
+          "properties": {
+            "index": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "nodes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Node"
+              }
+            },
+            "parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "root_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "insert_subtree"
+            }
+          },
+          "required": [
+            "type",
+            "parent_id",
+            "root_id",
+            "nodes"
+          ]
         }
+      ]
+    },
+    "FrameNode": {
+      "description": "A rectangular container artboard/frame with explicit dimensions and optional clipping.",
+      "type": "object",
+      "properties": {
+        "children": {
+          "description": "Ordered bottom-to-top direct child node IDs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NodeId"
+          }
+        },
+        "clip_content": {
+          "type": "boolean",
+          "default": true
+        },
+        "fill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height",
+        "children"
+      ]
+    },
+    "GroupNode": {
+      "description": "A container group whose bounds tightly enclose its children along the group's own axes.",
+      "type": "object",
+      "properties": {
+        "children": {
+          "description": "Ordered bottom-to-top direct child node IDs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NodeId"
+          }
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height",
+        "children"
+      ]
+    },
+    "Guide": {
+      "description": "A per-page alignment guide positioned in page coordinates.",
+      "type": "object",
+      "properties": {
+        "axis": {
+          "$ref": "#/$defs/GuideAxis"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "position": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "axis",
+        "position"
       ]
     },
     "GuideAxis": {
@@ -641,10 +828,166 @@
         "vertical"
       ]
     },
+    "Node": {
+      "description": "Scene graph node variants.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "page"
+            }
+          },
+          "$ref": "#/$defs/PageNode",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "frame"
+            }
+          },
+          "$ref": "#/$defs/FrameNode",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "group"
+            }
+          },
+          "$ref": "#/$defs/GroupNode",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rect"
+            }
+          },
+          "$ref": "#/$defs/RectNode",
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
     "NodeId": {
       "description": "Stable identifier for any node in the scene graph.",
       "type": "string",
       "format": "uuid"
+    },
+    "PageNode": {
+      "description": "A top-level page artboard in the document.",
+      "type": "object",
+      "properties": {
+        "background": {
+          "$ref": "#/$defs/RgbaColor"
+        },
+        "children": {
+          "description": "Ordered bottom-to-top child node IDs on this page.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NodeId"
+          }
+        },
+        "guides": {
+          "description": "Optional per-page alignment guides in page coordinates.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Guide"
+          }
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "width",
+        "height",
+        "background",
+        "children"
+      ]
+    },
+    "RectNode": {
+      "description": "A rectangle shape node transformed relative to its parent container.",
+      "type": "object",
+      "properties": {
+        "fill": {
+          "$ref": "#/$defs/RgbaColor"
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height",
+        "fill"
+      ]
     },
     "RgbaColor": {
       "description": "Straight (unpremultiplied) 8-bit sRGB + Alpha color.",

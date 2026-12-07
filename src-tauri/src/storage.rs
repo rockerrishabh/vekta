@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -202,12 +203,26 @@ pub fn open_vekta_file(path: &Path) -> Result<LoadedVektaFile, StorageError> {
 #[derive(Debug, Clone)]
 pub struct RecoveryStore {
     root: PathBuf,
+    doc_locks: Arc<Mutex<HashMap<DocumentId, Arc<Mutex<()>>>>>,
 }
 
 impl RecoveryStore {
     pub fn new(root: PathBuf) -> Result<Self, StorageError> {
         fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            doc_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn lock_for_doc(&self, doc_id: DocumentId) -> Arc<Mutex<()>> {
+        let mut map = self
+            .doc_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(doc_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn doc_dir(&self, doc_id: DocumentId) -> PathBuf {
@@ -218,6 +233,11 @@ impl RecoveryStore {
         self.doc_dir(doc_id).join("snapshot.json")
     }
 
+    fn disk_snapshot(&self, doc_id: DocumentId) -> Option<RecoverySnapshot> {
+        let bytes = fs::read(self.snapshot_path(doc_id)).ok()?;
+        serde_json::from_slice::<RecoverySnapshot>(&bytes).ok()
+    }
+
     fn journal_path(&self, doc_id: DocumentId) -> PathBuf {
         self.doc_dir(doc_id).join("journal.jsonl")
     }
@@ -226,8 +246,7 @@ impl RecoveryStore {
         self.root.join("active.json")
     }
 
-    /// Writes or updates the base recovery snapshot for `snapshot.document_id` and records it active.
-    pub fn write_snapshot(&self, snapshot: &RecoverySnapshot) -> Result<(), StorageError> {
+    fn write_snapshot_unlocked(&self, snapshot: &RecoverySnapshot) -> Result<(), StorageError> {
         let dir = self.doc_dir(snapshot.document_id);
         fs::create_dir_all(&dir)?;
         let snap_bytes = serde_json::to_vec_pretty(snapshot)?;
@@ -243,6 +262,15 @@ impl RecoveryStore {
         Ok(())
     }
 
+    /// Writes or updates the base recovery snapshot for `snapshot.document_id` and records it active.
+    pub fn write_snapshot(&self, snapshot: &RecoverySnapshot) -> Result<(), StorageError> {
+        let doc_lock = self.lock_for_doc(snapshot.document_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.write_snapshot_unlocked(snapshot)
+    }
+
     /// Appends committed `RecoveryRecord` entries to `journal.jsonl`, deduplicating by `transaction_id`,
     /// flushing to disk, and returning the highest contiguous revision durably recorded.
     pub fn append_records(
@@ -250,13 +278,16 @@ impl RecoveryStore {
         doc_id: DocumentId,
         records: &[RecoveryRecord],
     ) -> Result<u64, StorageError> {
+        let doc_lock = self.lock_for_doc(doc_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let dir = self.doc_dir(doc_id);
         fs::create_dir_all(&dir)?;
 
-        let snap_bytes = fs::read(self.snapshot_path(doc_id)).ok();
-        let base_rev = snap_bytes
-            .as_deref()
-            .and_then(|b| serde_json::from_slice::<RecoverySnapshot>(b).ok())
+        let base_rev = self
+            .disk_snapshot(doc_id)
             .map(|s| s.document.revision)
             .unwrap_or(0);
 
@@ -316,44 +347,86 @@ impl RecoveryStore {
         Ok(compute_contiguous_revision(base_rev, &all_revisions))
     }
 
-    /// Updates the recovery state after a durable save at `saved_revision`: discards journal entries
-    /// covered by the save (`resulting_revision <= saved_revision`), keeps any newer entries, and
-    /// writes the updated snapshot.
-    pub fn checkpoint_after_save(
-        &self,
-        saved_revision: u64,
-        new_snapshot: &RecoverySnapshot,
-    ) -> Result<(), StorageError> {
-        let doc_id = new_snapshot.document_id;
+    fn trim_journal_up_to(&self, doc_id: DocumentId, revision: u64) -> Result<(), StorageError> {
         let journal_path = self.journal_path(doc_id);
-        let retained_lines = if journal_path.exists() {
-            let bytes = fs::read(&journal_path)?;
-            let records = parse_recovery_journal_bytes_checked(&bytes)?.records;
-            let mut buf = String::new();
-            for rec in records {
-                if rec.resulting_revision > saved_revision {
-                    buf.push_str(&serde_json::to_string(&rec)?);
-                    buf.push('\n');
-                }
+        if !journal_path.exists() {
+            return Ok(());
+        }
+        let bytes = fs::read(&journal_path)?;
+        let records = parse_recovery_journal_bytes_checked(&bytes)?.records;
+        let mut retained_lines = String::new();
+        for rec in records {
+            if rec.resulting_revision > revision {
+                retained_lines.push_str(&serde_json::to_string(&rec)?);
+                retained_lines.push('\n');
             }
-            buf
-        } else {
-            String::new()
-        };
-
-        self.write_snapshot(new_snapshot)?;
+        }
         if retained_lines.is_empty() {
-            if journal_path.exists() {
-                let _ = fs::remove_file(&journal_path);
-            }
+            let _ = fs::remove_file(&journal_path);
         } else {
             atomic_write_bytes(&journal_path, retained_lines.as_bytes())?;
         }
         Ok(())
     }
 
+    /// Updates the recovery state after a durable save at `saved_revision`: writes the updated
+    /// snapshot before trimming covered journal entries (`resulting_revision <= saved_revision`).
+    /// No-ops if an even newer snapshot is already on disk (`disk_rev > saved_revision`).
+    pub fn checkpoint_after_save(
+        &self,
+        saved_revision: u64,
+        new_snapshot: &RecoverySnapshot,
+    ) -> Result<bool, StorageError> {
+        let doc_id = new_snapshot.document_id;
+        let doc_lock = self.lock_for_doc(doc_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(disk_snap) = self.disk_snapshot(doc_id)
+            && disk_snap.document.revision > saved_revision
+        {
+            return Ok(false);
+        }
+
+        self.write_snapshot_unlocked(new_snapshot)?;
+        self.trim_journal_up_to(doc_id, saved_revision)?;
+        Ok(true)
+    }
+
+    /// Performs recovery-only compaction at `checkpoint_revision`: persists the durable snapshot at
+    /// `checkpoint_revision` BEFORE trimming covered journal entries `<= checkpoint_revision`.
+    /// Inside the per-document lock, rechecks the on-disk `snapshot.json` revision and no-ops
+    /// whenever `disk_rev >= checkpoint_revision` so a delayed compaction never overwrites a newer
+    /// file-save checkpoint or trims newer journal entries.
+    pub fn compact_recovery(
+        &self,
+        checkpoint_revision: u64,
+        new_snapshot: &RecoverySnapshot,
+    ) -> Result<bool, StorageError> {
+        let doc_id = new_snapshot.document_id;
+        let doc_lock = self.lock_for_doc(doc_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(disk_snap) = self.disk_snapshot(doc_id)
+            && disk_snap.document.revision >= checkpoint_revision
+        {
+            return Ok(false);
+        }
+
+        self.write_snapshot_unlocked(new_snapshot)?;
+        self.trim_journal_up_to(doc_id, checkpoint_revision)?;
+        Ok(true)
+    }
+
     /// Retires recovery storage for a document after a clean save/close/discard switch.
     pub fn retire_document(&self, doc_id: DocumentId) -> Result<(), StorageError> {
+        let doc_lock = self.lock_for_doc(doc_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = self.doc_dir(doc_id);
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
