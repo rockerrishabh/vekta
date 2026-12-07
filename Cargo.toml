@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/vekta-core", "crates/vekta-render", "crates/vekta-wasm", "src-tauri", "xtask"]
 
 [workspace.package]
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -11,6 +11,8 @@ authors = ["Rishabh Kumar"]
 repository = "https://github.com/rockerrishabh/vekta"
 
 [workspace.dependencies]
+vekta-core = { path = "crates/vekta-core" }
+vekta-render = { path = "crates/vekta-render" }
 kurbo = { version = "0.13.1", features = ["serde"] }
 peniko = { version = "0.6.1", features = ["serde"] }
 schemars = { version = "1.2.3", features = ["uuid1"] }
@@ -19,7 +21,9 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
-vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "u8_pipeline"] }
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
+vello_gpu = { version = "0.5.0", default-features = false, features = ["wgpu"] }
+wgpu = "30.0.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
@@ -29,6 +33,7 @@ tempfile = "3.27.0"
 tauri = "2.13.0"
 tauri-build = "2.8.0"
 tauri-plugin-dialog = "2.9.0"
+tauri-plugin-single-instance = "2.5.5"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "forbid"

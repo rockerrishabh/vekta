@@ -126,6 +126,49 @@ impl RgbaColor {
         Color::from_rgba8(self.r, self.g, self.b, self.a)
     }
 
+    /// Composites `self` over `backdrop` using straight sRGB alpha blending.
+    #[must_use]
+    pub fn composite_over(self, backdrop: Self) -> Self {
+        if self.a == 255 {
+            return self;
+        }
+        if self.a == 0 {
+            return backdrop;
+        }
+        let a = f64::from(self.a) / 255.0;
+        let inv_a = 1.0 - a;
+        let out_r = (f64::from(self.r) * a + f64::from(backdrop.r) * inv_a).round();
+        let out_g = (f64::from(self.g) * a + f64::from(backdrop.g) * inv_a).round();
+        let out_b = (f64::from(self.b) * a + f64::from(backdrop.b) * inv_a).round();
+        let out_a = (f64::from(self.a) + f64::from(backdrop.a) * inv_a).round();
+        Self::rgba(
+            out_r.clamp(0.0, 255.0) as u8,
+            out_g.clamp(0.0, 255.0) as u8,
+            out_b.clamp(0.0, 255.0) as u8,
+            out_a.clamp(0.0, 255.0) as u8,
+        )
+    }
+
+    /// Computes WCAG relative luminance in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn relative_luminance(self) -> f64 {
+        fn channel(v: u8) -> f64 {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
+    }
+
+    /// Returns `true` when dark foreground contrast is appropriate over `self`.
+    #[must_use]
+    pub fn is_light(self) -> bool {
+        self.relative_luminance() > 0.179
+    }
+
     /// Formats as `#RRGGBB` when opaque, or `#RRGGBBAA` when translucent.
     #[must_use]
     pub fn to_hex(self) -> String {
@@ -958,6 +1001,79 @@ impl Document {
             }
         }
         None
+    }
+
+    /// Returns `true` when `(doc_x, doc_y)` hits a visible portion of `node_id`.
+    #[must_use]
+    pub fn is_point_inside_visible_node(&self, node_id: NodeId, doc_x: f64, doc_y: f64) -> bool {
+        let Ok(parent_world) = self.parent_world_transform(node_id) else {
+            return false;
+        };
+        self.subtree_contains_visible_hit(node_id, parent_world, Point::new(doc_x, doc_y))
+    }
+
+    /// Samples the visible rendered surface color beneath `(doc_x, doc_y)` on `page_id`
+    /// using local scene geometry and fills (pasteboard `#18181B`, page background, and visible
+    /// clipped shapes/frames bottom-to-top).
+    #[must_use]
+    pub fn sample_surface_color_at(&self, page_id: NodeId, doc_x: f64, doc_y: f64) -> RgbaColor {
+        const PASTEBOARD: RgbaColor = RgbaColor::rgb(24, 24, 27);
+        let Ok(page) = self.page_node(page_id) else {
+            return PASTEBOARD;
+        };
+        let doc_pt = Point::new(doc_x, doc_y);
+        let mut color = if page.to_kurbo_rect().contains(doc_pt) {
+            page.background.composite_over(PASTEBOARD)
+        } else {
+            PASTEBOARD
+        };
+        for &child_id in &page.children {
+            self.composite_surface_color_at(child_id, Affine::IDENTITY, doc_pt, &mut color);
+        }
+        color
+    }
+
+    fn composite_surface_color_at(
+        &self,
+        node_id: NodeId,
+        parent_world: Affine,
+        doc_pt: Point,
+        color: &mut RgbaColor,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        if !node.is_visible() {
+            return;
+        }
+        let world = parent_world * node.local_affine();
+        match node {
+            Node::Rect(r) => {
+                let local_pt = world.inverse() * doc_pt;
+                if r.local_rect().contains(local_pt) {
+                    *color = r.fill.composite_over(*color);
+                }
+            }
+            Node::Frame(f) => {
+                let local_pt = world.inverse() * doc_pt;
+                let in_frame = f.local_rect().contains(local_pt);
+                if f.clip_content && !in_frame {
+                    return;
+                }
+                if in_frame && let Some(fill) = f.fill {
+                    *color = fill.composite_over(*color);
+                }
+                for &child_id in &f.children {
+                    self.composite_surface_color_at(child_id, world, doc_pt, color);
+                }
+            }
+            Node::Group(g) => {
+                for &child_id in &g.children {
+                    self.composite_surface_color_at(child_id, world, doc_pt, color);
+                }
+            }
+            Node::Page(_) => {}
+        }
     }
 
     /// Returns the next default rectangle name (e.g. `Rectangle 1`, `Rectangle 2`).

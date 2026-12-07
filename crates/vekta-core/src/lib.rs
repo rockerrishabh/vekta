@@ -28,7 +28,7 @@ pub use model::{
 };
 pub use ops::{
     AlignOption, DistributeAxis, SnapGuideLine, SnapOutcome, build_group_selection_commands,
-    build_ungroup_selection_commands,
+    build_inspector_transform_commands, build_ungroup_selection_commands,
 };
 pub use session::{
     CommittedMutation, EditorSession, EditorViewState, LayerItemView, PageSummaryView,

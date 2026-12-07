@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 
+import { type CanvasCursorState, resolveCanvasCssCursor } from "@/lib/cursors";
 import { type CameraSnapshot, drawRuler, normalizeWheelDelta, wheelZoomFactor } from "@/lib/rulers";
 import { prepare_gpu_surface, type VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
@@ -105,6 +106,20 @@ export function EditorCanvas({
   const [cursorDoc, setCursorDoc] = useState<{ x: number; y: number } | null>(null);
   const hasFittedInitialPageRef = useRef(false);
 
+  const refreshCanvasCursor = useCallback(() => {
+    const pos = cursorCssRef.current;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const x = pos?.x ?? (rect ? rect.width * 0.5 : 0);
+    const y = pos?.y ?? (rect ? rect.height * 0.5 : 0);
+    try {
+      const state = JSON.parse(engine.canvas_cursor_json(x, y)) as CanvasCursorState;
+      const next = resolveCanvasCssCursor(state);
+      setCursorStyle((prev) => (prev === next ? prev : next));
+    } catch {
+      // Fall back quietly if engine isn't initialized
+    }
+  }, [engine]);
+
   const redrawRulers = useCallback(() => {
     const cam = JSON.parse(engine.camera_state_json()) as CameraSnapshot;
     const cursor = cursorCssRef.current;
@@ -158,14 +173,45 @@ export function EditorCanvas({
   useImperativeHandle(
     canvasHandleRef,
     () => ({
-      syncCamera: syncCameraAndRulers,
+      syncCamera: () => {
+        syncCameraAndRulers();
+        refreshCanvasCursor();
+      },
     }),
-    [syncCameraAndRulers],
+    [refreshCanvasCursor, syncCameraAndRulers],
   );
 
   useEffect(() => {
     engine.set_space_pan(spacePressed);
-  }, [engine, spacePressed]);
+    refreshCanvasCursor();
+  }, [engine, refreshCanvasCursor, spacePressed]);
+
+  useEffect(() => {
+    refreshCanvasCursor();
+  }, [refreshCanvasCursor, tool]);
+
+  useEffect(() => {
+    const onModifierChange = (e: KeyboardEvent) => {
+      if (
+        e.key === "Shift" ||
+        e.key === "Control" ||
+        e.key === "Meta" ||
+        e.key === "Alt" ||
+        e.code === "Space"
+      ) {
+        refreshCanvasCursor();
+      }
+    };
+    const onBlur = () => refreshCanvasCursor();
+    window.addEventListener("keydown", onModifierChange);
+    window.addEventListener("keyup", onModifierChange);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onModifierChange);
+      window.removeEventListener("keyup", onModifierChange);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [refreshCanvasCursor]);
 
   useEffect(() => {
     redrawRulers();
@@ -206,6 +252,7 @@ export function EditorCanvas({
             engine.resize(curW, curH, curDpr);
           }
           syncCameraAndRulers();
+          refreshCanvasCursor();
           callbacksRef.current.onBackendChange("gpu", null);
         } catch (err) {
           if (cancelled) return;
@@ -225,6 +272,7 @@ export function EditorCanvas({
             engine.resize(cssW, cssH, dpr);
           }
           syncCameraAndRulers();
+          refreshCanvasCursor();
           callbacksRef.current.onBackendChange(
             "cpu",
             preference === "cpu" ? "Forced CPU fallback" : null,
@@ -242,7 +290,7 @@ export function EditorCanvas({
       cancelled = true;
       engine.detach_backend();
     };
-  }, [canvasFlavor, engine, preference, syncCameraAndRulers]);
+  }, [canvasFlavor, engine, preference, refreshCanvasCursor, syncCameraAndRulers]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -292,11 +340,12 @@ export function EditorCanvas({
         engine.pan_by(-dx, -dy);
       }
       syncCameraAndRulers();
+      refreshCanvasCursor();
     };
 
     container.addEventListener("wheel", onWheel, { passive: false });
     return () => container.removeEventListener("wheel", onWheel);
-  }, [engine, canvasFlavor, syncCameraAndRulers]);
+  }, [engine, canvasFlavor, refreshCanvasCursor, syncCameraAndRulers]);
 
   const getCanvasCoordsFromClient = (clientX: number, clientY: number) => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -374,7 +423,7 @@ export function EditorCanvas({
       Math.max(1, e.detail),
     );
     const res = JSON.parse(raw) as PointerDownPayload;
-    setCursorStyle(res.cursor);
+    refreshCanvasCursor();
     syncCameraAndRulers();
     if (res.selection_changed) {
       callbacksRef.current.onViewStateSync();
@@ -385,10 +434,8 @@ export function EditorCanvas({
     // Runs directly in WASM with zero Tauri IPC calls during pointer moves/drags.
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
-    const handled = engine.pointer_move_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
-    if (!handled && e.buttons === 0) {
-      setCursorStyle(engine.hover_cursor(x, y));
-    }
+    engine.pointer_move_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
+    refreshCanvasCursor();
     syncCameraAndRulers();
   };
 
@@ -401,7 +448,7 @@ export function EditorCanvas({
     const raw = engine.pointer_up_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
     const res = JSON.parse(raw) as PointerUpPayload;
     callbacksRef.current.onToolSync(res.active_tool);
-    setCursorStyle(engine.hover_cursor(x, y));
+    refreshCanvasCursor();
     syncCameraAndRulers();
     if (res.view_changed) {
       callbacksRef.current.onViewStateSync();
@@ -416,7 +463,7 @@ export function EditorCanvas({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     engine.cancel_gesture();
-    setCursorStyle(tool === "rectangle" || tool === "frame" ? "crosshair" : "default");
+    refreshCanvasCursor();
     syncCameraAndRulers();
   };
 
@@ -424,15 +471,6 @@ export function EditorCanvas({
     cursorCssRef.current = null;
     syncCameraAndRulers();
   };
-
-  const activeCursor =
-    cursorStyle === "grabbing"
-      ? "grabbing"
-      : spacePressed
-        ? "grab"
-        : (tool === "rectangle" || tool === "frame") && cursorStyle === "default"
-          ? "crosshair"
-          : cursorStyle;
 
   return (
     <div className="grid h-full w-full grid-cols-[20px_1fr] grid-rows-[20px_1fr] bg-zinc-950">
@@ -470,7 +508,7 @@ export function EditorCanvas({
           ref={canvasRef}
           tabIndex={-1}
           className="block h-full w-full touch-none outline-none"
-          style={{ cursor: activeCursor }}
+          style={{ cursor: cursorStyle }}
           onMouseDown={(e) => {
             if (e.button === 1) e.preventDefault();
           }}

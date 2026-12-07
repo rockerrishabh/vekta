@@ -1,8 +1,8 @@
 use thiserror::Error;
 use vekta_core::{Document, NodeId};
 use vello_gpu::{
-    RenderError, RenderOptions, RenderTarget, RenderTargetConfig, Renderer, Resources, Scene,
-    TextureBindings,
+    RenderError, RenderOptions, RenderTarget, RenderTargetConfig, Renderer, ResetOptions,
+    Resources, Scene, TextureBindings,
 };
 
 use crate::scene::{RectPreview, RenderOverlays, Viewport, render_document_to_sink_with_overlays};
@@ -104,7 +104,10 @@ impl GpuRenderer {
     ) -> (u16, u16) {
         let w = viewport.width_px.clamp(1, u32::from(u16::MAX)) as u16;
         let h = viewport.height_px.clamp(1, u32::from(u16::MAX)) as u16;
-        self.scene.reset_and_resize(w, h);
+        self.scene.reset_with(ResetOptions {
+            size: Some((w, h)),
+            shrink: false,
+        });
         render_document_to_sink_with_overlays(
             &mut self.scene,
             doc,

@@ -1,29 +1,18 @@
 import {
-  AlignCenterHorizontal,
-  AlignCenterVertical,
-  AlignEndHorizontal,
-  AlignEndVertical,
-  AlignHorizontalSpaceBetween,
-  AlignStartHorizontal,
-  AlignStartVertical,
-  AlignVerticalSpaceBetween,
   Clock,
   Cpu,
   FilePlus2,
   FolderOpen,
   Frame,
   Gpu,
-  Group,
   MousePointer2,
   Redo2,
   Save,
   SaveAll,
   Square,
-  Trash2,
   Undo2,
-  Ungroup,
 } from "lucide-react";
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type ActiveBackend,
@@ -32,6 +21,7 @@ import {
   type EditorCanvasHandle,
   type RendererPreference,
 } from "@/components/EditorCanvas";
+import { InspectorPanel, type InspectorTransformPatch } from "@/components/InspectorPanel";
 import { LayersPanel } from "@/components/LayersPanel";
 import { PageBar } from "@/components/PageBar";
 import { VektaMark } from "@/components/VektaMark";
@@ -44,11 +34,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { EditorCommand, Transaction } from "@/generated/editor-command";
 import type { EditorViewState } from "@/generated/editor-view";
-import { CURATED_SWATCHES, hexToRgba, rgbaToHex, rgbaToHexOpaque, sameRgba } from "@/lib/color";
 import {
   armCloseGuardNative,
   confirmCloseWindowNative,
@@ -827,8 +815,6 @@ export function EditorShell() {
     );
   }
 
-  const selectedNode = view.selected_node ?? null;
-
   const handleToggleGuides = () => {
     engine.set_guides_visible(!view.guides_visible);
     refreshViewState();
@@ -860,6 +846,26 @@ export function EditorShell() {
   const handleUngroupSelection = () => {
     try {
       if (engine.ungroup_selection()) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInspectorTransform = (nodeId: string, patch: InspectorTransformPatch) => {
+    try {
+      if (
+        engine.transform_node_from_inspector(
+          nodeId,
+          patch.x,
+          patch.y,
+          patch.width,
+          patch.height,
+          patch.rotationDeg,
+        )
+      ) {
         setStatusError(null);
         handleTransactionCommitted();
       }
@@ -1179,274 +1185,44 @@ export function EditorShell() {
           </main>
 
           {/* Right Inspector Panel */}
-          <aside className="flex w-64 shrink-0 flex-col border-l border-border bg-card">
-            <div className="flex h-8 items-center border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-              Inspector
-            </div>
-
-            {view.selection.length >= 2 ? (
-              <div className="space-y-4 p-3 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-zinc-200">
-                    {view.selection.length} items selected
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-6 w-6 text-zinc-400 hover:text-red-400"
-                    onClick={() =>
-                      runCommands("Delete Selection", [
-                        { type: "delete_nodes", node_ids: view.selection },
-                      ])
-                    }
-                    title="Delete selection (Del)"
-                  >
-                    <Trash2 />
-                  </Button>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-muted-foreground">Align</div>
-                  <div className="grid grid-cols-6 gap-1">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => handleAlign("left")}
-                      title="Align Left"
-                      aria-label="Align Left"
-                    >
-                      <AlignStartVertical className="size-3.5" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => handleAlign("center_x")}
-                      title="Align Horizontal Center"
-                      aria-label="Align Horizontal Center"
-                    >
-                      <AlignCenterVertical className="size-3.5" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => handleAlign("right")}
-                      title="Align Right"
-                      aria-label="Align Right"
-                    >
-                      <AlignEndVertical className="size-3.5" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => handleAlign("top")}
-                      title="Align Top"
-                      aria-label="Align Top"
-                    >
-                      <AlignStartHorizontal className="size-3.5" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => handleAlign("middle_y")}
-                      title="Align Vertical Middle"
-                      aria-label="Align Vertical Middle"
-                    >
-                      <AlignCenterHorizontal className="size-3.5" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => handleAlign("bottom")}
-                      title="Align Bottom"
-                      aria-label="Align Bottom"
-                    >
-                      <AlignEndHorizontal className="size-3.5" />
-                    </Button>
-                  </div>
-                </div>
-
-                {view.selection.length >= 3 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-muted-foreground">Distribute</div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 justify-start text-[11px]"
-                        onClick={() => handleDistribute("horizontal")}
-                      >
-                        <AlignHorizontalSpaceBetween className="size-3.5" />
-                        Horizontal
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 justify-start text-[11px]"
-                        onClick={() => handleDistribute("vertical")}
-                      >
-                        <AlignVerticalSpaceBetween className="size-3.5" />
-                        Vertical
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="pt-1">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-7 w-full justify-start text-[11px]"
-                    onClick={handleGroupSelection}
-                  >
-                    <Group className="size-3.5" />
-                    Group Selection (Ctrl+G)
-                  </Button>
-                </div>
-              </div>
-            ) : selectedNode ? (
-              <NodeInspector
-                key={`${selectedNode.id}-${view.revision}`}
-                node={selectedNode}
-                commitPendingRef={commitInspectorRef}
-                onTransformChange={(x, y, width, height, rotation_deg) => {
-                  runCommands("Transform Node", [
-                    {
-                      type: "set_node_transform",
-                      node_id: selectedNode.id,
-                      x,
-                      y,
-                      width,
-                      height,
-                      rotation_deg,
-                    },
-                  ]);
-                }}
-                onFillChange={(hex) => {
-                  const rgba = hexToRgba(hex);
-                  if (!rgba) return;
-                  runCommands("Change Fill", [
-                    {
-                      type: "set_fill",
-                      node_ids: [selectedNode.id],
-                      fill: rgba,
-                    },
-                  ]);
-                }}
-                onClipChange={(clipContent) => {
-                  runCommands("Toggle Clip Content", [
-                    {
-                      type: "set_frame_clip",
-                      node_id: selectedNode.id,
-                      clip_content: clipContent,
-                    },
-                  ]);
-                }}
-                onUngroup={handleUngroupSelection}
-                onRename={(name) => {
-                  if (!name.trim()) return;
-                  runCommands("Rename Layer", [
-                    {
-                      type: "rename_node",
-                      node_id: selectedNode.id,
-                      name: name.trim(),
-                    },
-                  ]);
-                }}
-                onDelete={() => {
-                  runCommands("Delete Selection", [
-                    { type: "delete_nodes", node_ids: [selectedNode.id] },
-                  ]);
-                }}
-              />
-            ) : (
-              <div className="space-y-4 p-3 text-xs">
-                <div>
-                  <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">Page</div>
-                  <div className="rounded border border-border bg-zinc-900/50 p-2.5 space-y-1.5">
-                    <div className="flex justify-between">
-                      <span className="text-zinc-400">Name</span>
-                      <span>{view.page_name}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-zinc-400">Size</span>
-                      <span>
-                        {view.page_width} × {view.page_height}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-zinc-400">Background</span>
-                      <span className="flex items-center gap-1.5 font-mono text-[11px]">
-                        <span
-                          className="inline-block h-3 w-3 rounded border border-zinc-600"
-                          style={{
-                            backgroundColor: rgbaToHex(view.page_background),
-                          }}
-                        />
-                        {rgbaToHex(view.page_background)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {view.guides.length > 0 && (
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
-                      <span>Guides ({view.guides.length})</span>
-                      <button
-                        type="button"
-                        onClick={handleToggleGuides}
-                        className="text-[10px] text-cyan-400 hover:underline cursor-pointer"
-                      >
-                        {view.guides_visible ? "Hide" : "Show"}
-                      </button>
-                    </div>
-                    <div className="space-y-1">
-                      {view.guides.map((g) => (
-                        <div
-                          key={g.id}
-                          className="flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2 py-1 text-[11px]"
-                        >
-                          <span className="font-mono text-zinc-300">
-                            {g.axis === "vertical" ? "X" : "Y"} {Math.round(g.position * 10) / 10}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              runCommands("Delete Guide", [
-                                {
-                                  type: "delete_guide",
-                                  page_id: view.active_page_id,
-                                  guide_id: g.id,
-                                },
-                              ])
-                            }
-                            aria-label="Delete guide"
-                            className="text-zinc-500 hover:text-red-400 cursor-pointer"
-                          >
-                            <Trash2 className="size-3" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <p className="text-[11px] leading-relaxed text-zinc-500">
-                  Press <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">R</kbd> or
-                  select Rectangle to draw on {view.page_name}. Drag from rulers to add guides; use{" "}
-                  <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Shift</kbd>/
-                  <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Ctrl</kbd> or
-                  marquee to select.
-                </p>
-              </div>
-            )}
-          </aside>
+          <InspectorPanel
+            view={view}
+            commitPendingRef={commitInspectorRef}
+            onTransformNode={handleInspectorTransform}
+            onSetFill={(nodeIds, fill) => {
+              runCommands("Change Fill", [{ type: "set_fill", node_ids: nodeIds, fill }]);
+            }}
+            onClearFill={(nodeIds) => {
+              runCommands("Clear Fill", [{ type: "clear_fill", node_ids: nodeIds }]);
+            }}
+            onSetFrameClip={(nodeId, clipContent) => {
+              runCommands("Toggle Clip Content", [
+                { type: "set_frame_clip", node_id: nodeId, clip_content: clipContent },
+              ]);
+            }}
+            onRenameNode={(nodeId, name) => {
+              if (!name.trim()) return;
+              runCommands("Rename Layer", [
+                { type: "rename_node", node_id: nodeId, name: name.trim() },
+              ]);
+            }}
+            onResizePage={(pageId, width, height) => {
+              runCommands("Resize Page", [{ type: "resize_page", page_id: pageId, width, height }]);
+            }}
+            onDeleteNodes={(nodeIds) => {
+              runCommands("Delete Selection", [{ type: "delete_nodes", node_ids: nodeIds }]);
+            }}
+            onDeleteGuide={(pageId, guideId) => {
+              runCommands("Delete Guide", [
+                { type: "delete_guide", page_id: pageId, guide_id: guideId },
+              ]);
+            }}
+            onToggleGuides={handleToggleGuides}
+            onAlign={handleAlign}
+            onDistribute={handleDistribute}
+            onGroup={handleGroupSelection}
+            onUngroup={handleUngroupSelection}
+          />
         </div>
       </div>
 
@@ -1498,272 +1274,5 @@ export function EditorShell() {
         </DialogContent>
       </Dialog>
     </TooltipProvider>
-  );
-}
-
-interface NodeInspectorProps {
-  node: NonNullable<EditorViewState["selected_node"]>;
-  commitPendingRef: RefObject<(() => void) | null>;
-  onTransformChange: (
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    rotationDeg: number,
-  ) => void;
-  onFillChange: (hex: string) => void;
-  onClipChange: (clipContent: boolean) => void;
-  onUngroup: () => void;
-  onRename: (name: string) => void;
-  onDelete: () => void;
-}
-
-function NodeInspector({
-  node,
-  commitPendingRef,
-  onTransformChange,
-  onFillChange,
-  onClipChange,
-  onUngroup,
-  onRename,
-  onDelete,
-}: NodeInspectorProps) {
-  const initialX = String(Math.round(node.x * 100) / 100);
-  const initialY = String(Math.round(node.y * 100) / 100);
-  const initialW = String(Math.round(node.width * 100) / 100);
-  const initialH = String(Math.round(node.height * 100) / 100);
-  const initialRot = String(Math.round(node.rotation_deg * 100) / 100);
-  const effectiveFill = node.fill ?? { r: 59, g: 130, b: 246, a: 255 };
-
-  const [name, setName] = useState(node.name);
-  const [x, setX] = useState(initialX);
-  const [y, setY] = useState(initialY);
-  const [w, setW] = useState(initialW);
-  const [h, setH] = useState(initialH);
-  const [rot, setRot] = useState(initialRot);
-  const [hex, setHex] = useState(rgbaToHex(effectiveFill));
-
-  const commitTransform = () => {
-    if (
-      x === initialX &&
-      y === initialY &&
-      w === initialW &&
-      h === initialH &&
-      rot === initialRot
-    ) {
-      return;
-    }
-    const nx = Number.parseFloat(x);
-    const ny = Number.parseFloat(y);
-    const nw = Number.parseFloat(w);
-    const nh = Number.parseFloat(h);
-    const nrot = Number.parseFloat(rot);
-    if (![nx, ny, nw, nh, nrot].every(Number.isFinite)) return;
-    if (nw < 1 || nh < 1) return;
-    if (
-      nx === node.x &&
-      ny === node.y &&
-      nw === node.width &&
-      nh === node.height &&
-      nrot === node.rotation_deg
-    ) {
-      return;
-    }
-    onTransformChange(nx, ny, nw, nh, nrot);
-  };
-
-  const commitHexIfChanged = () => {
-    if (!node.fill) return;
-    const parsed = hexToRgba(hex);
-    if (!parsed) {
-      setHex(rgbaToHex(node.fill));
-      return;
-    }
-    if (!sameRgba(parsed, node.fill)) {
-      const formatted = rgbaToHex(parsed);
-      setHex(formatted);
-      onFillChange(formatted);
-    } else {
-      setHex(rgbaToHex(node.fill));
-    }
-  };
-
-  useEffect(() => {
-    commitPendingRef.current = () => {
-      if (name.trim() && name.trim() !== node.name) {
-        onRename(name);
-      }
-      commitTransform();
-      commitHexIfChanged();
-    };
-    return () => {
-      commitPendingRef.current = null;
-    };
-  });
-
-  return (
-    <div className="space-y-4 p-3 text-xs">
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-muted-foreground capitalize">
-            {node.kind}
-          </span>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-6 w-6 text-zinc-400 hover:text-red-400"
-            onClick={onDelete}
-            title="Delete (Del)"
-          >
-            <Trash2 />
-          </Button>
-        </div>
-        <Input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          onBlur={() => {
-            if (name.trim() && name.trim() !== node.name) onRename(name);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              (e.target as HTMLInputElement).blur();
-            }
-          }}
-        />
-      </div>
-
-      <div className="space-y-1.5">
-        <div className="text-[11px] font-medium text-muted-foreground">Transform</div>
-        <div className="grid grid-cols-2 gap-2">
-          <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">X</span>
-            <Input
-              type="number"
-              value={x}
-              onChange={(e) => setX(e.target.value)}
-              onBlur={commitTransform}
-              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">Y</span>
-            <Input
-              type="number"
-              value={y}
-              onChange={(e) => setY(e.target.value)}
-              onBlur={commitTransform}
-              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">W</span>
-            <Input
-              type="number"
-              min={1}
-              value={w}
-              onChange={(e) => setW(e.target.value)}
-              onBlur={commitTransform}
-              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">H</span>
-            <Input
-              type="number"
-              min={1}
-              value={h}
-              onChange={(e) => setH(e.target.value)}
-              onBlur={commitTransform}
-              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
-            />
-          </label>
-          <label className="col-span-2 space-y-1">
-            <span className="text-[10px] text-zinc-400">Rotation (°)</span>
-            <Input
-              type="number"
-              value={rot}
-              onChange={(e) => setRot(e.target.value)}
-              onBlur={commitTransform}
-              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
-            />
-          </label>
-        </div>
-      </div>
-
-      {node.kind === "frame" && (
-        <label className="flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2.5 py-1.5 text-[11px] text-zinc-300 cursor-pointer">
-          <span>Clip content</span>
-          <input
-            type="checkbox"
-            checked={Boolean(node.clip_content)}
-            onChange={(e) => onClipChange(e.target.checked)}
-            className="h-3.5 w-3.5 accent-primary cursor-pointer"
-          />
-        </label>
-      )}
-
-      {node.kind === "group" && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-7 w-full justify-start text-[11px]"
-          onClick={onUngroup}
-        >
-          <Ungroup className="size-3.5" />
-          Ungroup (Ctrl+Shift+G)
-        </Button>
-      )}
-
-      {node.kind !== "group" && (
-        <div className="space-y-2">
-          <div className="text-[11px] font-medium text-muted-foreground">Fill</div>
-          <div className="flex items-center gap-2">
-            <input
-              type="color"
-              aria-label="Fill color picker"
-              value={rgbaToHexOpaque(effectiveFill)}
-              onChange={(e) => {
-                const picked = hexToRgba(e.target.value);
-                if (!picked) return;
-                const withAlpha = { ...picked, a: effectiveFill.a };
-                const next = rgbaToHex(withAlpha);
-                setHex(next);
-                if (!node.fill || !sameRgba(withAlpha, node.fill)) {
-                  onFillChange(next);
-                }
-              }}
-              className="h-7 w-9 shrink-0 cursor-pointer rounded border border-input bg-transparent p-0.5"
-            />
-            <Input
-              value={hex}
-              onChange={(e) => setHex(e.target.value)}
-              onBlur={commitHexIfChanged}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  commitHexIfChanged();
-                }
-              }}
-              className="font-mono uppercase"
-            />
-          </div>
-
-          <div className="grid grid-cols-8 gap-1 pt-1">
-            {CURATED_SWATCHES.map((swatch) => (
-              <button
-                key={swatch}
-                type="button"
-                aria-label={`Set fill ${swatch}`}
-                onClick={() => {
-                  setHex(swatch);
-                  onFillChange(swatch);
-                }}
-                className="h-5 w-5 rounded border border-white/15 transition-transform hover:scale-110 cursor-pointer"
-                style={{ backgroundColor: swatch }}
-              />
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
   );
 }

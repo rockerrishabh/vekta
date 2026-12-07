@@ -1795,3 +1795,220 @@ fn copy_paste_rotated_group_across_documents_and_rejects_unsupported_payload() {
         Err(CoreError::UnsupportedClipboardFormat(_))
     ));
 }
+
+#[test]
+fn inspector_precision_group_transforms_frame_clear_fill_locked_reject_and_page_resize() {
+    use vekta_core::build_inspector_transform_commands;
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let r_exact = NodeId::new();
+    let frame_id = NodeId::new();
+    let gc1 = NodeId::new();
+    let gc2 = NodeId::new();
+    let grp_id = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Setup Inspector Targets",
+            vec![
+                EditorCommand::CreateRectangle {
+                    id: r_exact,
+                    page_id,
+                    name: Some("PreciseRect".into()),
+                    x: 10.1234,
+                    y: 25.5678,
+                    width: 80.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateFrame {
+                    id: frame_id,
+                    parent_id: page_id,
+                    name: Some("Card".into()),
+                    x: 200.0,
+                    y: 100.0,
+                    width: 240.0,
+                    height: 160.0,
+                    rotation_deg: 0.0,
+                    fill: None,
+                    clip_content: true,
+                },
+                EditorCommand::CreateRectangle {
+                    id: gc1,
+                    page_id,
+                    name: None,
+                    x: 300.0,
+                    y: 300.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::BLACK,
+                },
+                EditorCommand::CreateRectangle {
+                    id: gc2,
+                    page_id,
+                    name: None,
+                    x: 360.0,
+                    y: 300.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::WHITE,
+                },
+                EditorCommand::CreateGroup {
+                    id: grp_id,
+                    parent_id: page_id,
+                    name: Some("BoxGroup".into()),
+                    child_ids: vec![gc1, gc2],
+                },
+            ],
+        ))
+        .unwrap();
+
+    // 1. Edit only W on rectangle at X = 10.1234 -> X preserves 10.1234 exact and 1 undo restores only W.
+    let w_cmds = build_inspector_transform_commands(
+        session.document(),
+        r_exact,
+        None,
+        None,
+        Some(175.5),
+        None,
+        None,
+    );
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Transform Node",
+            w_cmds,
+        ))
+        .unwrap();
+    let p_after = session.document().node_pose(r_exact).unwrap();
+    assert!((p_after.x - 10.1234).abs() < 1e-12);
+    assert!((p_after.y - 25.5678).abs() < 1e-12);
+    assert!((p_after.width - 175.5).abs() < 1e-12);
+    assert!((p_after.height - 40.0).abs() < 1e-12);
+    session.undo().unwrap();
+    let p_undone = session.document().node_pose(r_exact).unwrap();
+    assert!((p_undone.x - 10.1234).abs() < 1e-12);
+    assert!((p_undone.width - 80.0).abs() < 1e-12);
+
+    // 2. Group Move + Rotate + Resize scale children accurately once in 1 undo each.
+    let grp_pose0 = session.document().node_pose(grp_id).unwrap();
+    let c1_world0 = session.document().world_corners(gc1).unwrap();
+    let move_grp_cmds = build_inspector_transform_commands(
+        session.document(),
+        grp_id,
+        Some(grp_pose0.x + 50.0),
+        None,
+        None,
+        None,
+        None,
+    );
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move Group Inspector",
+            move_grp_cmds,
+        ))
+        .unwrap();
+    let c1_after_move = session.document().world_corners(gc1).unwrap();
+    for i in 0..4 {
+        assert!((c1_after_move[i].x - (c1_world0[i].x + 50.0)).abs() < 1e-9);
+        assert!((c1_after_move[i].y - c1_world0[i].y).abs() < 1e-9);
+    }
+
+    let resize_grp_cmds = build_inspector_transform_commands(
+        session.document(),
+        grp_id,
+        None,
+        None,
+        Some(grp_pose0.width * 2.0),
+        None,
+        None,
+    );
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Resize Group Inspector",
+            resize_grp_cmds,
+        ))
+        .unwrap();
+    assert!((session.document().node_pose(gc1).unwrap().width - 80.0).abs() < 1e-6);
+    session.undo().unwrap();
+    assert!((session.document().node_pose(gc1).unwrap().width - 40.0).abs() < 1e-6);
+
+    // 3. Frame fill: None -> Solid -> None (ClearFill), plus locked node fill rejection
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Set Frame Fill",
+            vec![EditorCommand::SetFill {
+                node_ids: vec![frame_id],
+                fill: RgbaColor::rgb(16, 185, 129),
+            }],
+        ))
+        .unwrap();
+    match session.document().nodes.get(&frame_id).unwrap() {
+        Node::Frame(f) => assert_eq!(f.fill, Some(RgbaColor::rgb(16, 185, 129))),
+        other => panic!("expected frame, got {other:?}"),
+    }
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Clear Frame Fill",
+            vec![EditorCommand::ClearFill {
+                node_ids: vec![frame_id],
+            }],
+        ))
+        .unwrap();
+    match session.document().nodes.get(&frame_id).unwrap() {
+        Node::Frame(f) => assert_eq!(f.fill, None),
+        other => panic!("expected frame, got {other:?}"),
+    }
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Lock Frame",
+            vec![EditorCommand::SetLocked {
+                node_id: frame_id,
+                locked: true,
+            }],
+        ))
+        .unwrap();
+    let lock_err = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Set Fill Locked",
+            vec![EditorCommand::SetFill {
+                node_ids: vec![frame_id],
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap_err();
+    assert!(matches!(lock_err, CoreError::NodeLocked(id) if id == frame_id));
+
+    // 4. Multi-select mixed fill summary & Page ResizePage undoable
+    session.set_selection(vec![r_exact, gc1]);
+    let multi_view = session.view_state();
+    assert_eq!(multi_view.selection_fillable_count, 2);
+    assert!(multi_view.selection_fill_mixed);
+    assert_eq!(multi_view.selection_fill, None);
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Resize Page",
+            vec![EditorCommand::ResizePage {
+                page_id,
+                width: 1920.0,
+                height: 1080.0,
+            }],
+        ))
+        .unwrap();
+    assert_eq!(session.active_page_node().unwrap().width, 1920.0);
+    assert_eq!(session.active_page_node().unwrap().height, 1080.0);
+    session.undo().unwrap();
+    assert_eq!(session.active_page_node().unwrap().width, 1440.0);
+    assert_eq!(session.active_page_node().unwrap().height, 900.0);
+}

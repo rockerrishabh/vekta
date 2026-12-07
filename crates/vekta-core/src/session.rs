@@ -39,6 +39,14 @@ pub struct EditorViewState {
     pub selection: Vec<NodeId>,
     pub selected_rect: Option<SelectedRectView>,
     pub selected_node: Option<SelectedNodeView>,
+    #[serde(default)]
+    pub selection_fillable_count: usize,
+    #[serde(default)]
+    pub selection_fill: Option<RgbaColor>,
+    #[serde(default)]
+    pub selection_fill_mixed: bool,
+    #[serde(default)]
+    pub selection_can_clear_fill: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub undo_label: Option<String>,
@@ -79,6 +87,8 @@ pub struct SelectedNodeView {
     pub clip_content: Option<bool>,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default)]
+    pub effectively_locked: bool,
 }
 
 /// Selected rectangle details for the inspector panel.
@@ -600,9 +610,9 @@ impl EditorSession {
         });
 
         let selected_node = if self.selection.len() == 1 {
-            self.selection
-                .first()
-                .and_then(|id| match self.document.nodes.get(id) {
+            self.selection.first().and_then(|&id| {
+                let eff_locked = self.document.is_effectively_locked(id);
+                match self.document.nodes.get(&id) {
                     Some(Node::Rect(r)) => Some(SelectedNodeView {
                         id: r.id,
                         kind: "rectangle".to_string(),
@@ -616,6 +626,7 @@ impl EditorSession {
                         clip_content: None,
                         visible: r.visible,
                         locked: r.locked,
+                        effectively_locked: eff_locked,
                     }),
                     Some(Node::Frame(f)) => Some(SelectedNodeView {
                         id: f.id,
@@ -630,6 +641,7 @@ impl EditorSession {
                         clip_content: Some(f.clip_content),
                         visible: f.visible,
                         locked: f.locked,
+                        effectively_locked: eff_locked,
                     }),
                     Some(Node::Group(g)) => Some(SelectedNodeView {
                         id: g.id,
@@ -644,12 +656,55 @@ impl EditorSession {
                         clip_content: None,
                         visible: g.visible,
                         locked: g.locked,
+                        effectively_locked: eff_locked,
                     }),
                     _ => None,
-                })
+                }
+            })
         } else {
             None
         };
+
+        let mut selection_fillable_count = 0usize;
+        let mut unlocked_rect_count = 0usize;
+        let mut unlocked_frame_count = 0usize;
+        let mut any_frame_filled = false;
+        let mut first_fill: Option<Option<RgbaColor>> = None;
+        let mut selection_fill_mixed = false;
+        for &id in &self.selection {
+            if self.document.is_effectively_locked(id) {
+                continue;
+            }
+            let node_fill = match self.document.nodes.get(&id) {
+                Some(Node::Rect(r)) => {
+                    unlocked_rect_count += 1;
+                    Some(r.fill)
+                }
+                Some(Node::Frame(f)) => {
+                    unlocked_frame_count += 1;
+                    if f.fill.is_some() {
+                        any_frame_filled = true;
+                    }
+                    f.fill
+                }
+                _ => continue,
+            };
+            selection_fillable_count += 1;
+            match first_fill {
+                None => first_fill = Some(node_fill),
+                Some(existing) if existing != node_fill => {
+                    selection_fill_mixed = true;
+                }
+                Some(_) => {}
+            }
+        }
+        let selection_fill = if !selection_fill_mixed {
+            first_fill.flatten()
+        } else {
+            None
+        };
+        let selection_can_clear_fill =
+            unlocked_rect_count == 0 && unlocked_frame_count > 0 && any_frame_filled;
 
         EditorViewState {
             document_id: self.document.id,
@@ -669,6 +724,10 @@ impl EditorSession {
             selection: self.selection.clone(),
             selected_rect,
             selected_node,
+            selection_fillable_count,
+            selection_fill,
+            selection_fill_mixed,
+            selection_can_clear_fill,
             can_undo: !self.undo_stack.is_empty(),
             can_redo: !self.redo_stack.is_empty(),
             undo_label: self.undo_stack.last().map(|e| e.label.clone()),

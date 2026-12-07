@@ -521,6 +521,60 @@ pub fn build_resize_node_commands(
     commands
 }
 
+/// Plans atomic Inspector transform commands for `node_id`, changing ONLY fields passed as `Some`
+/// so untouched values preserve exact sub-pixel precision. When `width` or `height` changes on a
+/// `GroupNode`, child nodes scale identically to canvas resize handles before updating the group.
+#[must_use]
+pub fn build_inspector_transform_commands(
+    doc: &Document,
+    node_id: NodeId,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    rotation_deg: Option<f64>,
+) -> Vec<EditorCommand> {
+    let Some(pose) = doc.node_pose(node_id) else {
+        return Vec::new();
+    };
+    if matches!(doc.nodes.get(&node_id), Some(Node::Page(_)) | None)
+        || doc.is_effectively_locked(node_id)
+    {
+        return Vec::new();
+    }
+
+    let next_x = x.unwrap_or(pose.x);
+    let next_y = y.unwrap_or(pose.y);
+    let next_w = width.unwrap_or(pose.width).max(MIN_RECT_SIZE);
+    let next_h = height.unwrap_or(pose.height).max(MIN_RECT_SIZE);
+    let next_rot = rotation_deg.map_or(pose.rotation_deg, normalize_angle_deg);
+
+    if ![next_x, next_y, next_w, next_h, next_rot]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Vec::new();
+    }
+
+    let mut commands = Vec::new();
+    let size_changed = (next_w - pose.width).abs() > 1e-12 || (next_h - pose.height).abs() > 1e-12;
+    if size_changed && matches!(doc.nodes.get(&node_id), Some(Node::Group(_))) {
+        let sx = next_w / pose.width.max(1e-9);
+        let sy = next_h / pose.height.max(1e-9);
+        append_scaled_group_children(doc, node_id, sx, sy, &mut commands);
+    }
+
+    commands.push(EditorCommand::SetNodeTransform {
+        node_id,
+        x: next_x,
+        y: next_y,
+        width: next_w,
+        height: next_h,
+        rotation_deg: next_rot,
+    });
+    commands
+}
+
 /// Builds `SetNodeTransform` commands to scale `roots` cleanly from `start_aabb` into `new_aabb`.
 #[must_use]
 pub fn build_resize_multi_commands(
