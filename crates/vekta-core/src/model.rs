@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::CoreError;
-use crate::math::{corners_of_box, local_affine};
+use crate::math::{
+    NodePose, box_intersects_aabb, corners_of_box, is_orthogonal_angle_deg, local_affine,
+};
 
 /// Current schema version for serialized `Document` payloads.
 pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
@@ -723,6 +725,189 @@ impl Document {
         let scope_node = self.nodes.get(&scope_id)?;
         let scope_world = self.world_transform(scope_id).ok()?;
         self.hit_test_deepest_in_world(scope_node, scope_world, Point::new(doc_x, doc_y))
+    }
+
+    /// Deduplicates `node_ids` and drops descendants whose ancestor is already present in `node_ids`.
+    #[must_use]
+    pub fn dedup_selected_roots(&self, node_ids: &[NodeId]) -> Vec<NodeId> {
+        let set: HashSet<NodeId> = node_ids.iter().copied().collect();
+        let mut out = Vec::with_capacity(node_ids.len());
+        let mut seen = HashSet::new();
+        for &id in node_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let mut ancestor = self.parent_of(id);
+            let mut covered_by_ancestor = false;
+            let mut visited = HashSet::new();
+            while let Some(anc) = ancestor {
+                if !visited.insert(anc) {
+                    break;
+                }
+                if set.contains(&anc) {
+                    covered_by_ancestor = true;
+                    break;
+                }
+                ancestor = self.parent_of(anc);
+            }
+            if !covered_by_ancestor {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Returns the parent-local pose of `node_id` for `Rect`, `Frame`, or `Group`.
+    #[must_use]
+    pub fn node_pose(&self, node_id: NodeId) -> Option<NodePose> {
+        match self.nodes.get(&node_id)? {
+            Node::Rect(r) => Some(NodePose {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                rotation_deg: r.rotation_deg,
+            }),
+            Node::Frame(f) => Some(NodePose {
+                x: f.x,
+                y: f.y,
+                width: f.width,
+                height: f.height,
+                rotation_deg: f.rotation_deg,
+            }),
+            Node::Group(g) => Some(NodePose {
+                x: g.x,
+                y: g.y,
+                width: g.width,
+                height: g.height,
+                rotation_deg: g.rotation_deg,
+            }),
+            Node::Page(_) => None,
+        }
+    }
+
+    /// Returns `true` if independent non-uniform `(sx, sy)` resize on `selection` would shear
+    /// a rotated root or rotated group descendant.
+    #[must_use]
+    pub fn selection_requires_proportional_resize(&self, roots: &[NodeId]) -> bool {
+        if roots.len() > 1 {
+            for &id in roots {
+                let Ok(world) = self.world_transform(id) else {
+                    continue;
+                };
+                let [a, b, _, _, _, _] = world.as_coeffs();
+                let world_rot = b.atan2(a).to_degrees();
+                if !is_orthogonal_angle_deg(world_rot) {
+                    return true;
+                }
+                if self.group_has_non_orthogonal_descendant(id) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(&id) = roots.first() {
+            return self.group_has_non_orthogonal_descendant(id);
+        }
+        false
+    }
+
+    fn group_has_non_orthogonal_descendant(&self, node_id: NodeId) -> bool {
+        let Some(Node::Group(group)) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        for &cid in &group.children {
+            let Some(child) = self.nodes.get(&cid) else {
+                continue;
+            };
+            let rot = match child {
+                Node::Rect(r) => r.rotation_deg,
+                Node::Frame(f) => f.rotation_deg,
+                Node::Group(g) => g.rotation_deg,
+                Node::Page(_) => 0.0,
+            };
+            if !is_orthogonal_angle_deg(rot) {
+                return true;
+            }
+            if matches!(child, Node::Group(_)) && self.group_has_non_orthogonal_descendant(cid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns all eligible (`visible && !locked`) children inside `scope_id` whose bounds
+    /// intersect the page-space `marquee` rectangle.
+    #[must_use]
+    pub fn hit_test_marquee(&self, scope_id: NodeId, marquee: Rect) -> Vec<NodeId> {
+        let norm_marquee = marquee.abs();
+        let Some(scope_node) = self.nodes.get(&scope_id) else {
+            return Vec::new();
+        };
+        let Ok(scope_world) = self.world_transform(scope_id) else {
+            return Vec::new();
+        };
+        if let Node::Frame(frame) = scope_node
+            && frame.clip_content
+            && !box_intersects_aabb(scope_world, frame.width, frame.height, norm_marquee)
+        {
+            return Vec::new();
+        }
+        let Some(children) = scope_node.children() else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        for &child_id in children {
+            let Some(child) = self.nodes.get(&child_id) else {
+                continue;
+            };
+            if !child.is_visible() || child.is_locked() {
+                continue;
+            }
+            if self.subtree_intersects_marquee(child_id, scope_world, norm_marquee) {
+                hits.push(child_id);
+            }
+        }
+        hits
+    }
+
+    fn subtree_intersects_marquee(
+        &self,
+        node_id: NodeId,
+        parent_world: Affine,
+        marquee: Rect,
+    ) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if !node.is_visible() {
+            return false;
+        }
+        let world = parent_world * node.local_affine();
+        match node {
+            Node::Rect(r) => box_intersects_aabb(world, r.width, r.height, marquee),
+            Node::Frame(f) => {
+                if f.fill.is_some() || f.clip_content || f.children.is_empty() {
+                    if f.clip_content && !box_intersects_aabb(world, f.width, f.height, marquee) {
+                        return false;
+                    }
+                    if f.fill.is_some() && box_intersects_aabb(world, f.width, f.height, marquee) {
+                        return true;
+                    }
+                    if f.children.is_empty() {
+                        return box_intersects_aabb(world, f.width, f.height, marquee);
+                    }
+                }
+                f.children
+                    .iter()
+                    .any(|&cid| self.subtree_intersects_marquee(cid, world, marquee))
+            }
+            Node::Group(g) => g
+                .children
+                .iter()
+                .any(|&cid| self.subtree_intersects_marquee(cid, world, marquee)),
+            Node::Page(_) => false,
+        }
     }
 
     fn hit_test_deepest_in_world(

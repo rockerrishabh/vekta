@@ -5,7 +5,7 @@ use vello_gpu::{
     TextureBindings,
 };
 
-use crate::scene::{RectPreview, Viewport, render_document_to_sink};
+use crate::scene::{RectPreview, RenderOverlays, Viewport, render_document_to_sink_with_overlays};
 
 /// Error returned by the `vello_gpu` renderer or GPU buffer readback.
 #[derive(Debug, Error)]
@@ -99,18 +99,18 @@ impl GpuRenderer {
         doc: &Document,
         active_page: NodeId,
         selection: &[NodeId],
-        preview: Option<RectPreview>,
+        overlays: &RenderOverlays,
         viewport: &Viewport,
     ) -> (u16, u16) {
         let w = viewport.width_px.clamp(1, u32::from(u16::MAX)) as u16;
         let h = viewport.height_px.clamp(1, u32::from(u16::MAX)) as u16;
         self.scene.reset_and_resize(w, h);
-        render_document_to_sink(
+        render_document_to_sink_with_overlays(
             &mut self.scene,
             doc,
             active_page,
             selection,
-            preview,
+            overlays,
             viewport,
         );
         (w, h)
@@ -128,7 +128,34 @@ impl GpuRenderer {
         surface_view: &wgpu::TextureView,
         surface_format: wgpu::TextureFormat,
     ) -> Result<(), GpuRenderError> {
-        let (w, h) = self.build_scene(doc, active_page, selection, preview, viewport);
+        let overlays = RenderOverlays {
+            preview,
+            ..Default::default()
+        };
+        self.render_to_surface_view_with_overlays(
+            doc,
+            active_page,
+            selection,
+            &overlays,
+            viewport,
+            surface_view,
+            surface_format,
+        )
+    }
+
+    /// Renders the document and interactive overlays directly into `surface_view` via `vello_gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_surface_view_with_overlays(
+        &mut self,
+        doc: &Document,
+        active_page: NodeId,
+        selection: &[NodeId],
+        overlays: &RenderOverlays,
+        viewport: &Viewport,
+        surface_view: &wgpu::TextureView,
+        surface_format: wgpu::TextureFormat,
+    ) -> Result<(), GpuRenderError> {
+        let (w, h) = self.build_scene(doc, active_page, selection, overlays, viewport);
         let _ = self.ensure_pipeline(surface_format, w, h);
         let target = self.pipeline.as_mut().expect("pipeline initialized");
 
@@ -192,7 +219,11 @@ impl GpuRenderer {
         preview: Option<RectPreview>,
         viewport: &Viewport,
     ) -> Result<(u32, u32, Vec<u8>), GpuRenderError> {
-        let (w_u16, h_u16) = self.build_scene(doc, active_page, selection, preview, viewport);
+        let overlays = RenderOverlays {
+            preview,
+            ..Default::default()
+        };
+        let (w_u16, h_u16) = self.build_scene(doc, active_page, selection, &overlays, viewport);
         let w = u32::from(w_u16);
         let h = u32::from(h_u16);
 

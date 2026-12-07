@@ -304,3 +304,76 @@ fn clipped_frame_and_visibility_render_accurately() {
     // Hidden child at (220, 220): omitted -> white page!
     assert_eq!(sample_rgba(&pixels, w, 220, 220), [255, 255, 255, 255]);
 }
+
+#[test]
+fn overlays_render_guides_snap_lines_and_marquee_cleanly() {
+    use vekta_core::{GuideAxis, SnapGuideLine};
+    use vekta_render::RenderOverlays;
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    let guide_id = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Overlay Scene Setup",
+            vec![
+                EditorCommand::CreateRectangle {
+                    id: rect_id,
+                    page_id,
+                    name: None,
+                    x: 80.0,
+                    y: 80.0,
+                    width: 100.0,
+                    height: 60.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateGuide {
+                    id: guide_id,
+                    page_id,
+                    axis: GuideAxis::Vertical,
+                    position: 50.0,
+                },
+            ],
+        ))
+        .unwrap();
+
+    let viewport = Viewport {
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
+        dpr: 1.0,
+        width_px: 300,
+        height_px: 240,
+    };
+
+    let overlays = RenderOverlays {
+        guides_visible: true,
+        marquee: Some(Rect::new(20.0, 20.0, 40.0, 40.0)),
+        snap_lines: vec![SnapGuideLine {
+            axis: GuideAxis::Horizontal,
+            position: 200.0,
+            start: 10.0,
+            end: 250.0,
+        }],
+        ..Default::default()
+    };
+
+    let mut cpu = CpuRenderer::new(300, 240);
+    let (w, _, pixels) = cpu.render_rgba_with_overlays(
+        session.document(),
+        page_id,
+        &[rect_id],
+        &overlays,
+        &viewport,
+    );
+
+    // Persistent vertical guide at x=50 is not pure white (cyan blended onto white)
+    assert_ne!(sample_rgba(&pixels, w, 50, 150), [255, 255, 255, 255]);
+    // Snap guide horizontal line at y=200 is not pure white (red/rose blended onto white)
+    assert_ne!(sample_rgba(&pixels, w, 120, 200), [255, 255, 255, 255]);
+    // Corner handle at (80, 80) has white fill inside selection accent stroke
+    assert_eq!(sample_rgba(&pixels, w, 80, 80), [255, 255, 255, 255]);
+}

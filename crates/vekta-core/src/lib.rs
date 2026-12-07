@@ -3,6 +3,7 @@ pub mod error;
 pub mod format;
 pub mod math;
 pub mod model;
+pub mod ops;
 pub mod session;
 
 pub use command::{COMMAND_SCHEMA_VERSION, EditorCommand, Transaction, TransactionSummary};
@@ -19,7 +20,8 @@ pub use model::{
     CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis,
     Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
 };
+pub use ops::{AlignOption, DistributeAxis, SnapGuideLine, SnapOutcome};
 pub use session::{
     CommittedMutation, EditorSession, EditorViewState, LayerItemView, PageSummaryView,
-    SelectedRectView,
+    SelectedNodeView, SelectedRectView,
 };

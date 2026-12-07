@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
-    Document, FrameNode, GroupNode, Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
+    Document, FrameNode, GroupNode, Guide, GuideAxis, Node, NodeId, PageNode, RectNode, RgbaColor,
+    TransactionId,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -134,6 +135,21 @@ pub enum EditorCommand {
     DeleteNodes { node_ids: Vec<NodeId> },
     /// Renames an existing node.
     RenameNode { node_id: NodeId, name: String },
+    /// Creates an alignment guide on the specified page in page coordinates.
+    CreateGuide {
+        id: NodeId,
+        page_id: NodeId,
+        axis: GuideAxis,
+        position: f64,
+    },
+    /// Moves an existing alignment guide to a new position in page coordinates.
+    MoveGuide {
+        page_id: NodeId,
+        guide_id: NodeId,
+        position: f64,
+    },
+    /// Removes an alignment guide from the specified page.
+    DeleteGuide { page_id: NodeId, guide_id: NodeId },
 }
 
 fn default_true_cmd() -> bool {
@@ -189,8 +205,20 @@ pub(crate) fn apply_transaction_atomic(
     let mut created_nodes = Vec::new();
     let mut modified_nodes = Vec::new();
     let mut deleted_nodes = Vec::new();
+    let mut deferred_refits: Vec<NodeId> = Vec::new();
 
     for cmd in &tx.commands {
+        if matches!(
+            cmd,
+            EditorCommand::CreateGroup { .. }
+                | EditorCommand::Ungroup { .. }
+                | EditorCommand::ReparentNodes { .. }
+                | EditorCommand::DeleteNodes { .. }
+        ) {
+            for pid in deferred_refits.drain(..) {
+                refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
+            }
+        }
         match cmd {
             EditorCommand::CreateRectangle {
                 id,
@@ -654,7 +682,9 @@ pub(crate) fn apply_transaction_atomic(
                     }
                 }
                 for pid in parents_to_refit {
-                    refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
+                    if !deferred_refits.contains(&pid) {
+                        deferred_refits.push(pid);
+                    }
                 }
             }
             EditorCommand::SetRectGeometry {
@@ -692,8 +722,11 @@ pub(crate) fn apply_transaction_atomic(
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
                 inverse.push(InverseAction::ReplaceNode { node: prev });
-                let pid = next.parent_of(*node_id);
-                refit_ancestor_groups(&mut next, pid, &mut inverse);
+                if let Some(pid) = next.parent_of(*node_id)
+                    && !deferred_refits.contains(&pid)
+                {
+                    deferred_refits.push(pid);
+                }
                 if !modified_nodes.contains(node_id) {
                     modified_nodes.push(*node_id);
                 }
@@ -723,8 +756,11 @@ pub(crate) fn apply_transaction_atomic(
                     set_node_local_pose(node_mut, *x, *y, *width, *height, rot);
                 }
                 inverse.push(InverseAction::ReplaceNode { node: prev });
-                let pid = next.parent_of(*node_id);
-                refit_ancestor_groups(&mut next, pid, &mut inverse);
+                if let Some(pid) = next.parent_of(*node_id)
+                    && !deferred_refits.contains(&pid)
+                {
+                    deferred_refits.push(pid);
+                }
                 if !modified_nodes.contains(node_id) {
                     modified_nodes.push(*node_id);
                 }
@@ -904,7 +940,9 @@ pub(crate) fn apply_transaction_atomic(
                     }
                 }
                 for pid in parents_to_refit {
-                    refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
+                    if !deferred_refits.contains(&pid) {
+                        deferred_refits.push(pid);
+                    }
                 }
             }
             EditorCommand::RenameNode { node_id, name } => {
@@ -935,7 +973,91 @@ pub(crate) fn apply_transaction_atomic(
                     modified_nodes.push(*node_id);
                 }
             }
+            EditorCommand::CreateGuide {
+                id,
+                page_id,
+                axis,
+                position,
+            } => {
+                if !position.is_finite() {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *page_id,
+                        reason: "guide position must be finite".to_string(),
+                    });
+                }
+                let prev = match next.nodes.get(page_id).cloned() {
+                    Some(Node::Page(p)) => p,
+                    Some(_) => return Err(CoreError::NotAPage(*page_id)),
+                    None => return Err(CoreError::NodeNotFound(*page_id)),
+                };
+                if prev.guides.iter().any(|g| g.id == *id) {
+                    return Err(CoreError::DuplicateNodeId(*id));
+                }
+                if let Some(Node::Page(page_mut)) = next.nodes.get_mut(page_id) {
+                    page_mut.guides.push(Guide {
+                        id: *id,
+                        axis: *axis,
+                        position: *position,
+                    });
+                }
+                inverse.push(InverseAction::ReplaceNode {
+                    node: Node::Page(prev),
+                });
+                created_nodes.push(*id);
+            }
+            EditorCommand::MoveGuide {
+                page_id,
+                guide_id,
+                position,
+            } => {
+                if !position.is_finite() {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *page_id,
+                        reason: "guide position must be finite".to_string(),
+                    });
+                }
+                let prev = match next.nodes.get(page_id).cloned() {
+                    Some(Node::Page(p)) => p,
+                    Some(_) => return Err(CoreError::NotAPage(*page_id)),
+                    None => return Err(CoreError::NodeNotFound(*page_id)),
+                };
+                if !prev.guides.iter().any(|g| g.id == *guide_id) {
+                    return Err(CoreError::NodeNotFound(*guide_id));
+                }
+                if let Some(Node::Page(page_mut)) = next.nodes.get_mut(page_id)
+                    && let Some(guide) = page_mut.guides.iter_mut().find(|g| g.id == *guide_id)
+                {
+                    guide.position = *position;
+                }
+                inverse.push(InverseAction::ReplaceNode {
+                    node: Node::Page(prev),
+                });
+                if !modified_nodes.contains(guide_id) {
+                    modified_nodes.push(*guide_id);
+                }
+            }
+            EditorCommand::DeleteGuide { page_id, guide_id } => {
+                let prev = match next.nodes.get(page_id).cloned() {
+                    Some(Node::Page(p)) => p,
+                    Some(_) => return Err(CoreError::NotAPage(*page_id)),
+                    None => return Err(CoreError::NodeNotFound(*page_id)),
+                };
+                if !prev.guides.iter().any(|g| g.id == *guide_id) {
+                    return Err(CoreError::NodeNotFound(*guide_id));
+                }
+                if let Some(Node::Page(page_mut)) = next.nodes.get_mut(page_id) {
+                    page_mut.guides.retain(|g| g.id != *guide_id);
+                }
+                inverse.push(InverseAction::ReplaceNode {
+                    node: Node::Page(prev),
+                });
+                deleted_nodes.push(*guide_id);
+            }
         }
+    }
+
+    for pid in deferred_refits {
+        refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
     }
 
     next.revision += 1;
@@ -1043,34 +1165,7 @@ fn delete_subtree_entries(
 }
 
 fn dedup_selected_roots(doc: &Document, node_ids: &[NodeId]) -> Vec<NodeId> {
-    let mut set = HashSet::new();
-    for &id in node_ids {
-        set.insert(id);
-    }
-    let mut out = Vec::with_capacity(node_ids.len());
-    let mut seen = HashSet::new();
-    for &id in node_ids {
-        if !seen.insert(id) {
-            continue;
-        }
-        let mut ancestor = doc.parent_of(id);
-        let mut covered_by_ancestor = false;
-        let mut visited = HashSet::new();
-        while let Some(anc) = ancestor {
-            if !visited.insert(anc) {
-                break;
-            }
-            if set.contains(&anc) {
-                covered_by_ancestor = true;
-                break;
-            }
-            ancestor = doc.parent_of(anc);
-        }
-        if !covered_by_ancestor {
-            out.push(id);
-        }
-    }
-    out
+    doc.dedup_selected_roots(node_ids)
 }
 
 fn translate_node_local_origin(node: &mut Node, dx: f64, dy: f64) {

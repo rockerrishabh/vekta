@@ -1,4 +1,4 @@
-import { Maximize2, Minus, Plus } from "lucide-react";
+import { Eye, EyeOff, Maximize2, Minus, Plus } from "lucide-react";
 import {
   type RefObject,
   useCallback,
@@ -24,10 +24,12 @@ interface EditorCanvasProps {
   tool: "select" | "rectangle";
   pageWidth: number;
   pageHeight: number;
+  guidesVisible: boolean;
   spacePressed: boolean;
   canvasHandleRef: RefObject<EditorCanvasHandle | null>;
   onBackendChange: (backend: ActiveBackend, fallbackReason: string | null) => void;
   onToolSync: (tool: "select" | "rectangle") => void;
+  onToggleGuides: () => void;
   onViewStateSync: () => void;
   onTransactionCommitted: () => void;
 }
@@ -50,10 +52,12 @@ export function EditorCanvas({
   tool,
   pageWidth,
   pageHeight,
+  guidesVisible,
   spacePressed,
   canvasHandleRef,
   onBackendChange,
   onToolSync,
+  onToggleGuides,
   onViewStateSync,
   onTransactionCommitted,
 }: EditorCanvasProps) {
@@ -292,12 +296,59 @@ export function EditorCanvas({
     return () => container.removeEventListener("wheel", onWheel);
   }, [engine, canvasFlavor, syncCameraAndRulers]);
 
+  const getCanvasCoordsFromClient = (clientX: number, clientY: number) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+    };
+  };
+
   const getLocalCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     return {
       x: e.clientX - rect.left,
       y: e.clientY - rect.top,
     };
+  };
+
+  const handleRulerPointerDown = (
+    axis: "horizontal" | "vertical",
+    e: React.PointerEvent<HTMLCanvasElement>,
+  ) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
+    engine.start_ruler_guide(axis, x, y);
+  };
+
+  const handleRulerPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
+    cursorCssRef.current = { x, y };
+    engine.move_ruler_guide(x, y);
+    syncCameraAndRulers();
+  };
+
+  const handleRulerPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    e.currentTarget.releasePointerCapture(e.pointerId);
+    const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
+    const committed = engine.finish_ruler_guide(x, y);
+    syncCameraAndRulers();
+    if (committed) {
+      callbacksRef.current.onViewStateSync();
+      callbacksRef.current.onTransactionCommitted();
+    }
+  };
+
+  const handleRulerPointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    engine.cancel_gesture();
+    syncCameraAndRulers();
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -311,7 +362,15 @@ export function EditorCanvas({
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
     engine.set_space_pan(spacePressed);
-    const raw = engine.pointer_down(x, y, e.button);
+    const raw = engine.pointer_down_ex(
+      x,
+      y,
+      e.button,
+      e.shiftKey,
+      e.ctrlKey || e.metaKey,
+      e.altKey,
+      Math.max(1, e.detail),
+    );
     const res = JSON.parse(raw) as PointerDownPayload;
     setCursorStyle(res.cursor);
     syncCameraAndRulers();
@@ -324,7 +383,10 @@ export function EditorCanvas({
     // Runs directly in WASM with zero Tauri IPC calls during pointer moves/drags.
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
-    engine.pointer_move(x, y);
+    const handled = engine.pointer_move_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
+    if (!handled && e.buttons === 0) {
+      setCursorStyle(engine.hover_cursor(x, y));
+    }
     syncCameraAndRulers();
   };
 
@@ -334,10 +396,10 @@ export function EditorCanvas({
     }
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
-    const raw = engine.pointer_up(x, y);
+    const raw = engine.pointer_up_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
     const res = JSON.parse(raw) as PointerUpPayload;
     callbacksRef.current.onToolSync(res.active_tool);
-    setCursorStyle(res.active_tool === "rectangle" ? "crosshair" : "default");
+    setCursorStyle(engine.hover_cursor(x, y));
     syncCameraAndRulers();
     if (res.view_changed) {
       callbacksRef.current.onViewStateSync();
@@ -377,11 +439,27 @@ export function EditorCanvas({
         px
       </div>
 
-      {/* Horizontal Ruler */}
-      <canvas ref={topRulerRef} className="block h-5 w-full select-none pointer-events-none" />
+      {/* Horizontal Ruler (drag down to create Horizontal guide) */}
+      <canvas
+        ref={topRulerRef}
+        title="Drag down to create a horizontal guide"
+        onPointerDown={(e) => handleRulerPointerDown("horizontal", e)}
+        onPointerMove={handleRulerPointerMove}
+        onPointerUp={handleRulerPointerUp}
+        onPointerCancel={handleRulerPointerCancel}
+        className="block h-5 w-full select-none cursor-ns-resize touch-none"
+      />
 
-      {/* Vertical Ruler */}
-      <canvas ref={leftRulerRef} className="block h-full w-5 select-none pointer-events-none" />
+      {/* Vertical Ruler (drag right to create Vertical guide) */}
+      <canvas
+        ref={leftRulerRef}
+        title="Drag right to create a vertical guide"
+        onPointerDown={(e) => handleRulerPointerDown("vertical", e)}
+        onPointerMove={handleRulerPointerMove}
+        onPointerUp={handleRulerPointerUp}
+        onPointerCancel={handleRulerPointerCancel}
+        className="block h-full w-5 select-none cursor-ew-resize touch-none"
+      />
 
       {/* Interactive WASM Canvas Viewport */}
       <div ref={containerRef} className="relative h-full w-full min-w-0 min-h-0 overflow-hidden">
@@ -434,7 +512,7 @@ export function EditorCanvas({
               syncCameraAndRulers();
             }}
             title="Zoom to 100% (Ctrl+1)"
-            className="min-w-[42px] rounded px-1 py-0.5 text-center font-mono text-[11px] tabular-nums hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="min-w-10.5 rounded px-1 py-0.5 text-center font-mono text-[11px] tabular-nums hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
           >
             {zoomPercent}%
           </button>
@@ -449,6 +527,21 @@ export function EditorCanvas({
             className="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
           >
             <Plus className="size-3" />
+          </button>
+          <div className="h-3.5 w-px bg-border" />
+          <button
+            type="button"
+            onClick={onToggleGuides}
+            aria-label={guidesVisible ? "Hide guides" : "Show guides"}
+            title={guidesVisible ? "Hide guides (Ctrl+;)" : "Show guides (Ctrl+;)"}
+            className={`flex h-5 items-center gap-1 rounded px-1.5 text-[11px] cursor-pointer ${
+              guidesVisible
+                ? "text-cyan-400 hover:bg-zinc-800 hover:text-cyan-300"
+                : "text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+            }`}
+          >
+            {guidesVisible ? <Eye className="size-3" /> : <EyeOff className="size-3" />}
+            Guides
           </button>
           <div className="h-3.5 w-px bg-border" />
           <button

@@ -530,7 +530,92 @@
             "node_id",
             "name"
           ]
+        },
+        {
+          "description": "Creates an alignment guide on the specified page in page coordinates.",
+          "type": "object",
+          "properties": {
+            "axis": {
+              "$ref": "#/$defs/GuideAxis"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "position": {
+              "type": "number",
+              "format": "double"
+            },
+            "type": {
+              "type": "string",
+              "const": "create_guide"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "page_id",
+            "axis",
+            "position"
+          ]
+        },
+        {
+          "description": "Moves an existing alignment guide to a new position in page coordinates.",
+          "type": "object",
+          "properties": {
+            "guide_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "position": {
+              "type": "number",
+              "format": "double"
+            },
+            "type": {
+              "type": "string",
+              "const": "move_guide"
+            }
+          },
+          "required": [
+            "type",
+            "page_id",
+            "guide_id",
+            "position"
+          ]
+        },
+        {
+          "description": "Removes an alignment guide from the specified page.",
+          "type": "object",
+          "properties": {
+            "guide_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "delete_guide"
+            }
+          },
+          "required": [
+            "type",
+            "page_id",
+            "guide_id"
+          ]
         }
+      ]
+    },
+    "GuideAxis": {
+      "description": "Orientation axis for a page guide line.",
+      "type": "string",
+      "enum": [
+        "horizontal",
+        "vertical"
       ]
     },
     "NodeId": {

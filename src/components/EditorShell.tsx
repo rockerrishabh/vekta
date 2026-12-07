@@ -1,4 +1,12 @@
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignHorizontalSpaceBetween,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  AlignVerticalSpaceBetween,
   Cpu,
   FilePlus2,
   FolderOpen,
@@ -453,6 +461,16 @@ export function EditorShell() {
         canvasHandleRef.current?.syncCamera();
         return;
       }
+      if (mod && (e.code === "Semicolon" || e.key === ";")) {
+        e.preventDefault();
+        const eng = engineRef.current;
+        if (eng) {
+          const cur = JSON.parse(eng.view_state_json()) as EditorViewState;
+          eng.set_guides_visible(!cur.guides_visible);
+          refreshViewState();
+        }
+        return;
+      }
 
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
@@ -472,12 +490,17 @@ export function EditorShell() {
       } else if (e.key === "Escape") {
         const canceled = engineRef.current?.cancel_gesture() ?? false;
         if (!canceled) {
-          engineRef.current?.select_node(null);
-          refreshViewState();
+          const exited = engineRef.current?.exit_scope() ?? false;
+          if (exited) {
+            refreshViewState();
+          } else if (view?.selection.length) {
+            engineRef.current?.select_node(null);
+            refreshViewState();
+          }
         }
       } else if ((e.key === "Delete" || e.key === "Backspace") && view?.selection.length) {
         e.preventDefault();
-        runCommands("Delete Rectangle", [{ type: "delete_nodes", node_ids: view.selection }]);
+        runCommands("Delete Selection", [{ type: "delete_nodes", node_ids: view.selection }]);
       }
     };
 
@@ -572,7 +595,24 @@ export function EditorShell() {
     );
   }
 
-  const selectedRect = view.selected_rect ?? null;
+  const selectedNode = view.selected_node ?? null;
+
+  const handleToggleGuides = () => {
+    engine.set_guides_visible(!view.guides_visible);
+    refreshViewState();
+  };
+
+  const handleAlign = (option: string) => {
+    if (engine.align_selection(option)) {
+      handleTransactionCommitted();
+    }
+  };
+
+  const handleDistribute = (axis: string) => {
+    if (engine.distribute_selection(axis)) {
+      handleTransactionCommitted();
+    }
+  };
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -766,11 +806,12 @@ export function EditorShell() {
                     <button
                       key={layer.id}
                       type="button"
-                      onClick={() => {
-                        engine.select_node(layer.id);
+                      onClick={(e) => {
+                        engine.toggle_select_node(layer.id, e.shiftKey);
                         refreshViewState();
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                      style={{ paddingLeft: `${8 + layer.depth * 12}px` }}
+                      className={`flex w-full items-center gap-2 rounded pr-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                         layer.selected
                           ? "bg-primary/20 text-zinc-100"
                           : "text-zinc-300 hover:bg-zinc-800/70"
@@ -782,7 +823,10 @@ export function EditorShell() {
                           backgroundColor: layer.fill ? rgbaToHex(layer.fill) : "transparent",
                         }}
                       />
-                      <span className="truncate">{layer.name}</span>
+                      <span className="truncate flex-1">{layer.name}</span>
+                      {layer.locked && (
+                        <span className="text-[9px] text-zinc-500 uppercase">L</span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -798,6 +842,7 @@ export function EditorShell() {
               tool={tool}
               pageWidth={view.page_width}
               pageHeight={view.page_height}
+              guidesVisible={view.guides_visible}
               spacePressed={spacePressed}
               canvasHandleRef={canvasHandleRef}
               onBackendChange={(backend, reason) => {
@@ -805,6 +850,7 @@ export function EditorShell() {
                 setFallbackReason(reason);
               }}
               onToolSync={setTool}
+              onToggleGuides={handleToggleGuides}
               onViewStateSync={refreshViewState}
               onTransactionCommitted={handleTransactionCommitted}
             />
@@ -816,20 +862,134 @@ export function EditorShell() {
               Inspector
             </div>
 
-            {selectedRect ? (
-              <RectangleInspector
-                key={`${selectedRect.id}-${view.revision}`}
-                rect={selectedRect}
+            {view.selection.length >= 2 ? (
+              <div className="space-y-4 p-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-zinc-200">
+                    {view.selection.length} items selected
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6 text-zinc-400 hover:text-red-400"
+                    onClick={() =>
+                      runCommands("Delete Selection", [
+                        { type: "delete_nodes", node_ids: view.selection },
+                      ])
+                    }
+                    title="Delete selection (Del)"
+                  >
+                    <Trash2 />
+                  </Button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-muted-foreground">Align</div>
+                  <div className="grid grid-cols-6 gap-1">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      onClick={() => handleAlign("left")}
+                      title="Align Left"
+                      aria-label="Align Left"
+                    >
+                      <AlignStartVertical className="size-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      onClick={() => handleAlign("center_x")}
+                      title="Align Horizontal Center"
+                      aria-label="Align Horizontal Center"
+                    >
+                      <AlignCenterVertical className="size-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      onClick={() => handleAlign("right")}
+                      title="Align Right"
+                      aria-label="Align Right"
+                    >
+                      <AlignEndVertical className="size-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      onClick={() => handleAlign("top")}
+                      title="Align Top"
+                      aria-label="Align Top"
+                    >
+                      <AlignStartHorizontal className="size-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      onClick={() => handleAlign("middle_y")}
+                      title="Align Vertical Middle"
+                      aria-label="Align Vertical Middle"
+                    >
+                      <AlignCenterHorizontal className="size-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      onClick={() => handleAlign("bottom")}
+                      title="Align Bottom"
+                      aria-label="Align Bottom"
+                    >
+                      <AlignEndHorizontal className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+
+                {view.selection.length >= 3 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-muted-foreground">Distribute</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 justify-start text-[11px]"
+                        onClick={() => handleDistribute("horizontal")}
+                      >
+                        <AlignHorizontalSpaceBetween className="size-3.5" />
+                        Horizontal
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 justify-start text-[11px]"
+                        onClick={() => handleDistribute("vertical")}
+                      >
+                        <AlignVerticalSpaceBetween className="size-3.5" />
+                        Vertical
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : selectedNode ? (
+              <NodeInspector
+                key={`${selectedNode.id}-${view.revision}`}
+                node={selectedNode}
                 commitPendingRef={commitInspectorRef}
-                onGeometryChange={(x, y, width, height) => {
-                  runCommands("Resize/Move Rectangle", [
+                onTransformChange={(x, y, width, height, rotation_deg) => {
+                  runCommands("Transform Node", [
                     {
-                      type: "set_rect_geometry",
-                      node_id: selectedRect.id,
+                      type: "set_node_transform",
+                      node_id: selectedNode.id,
                       x,
                       y,
                       width,
                       height,
+                      rotation_deg,
                     },
                   ]);
                 }}
@@ -839,7 +999,7 @@ export function EditorShell() {
                   runCommands("Change Fill", [
                     {
                       type: "set_fill",
-                      node_ids: [selectedRect.id],
+                      node_ids: [selectedNode.id],
                       fill: rgba,
                     },
                   ]);
@@ -849,14 +1009,14 @@ export function EditorShell() {
                   runCommands("Rename Layer", [
                     {
                       type: "rename_node",
-                      node_id: selectedRect.id,
+                      node_id: selectedNode.id,
                       name: name.trim(),
                     },
                   ]);
                 }}
                 onDelete={() => {
-                  runCommands("Delete Rectangle", [
-                    { type: "delete_nodes", node_ids: [selectedRect.id] },
+                  runCommands("Delete Selection", [
+                    { type: "delete_nodes", node_ids: [selectedNode.id] },
                   ]);
                 }}
               />
@@ -889,11 +1049,56 @@ export function EditorShell() {
                     </div>
                   </div>
                 </div>
+
+                {view.guides.length > 0 && (
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                      <span>Guides ({view.guides.length})</span>
+                      <button
+                        type="button"
+                        onClick={handleToggleGuides}
+                        className="text-[10px] text-cyan-400 hover:underline cursor-pointer"
+                      >
+                        {view.guides_visible ? "Hide" : "Show"}
+                      </button>
+                    </div>
+                    <div className="space-y-1">
+                      {view.guides.map((g) => (
+                        <div
+                          key={g.id}
+                          className="flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2 py-1 text-[11px]"
+                        >
+                          <span className="font-mono text-zinc-300">
+                            {g.axis === "vertical" ? "X" : "Y"} {Math.round(g.position * 10) / 10}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              runCommands("Delete Guide", [
+                                {
+                                  type: "delete_guide",
+                                  page_id: view.active_page_id,
+                                  guide_id: g.id,
+                                },
+                              ])
+                            }
+                            aria-label="Delete guide"
+                            className="text-zinc-500 hover:text-red-400 cursor-pointer"
+                          >
+                            <Trash2 className="size-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <p className="text-[11px] leading-relaxed text-zinc-500">
                   Press <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">R</kbd> or
-                  select the Rectangle tool to draw on {view.page_name}. Click or drag a rectangle
-                  with <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">V</kbd> to
-                  select and move it.
+                  select Rectangle to draw on {view.page_name}. Drag from rulers to add guides; use{" "}
+                  <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Shift</kbd>/
+                  <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Ctrl</kbd> or
+                  marquee to select.
                 </p>
               </div>
             )}
@@ -952,72 +1157,95 @@ export function EditorShell() {
   );
 }
 
-interface RectangleInspectorProps {
-  rect: NonNullable<EditorViewState["selected_rect"]>;
+interface NodeInspectorProps {
+  node: NonNullable<EditorViewState["selected_node"]>;
   commitPendingRef: RefObject<(() => void) | null>;
-  onGeometryChange: (x: number, y: number, width: number, height: number) => void;
+  onTransformChange: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    rotationDeg: number,
+  ) => void;
   onFillChange: (hex: string) => void;
   onRename: (name: string) => void;
   onDelete: () => void;
 }
 
-function RectangleInspector({
-  rect,
+function NodeInspector({
+  node,
   commitPendingRef,
-  onGeometryChange,
+  onTransformChange,
   onFillChange,
   onRename,
   onDelete,
-}: RectangleInspectorProps) {
-  const initialX = String(Math.round(rect.x * 100) / 100);
-  const initialY = String(Math.round(rect.y * 100) / 100);
-  const initialW = String(Math.round(rect.width * 100) / 100);
-  const initialH = String(Math.round(rect.height * 100) / 100);
+}: NodeInspectorProps) {
+  const initialX = String(Math.round(node.x * 100) / 100);
+  const initialY = String(Math.round(node.y * 100) / 100);
+  const initialW = String(Math.round(node.width * 100) / 100);
+  const initialH = String(Math.round(node.height * 100) / 100);
+  const initialRot = String(Math.round(node.rotation_deg * 100) / 100);
+  const effectiveFill = node.fill ?? { r: 59, g: 130, b: 246, a: 255 };
 
-  const [name, setName] = useState(rect.name);
+  const [name, setName] = useState(node.name);
   const [x, setX] = useState(initialX);
   const [y, setY] = useState(initialY);
   const [w, setW] = useState(initialW);
   const [h, setH] = useState(initialH);
-  const [hex, setHex] = useState(rgbaToHex(rect.fill));
+  const [rot, setRot] = useState(initialRot);
+  const [hex, setHex] = useState(rgbaToHex(effectiveFill));
 
-  const commitGeometry = () => {
-    if (x === initialX && y === initialY && w === initialW && h === initialH) {
+  const commitTransform = () => {
+    if (
+      x === initialX &&
+      y === initialY &&
+      w === initialW &&
+      h === initialH &&
+      rot === initialRot
+    ) {
       return;
     }
     const nx = Number.parseFloat(x);
     const ny = Number.parseFloat(y);
     const nw = Number.parseFloat(w);
     const nh = Number.parseFloat(h);
-    if (![nx, ny, nw, nh].every(Number.isFinite)) return;
+    const nrot = Number.parseFloat(rot);
+    if (![nx, ny, nw, nh, nrot].every(Number.isFinite)) return;
     if (nw < 1 || nh < 1) return;
-    if (nx === rect.x && ny === rect.y && nw === rect.width && nh === rect.height) {
+    if (
+      nx === node.x &&
+      ny === node.y &&
+      nw === node.width &&
+      nh === node.height &&
+      nrot === node.rotation_deg
+    ) {
       return;
     }
-    onGeometryChange(nx, ny, nw, nh);
+    onTransformChange(nx, ny, nw, nh, nrot);
   };
 
   const commitHexIfChanged = () => {
+    if (!node.fill) return;
     const parsed = hexToRgba(hex);
     if (!parsed) {
-      setHex(rgbaToHex(rect.fill));
+      setHex(rgbaToHex(node.fill));
       return;
     }
-    if (!sameRgba(parsed, rect.fill)) {
+    if (!sameRgba(parsed, node.fill)) {
       const formatted = rgbaToHex(parsed);
       setHex(formatted);
       onFillChange(formatted);
     } else {
-      setHex(rgbaToHex(rect.fill));
+      setHex(rgbaToHex(node.fill));
     }
   };
 
   useEffect(() => {
     commitPendingRef.current = () => {
-      if (name.trim() && name.trim() !== rect.name) {
+      if (name.trim() && name.trim() !== node.name) {
         onRename(name);
       }
-      commitGeometry();
+      commitTransform();
       commitHexIfChanged();
     };
     return () => {
@@ -1029,13 +1257,15 @@ function RectangleInspector({
     <div className="space-y-4 p-3 text-xs">
       <div className="space-y-1.5">
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-muted-foreground">Layer</span>
+          <span className="text-[11px] font-medium text-muted-foreground capitalize">
+            {node.kind}
+          </span>
           <Button
             variant="ghost"
             size="icon"
             className="h-6 w-6 text-zinc-400 hover:text-red-400"
             onClick={onDelete}
-            title="Delete rectangle (Del)"
+            title="Delete (Del)"
           >
             <Trash2 />
           </Button>
@@ -1044,7 +1274,7 @@ function RectangleInspector({
           value={name}
           onChange={(e) => setName(e.target.value)}
           onBlur={() => {
-            if (name.trim() && name.trim() !== rect.name) onRename(name);
+            if (name.trim() && name.trim() !== node.name) onRename(name);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
@@ -1055,7 +1285,7 @@ function RectangleInspector({
       </div>
 
       <div className="space-y-1.5">
-        <div className="text-[11px] font-medium text-muted-foreground">Layout</div>
+        <div className="text-[11px] font-medium text-muted-foreground">Transform</div>
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
             <span className="text-[10px] text-zinc-400">X</span>
@@ -1063,8 +1293,8 @@ function RectangleInspector({
               type="number"
               value={x}
               onChange={(e) => setX(e.target.value)}
-              onBlur={commitGeometry}
-              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+              onBlur={commitTransform}
+              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
             />
           </label>
           <label className="space-y-1">
@@ -1073,8 +1303,8 @@ function RectangleInspector({
               type="number"
               value={y}
               onChange={(e) => setY(e.target.value)}
-              onBlur={commitGeometry}
-              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+              onBlur={commitTransform}
+              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
             />
           </label>
           <label className="space-y-1">
@@ -1084,8 +1314,8 @@ function RectangleInspector({
               min={1}
               value={w}
               onChange={(e) => setW(e.target.value)}
-              onBlur={commitGeometry}
-              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+              onBlur={commitTransform}
+              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
             />
           </label>
           <label className="space-y-1">
@@ -1095,61 +1325,73 @@ function RectangleInspector({
               min={1}
               value={h}
               onChange={(e) => setH(e.target.value)}
-              onBlur={commitGeometry}
-              onKeyDown={(e) => e.key === "Enter" && commitGeometry()}
+              onBlur={commitTransform}
+              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
+            />
+          </label>
+          <label className="col-span-2 space-y-1">
+            <span className="text-[10px] text-zinc-400">Rotation (°)</span>
+            <Input
+              type="number"
+              value={rot}
+              onChange={(e) => setRot(e.target.value)}
+              onBlur={commitTransform}
+              onKeyDown={(e) => e.key === "Enter" && commitTransform()}
             />
           </label>
         </div>
       </div>
 
-      <div className="space-y-2">
-        <div className="text-[11px] font-medium text-muted-foreground">Fill</div>
-        <div className="flex items-center gap-2">
-          <input
-            type="color"
-            aria-label="Fill color picker"
-            value={rgbaToHexOpaque(rect.fill)}
-            onChange={(e) => {
-              const picked = hexToRgba(e.target.value);
-              if (!picked) return;
-              const withAlpha = { ...picked, a: rect.fill.a };
-              const next = rgbaToHex(withAlpha);
-              setHex(next);
-              if (!sameRgba(withAlpha, rect.fill)) {
-                onFillChange(next);
-              }
-            }}
-            className="h-7 w-9 shrink-0 cursor-pointer rounded border border-input bg-transparent p-0.5"
-          />
-          <Input
-            value={hex}
-            onChange={(e) => setHex(e.target.value)}
-            onBlur={commitHexIfChanged}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                commitHexIfChanged();
-              }
-            }}
-            className="font-mono uppercase"
-          />
-        </div>
-
-        <div className="grid grid-cols-8 gap-1 pt-1">
-          {CURATED_SWATCHES.map((swatch) => (
-            <button
-              key={swatch}
-              type="button"
-              aria-label={`Set fill ${swatch}`}
-              onClick={() => {
-                setHex(swatch);
-                onFillChange(swatch);
+      {node.kind !== "group" && (
+        <div className="space-y-2">
+          <div className="text-[11px] font-medium text-muted-foreground">Fill</div>
+          <div className="flex items-center gap-2">
+            <input
+              type="color"
+              aria-label="Fill color picker"
+              value={rgbaToHexOpaque(effectiveFill)}
+              onChange={(e) => {
+                const picked = hexToRgba(e.target.value);
+                if (!picked) return;
+                const withAlpha = { ...picked, a: effectiveFill.a };
+                const next = rgbaToHex(withAlpha);
+                setHex(next);
+                if (!node.fill || !sameRgba(withAlpha, node.fill)) {
+                  onFillChange(next);
+                }
               }}
-              className="h-5 w-5 rounded border border-white/15 transition-transform hover:scale-110 cursor-pointer"
-              style={{ backgroundColor: swatch }}
+              className="h-7 w-9 shrink-0 cursor-pointer rounded border border-input bg-transparent p-0.5"
             />
-          ))}
+            <Input
+              value={hex}
+              onChange={(e) => setHex(e.target.value)}
+              onBlur={commitHexIfChanged}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  commitHexIfChanged();
+                }
+              }}
+              className="font-mono uppercase"
+            />
+          </div>
+
+          <div className="grid grid-cols-8 gap-1 pt-1">
+            {CURATED_SWATCHES.map((swatch) => (
+              <button
+                key={swatch}
+                type="button"
+                aria-label={`Set fill ${swatch}`}
+                onClick={() => {
+                  setHex(swatch);
+                  onFillChange(swatch);
+                }}
+                className="h-5 w-5 rounded border border-white/15 transition-transform hover:scale-110 cursor-pointer"
+                style={{ backgroundColor: swatch }}
+              />
+            ))}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -130,3 +130,54 @@ pub fn transformed_aabb(transform: Affine, width: f64, height: f64) -> Rect {
     }
     Rect::new(min_x, min_y, max_x, max_y)
 }
+
+/// Returns `true` when `deg` is a right-angle multiple (`0`, `±90`, `180`), so axis scaling causes no shear.
+#[must_use]
+pub fn is_orthogonal_angle_deg(deg: f64) -> bool {
+    let rem = deg.rem_euclid(90.0);
+    rem < 1e-6 || (90.0 - rem).abs() < 1e-6
+}
+
+/// Exact 2D Separating Axis Theorem intersection test between an axis-aligned rectangle `aabb`
+/// and a `(width, height)` box transformed by `transform`.
+#[must_use]
+pub fn box_intersects_aabb(transform: Affine, width: f64, height: f64, aabb: Rect) -> bool {
+    let a = aabb.abs();
+    let obb = corners_of_box(transform, width, height);
+    let rect_corners = [
+        Point::new(a.x0, a.y0),
+        Point::new(a.x1, a.y0),
+        Point::new(a.x1, a.y1),
+        Point::new(a.x0, a.y1),
+    ];
+
+    let axes = [
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 1.0),
+        obb[1] - obb[0],
+        obb[3] - obb[0],
+    ];
+
+    for axis in axes {
+        let len_sq = axis.hypot2();
+        if len_sq < ZERO_EPS {
+            continue;
+        }
+        let project_range = |pts: &[Point; 4]| -> (f64, f64) {
+            let mut min_p = f64::INFINITY;
+            let mut max_p = f64::NEG_INFINITY;
+            for p in pts {
+                let d = p.x * axis.x + p.y * axis.y;
+                min_p = min_p.min(d);
+                max_p = max_p.max(d);
+            }
+            (min_p, max_p)
+        };
+        let (min_o, max_o) = project_range(&obb);
+        let (min_r, max_r) = project_range(&rect_corners);
+        if max_o < min_r - 1e-9 || max_r < min_o - 1e-9 {
+            return false;
+        }
+    }
+    true
+}
