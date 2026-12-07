@@ -374,6 +374,53 @@
           ]
         },
         {
+          "description": "Clears the optional background fill of one or more `Frame` nodes to transparent (`None`).",
+          "type": "object",
+          "properties": {
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "clear_fill"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids"
+          ]
+        },
+        {
+          "description": "Sets page artboard dimensions (`width`, `height`) cleanly in one undo step.",
+          "type": "object",
+          "properties": {
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "resize_page"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "page_id",
+            "width",
+            "height"
+          ]
+        },
+        {
           "description": "Sets visibility (`visible`) on a node without affecting sibling world poses.",
           "type": "object",
           "properties": {

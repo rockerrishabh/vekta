@@ -94,6 +94,31 @@
         "$ref": "#/$defs/NodeId"
       }
     },
+    "selection_can_clear_fill": {
+      "type": "boolean",
+      "default": false
+    },
+    "selection_fill": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RgbaColor"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "selection_fill_mixed": {
+      "type": "boolean",
+      "default": false
+    },
+    "selection_fillable_count": {
+      "type": "integer",
+      "format": "uint",
+      "default": 0,
+      "minimum": 0
+    },
     "title": {
       "type": "string"
     },
@@ -310,6 +335,10 @@
             "boolean",
             "null"
           ]
+        },
+        "effectively_locked": {
+          "type": "boolean",
+          "default": false
         },
         "fill": {
           "anyOf": [

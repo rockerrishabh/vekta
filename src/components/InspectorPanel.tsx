@@ -1,0 +1,1267 @@
+import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignHorizontalSpaceBetween,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  AlignVerticalSpaceBetween,
+  Group,
+  Lock,
+  Trash2,
+  Ungroup,
+} from "lucide-react";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import type { RgbaColor } from "@/generated/editor-command";
+import type { EditorViewState } from "@/generated/editor-view";
+import { CURATED_SWATCHES, hexToRgba, rgbaToHex, rgbaToHexOpaque, sameRgba } from "@/lib/color";
+
+export interface InspectorTransformPatch {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  rotationDeg?: number;
+}
+
+interface InspectorPanelProps {
+  view: EditorViewState;
+  commitPendingRef: RefObject<(() => void) | null>;
+  onTransformNode: (nodeId: string, patch: InspectorTransformPatch) => void;
+  onSetFill: (nodeIds: string[], fill: RgbaColor) => void;
+  onClearFill: (nodeIds: string[]) => void;
+  onSetFrameClip: (nodeId: string, clipContent: boolean) => void;
+  onRenameNode: (nodeId: string, name: string) => void;
+  onResizePage: (pageId: string, width: number, height: number) => void;
+  onDeleteNodes: (nodeIds: string[]) => void;
+  onDeleteGuide: (pageId: string, guideId: string) => void;
+  onToggleGuides: () => void;
+  onAlign: (option: string) => void;
+  onDistribute: (axis: string) => void;
+  onGroup: () => void;
+  onUngroup: () => void;
+}
+
+function formatNum(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  return String(Math.round(value * 10000) / 10000);
+}
+
+function alphaToPercentString(alpha: number): string {
+  return String(Math.round((Math.max(0, Math.min(255, alpha)) / 255) * 100));
+}
+
+export function InspectorPanel({
+  view,
+  commitPendingRef,
+  onTransformNode,
+  onSetFill,
+  onClearFill,
+  onSetFrameClip,
+  onRenameNode,
+  onResizePage,
+  onDeleteNodes,
+  onDeleteGuide,
+  onToggleGuides,
+  onAlign,
+  onDistribute,
+  onGroup,
+  onUngroup,
+}: InspectorPanelProps) {
+  const selectedNode = view.selected_node ?? null;
+
+  useEffect(() => {
+    if (view.selection.length >= 2 || (!selectedNode && view.selection.length === 0)) {
+      // Non-single-node modes commit inline via their own component ref cleanup
+    }
+  }, [selectedNode, view.selection.length]);
+
+  return (
+    <aside className="flex w-64 shrink-0 flex-col border-l border-border bg-card">
+      <div className="flex h-8 shrink-0 items-center border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+        Inspector
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {view.selection.length >= 2 ? (
+          <MultiSelectInspector
+            view={view}
+            commitPendingRef={commitPendingRef}
+            onSetFill={onSetFill}
+            onClearFill={onClearFill}
+            onDeleteNodes={onDeleteNodes}
+            onAlign={onAlign}
+            onDistribute={onDistribute}
+            onGroup={onGroup}
+          />
+        ) : selectedNode ? (
+          <NodeInspector
+            key={selectedNode.id}
+            node={selectedNode}
+            commitPendingRef={commitPendingRef}
+            onTransformChange={(patch) => onTransformNode(selectedNode.id, patch)}
+            onFillChange={(rgba) => onSetFill([selectedNode.id], rgba)}
+            onClearFill={() => onClearFill([selectedNode.id])}
+            onClipChange={(clip) => onSetFrameClip(selectedNode.id, clip)}
+            onUngroup={onUngroup}
+            onRename={(name) => onRenameNode(selectedNode.id, name)}
+            onDelete={() => onDeleteNodes([selectedNode.id])}
+          />
+        ) : (
+          <PageInspector
+            key={view.active_page_id}
+            pageId={view.active_page_id}
+            pageName={view.page_name}
+            pageWidth={view.page_width}
+            pageHeight={view.page_height}
+            pageBackground={view.page_background}
+            guides={view.guides}
+            guidesVisible={view.guides_visible}
+            commitPendingRef={commitPendingRef}
+            onRename={(name) => onRenameNode(view.active_page_id, name)}
+            onResize={(w, h) => onResizePage(view.active_page_id, w, h)}
+            onBackgroundChange={(rgba) => onSetFill([view.active_page_id], rgba)}
+            onToggleGuides={onToggleGuides}
+            onDeleteGuide={(guideId) => onDeleteGuide(view.active_page_id, guideId)}
+          />
+        )}
+      </div>
+    </aside>
+  );
+}
+
+type NodeField = "name" | "x" | "y" | "w" | "h" | "rot";
+
+interface NodeInspectorProps {
+  node: NonNullable<EditorViewState["selected_node"]>;
+  commitPendingRef: RefObject<(() => void) | null>;
+  onTransformChange: (patch: InspectorTransformPatch) => void;
+  onFillChange: (rgba: RgbaColor) => void;
+  onClearFill: () => void;
+  onClipChange: (clipContent: boolean) => void;
+  onUngroup: () => void;
+  onRename: (name: string) => void;
+  onDelete: () => void;
+}
+
+function NodeInspector({
+  node,
+  commitPendingRef,
+  onTransformChange,
+  onFillChange,
+  onClearFill,
+  onClipChange,
+  onUngroup,
+  onRename,
+  onDelete,
+}: NodeInspectorProps) {
+  const isLocked = Boolean(node.effectively_locked ?? node.locked);
+
+  const [name, setName] = useState(node.name);
+  const [x, setX] = useState(() => formatNum(node.x));
+  const [y, setY] = useState(() => formatNum(node.y));
+  const [w, setW] = useState(() => formatNum(node.width));
+  const [h, setH] = useState(() => formatNum(node.height));
+  const [rot, setRot] = useState(() => formatNum(node.rotation_deg));
+
+  const focusedFieldRef = useRef<NodeField | null>(null);
+  const dirtyFieldsRef = useRef<Set<NodeField>>(new Set());
+  const fillCommitRef = useRef<(() => void) | null>(null);
+
+  // Sync non-dirty / unfocused fields whenever authoritative Rust state updates (drag, undo/redo, another field commit)
+  useEffect(() => {
+    const syncField = (field: NodeField, authoritative: string, setter: (val: string) => void) => {
+      if (focusedFieldRef.current !== field && !dirtyFieldsRef.current.has(field)) {
+        setter(authoritative);
+      }
+    };
+    syncField("name", node.name, setName);
+    syncField("x", formatNum(node.x), setX);
+    syncField("y", formatNum(node.y), setY);
+    syncField("w", formatNum(node.width), setW);
+    syncField("h", formatNum(node.height), setH);
+    syncField("rot", formatNum(node.rotation_deg), setRot);
+  }, [node]);
+
+  const commitNameIfDirty = useCallback(() => {
+    if (isLocked) return;
+    if (!dirtyFieldsRef.current.has("name")) return;
+    dirtyFieldsRef.current.delete("name");
+    const trimmed = name.trim();
+    if (trimmed && trimmed !== node.name) {
+      onRename(trimmed);
+    } else {
+      setName(node.name);
+    }
+  }, [isLocked, name, node.name, onRename]);
+
+  const commitNumericFields = useCallback(
+    (explicitField?: Exclude<NodeField, "name">) => {
+      if (isLocked) return;
+      const targets = new Set<Exclude<NodeField, "name">>();
+      for (const f of dirtyFieldsRef.current) {
+        if (f !== "name") targets.add(f);
+      }
+      if (explicitField) {
+        targets.add(explicitField);
+      }
+      if (targets.size === 0) return;
+
+      const patch: InspectorTransformPatch = {};
+      let hasChange = false;
+
+      if (targets.has("x")) {
+        dirtyFieldsRef.current.delete("x");
+        const nx = Number.parseFloat(x);
+        if (Number.isFinite(nx) && nx !== node.x && x !== formatNum(node.x)) {
+          patch.x = nx;
+          hasChange = true;
+        } else {
+          setX(formatNum(node.x));
+        }
+      }
+      if (targets.has("y")) {
+        dirtyFieldsRef.current.delete("y");
+        const ny = Number.parseFloat(y);
+        if (Number.isFinite(ny) && ny !== node.y && y !== formatNum(node.y)) {
+          patch.y = ny;
+          hasChange = true;
+        } else {
+          setY(formatNum(node.y));
+        }
+      }
+      if (targets.has("w")) {
+        dirtyFieldsRef.current.delete("w");
+        const nw = Number.parseFloat(w);
+        if (Number.isFinite(nw) && nw >= 1 && nw !== node.width && w !== formatNum(node.width)) {
+          patch.width = nw;
+          hasChange = true;
+        } else {
+          setW(formatNum(node.width));
+        }
+      }
+      if (targets.has("h")) {
+        dirtyFieldsRef.current.delete("h");
+        const nh = Number.parseFloat(h);
+        if (Number.isFinite(nh) && nh >= 1 && nh !== node.height && h !== formatNum(node.height)) {
+          patch.height = nh;
+          hasChange = true;
+        } else {
+          setH(formatNum(node.height));
+        }
+      }
+      if (targets.has("rot")) {
+        dirtyFieldsRef.current.delete("rot");
+        const nrot = Number.parseFloat(rot);
+        if (
+          Number.isFinite(nrot) &&
+          nrot !== node.rotation_deg &&
+          rot !== formatNum(node.rotation_deg)
+        ) {
+          patch.rotationDeg = nrot;
+          hasChange = true;
+        } else {
+          setRot(formatNum(node.rotation_deg));
+        }
+      }
+
+      if (hasChange) {
+        onTransformChange(patch);
+      }
+    },
+    [h, isLocked, node, onTransformChange, rot, w, x, y],
+  );
+
+  useEffect(() => {
+    commitPendingRef.current = () => {
+      commitNameIfDirty();
+      commitNumericFields();
+      fillCommitRef.current?.();
+    };
+    return () => {
+      commitPendingRef.current = null;
+    };
+  }, [commitNameIfDirty, commitNumericFields, commitPendingRef]);
+
+  const revertField = (field: NodeField) => {
+    dirtyFieldsRef.current.delete(field);
+    switch (field) {
+      case "name":
+        setName(node.name);
+        break;
+      case "x":
+        setX(formatNum(node.x));
+        break;
+      case "y":
+        setY(formatNum(node.y));
+        break;
+      case "w":
+        setW(formatNum(node.width));
+        break;
+      case "h":
+        setH(formatNum(node.height));
+        break;
+      case "rot":
+        setRot(formatNum(node.rotation_deg));
+        break;
+    }
+  };
+
+  return (
+    <div className="space-y-4 p-3 text-xs">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-medium text-muted-foreground capitalize">
+              {node.kind}
+            </span>
+            {isLocked && (
+              <span
+                className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300"
+                title={node.locked ? "Locked layer" : "Locked by parent container"}
+              >
+                <Lock className="size-2.5" />
+                {node.locked ? "Locked" : "Inherited lock"}
+              </span>
+            )}
+          </div>
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={isLocked}
+            className="h-6 w-6 text-zinc-400 hover:text-red-400"
+            onClick={onDelete}
+            title={isLocked ? "Unlock layer to delete" : "Delete (Del)"}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+        <Input
+          aria-label="Layer name"
+          value={name}
+          disabled={isLocked}
+          onFocus={() => {
+            focusedFieldRef.current = "name";
+          }}
+          onChange={(e) => {
+            dirtyFieldsRef.current.add("name");
+            setName(e.target.value);
+          }}
+          onBlur={() => {
+            focusedFieldRef.current = null;
+            commitNameIfDirty();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              commitNameIfDirty();
+            } else if (e.key === "Escape") {
+              revertField("name");
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-medium text-muted-foreground">Transform</div>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">X</span>
+            <Input
+              type="number"
+              step="any"
+              aria-label="X"
+              value={x}
+              disabled={isLocked}
+              onFocus={() => {
+                focusedFieldRef.current = "x";
+              }}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("x");
+                setX(e.target.value);
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null;
+                commitNumericFields("x");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  commitNumericFields("x");
+                } else if (e.key === "Escape") {
+                  revertField("x");
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">Y</span>
+            <Input
+              type="number"
+              step="any"
+              aria-label="Y"
+              value={y}
+              disabled={isLocked}
+              onFocus={() => {
+                focusedFieldRef.current = "y";
+              }}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("y");
+                setY(e.target.value);
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null;
+                commitNumericFields("y");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  commitNumericFields("y");
+                } else if (e.key === "Escape") {
+                  revertField("y");
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">W</span>
+            <Input
+              type="number"
+              step="any"
+              min={1}
+              aria-label="W"
+              value={w}
+              disabled={isLocked}
+              onFocus={() => {
+                focusedFieldRef.current = "w";
+              }}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("w");
+                setW(e.target.value);
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null;
+                commitNumericFields("w");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  commitNumericFields("w");
+                } else if (e.key === "Escape") {
+                  revertField("w");
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">H</span>
+            <Input
+              type="number"
+              step="any"
+              min={1}
+              aria-label="H"
+              value={h}
+              disabled={isLocked}
+              onFocus={() => {
+                focusedFieldRef.current = "h";
+              }}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("h");
+                setH(e.target.value);
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null;
+                commitNumericFields("h");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  commitNumericFields("h");
+                } else if (e.key === "Escape") {
+                  revertField("h");
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+          <label className="col-span-2 space-y-1">
+            <span className="text-[10px] text-zinc-400">Rotation (°)</span>
+            <Input
+              type="number"
+              step="any"
+              aria-label="Rotation"
+              value={rot}
+              disabled={isLocked}
+              onFocus={() => {
+                focusedFieldRef.current = "rot";
+              }}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("rot");
+                setRot(e.target.value);
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null;
+                commitNumericFields("rot");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  commitNumericFields("rot");
+                } else if (e.key === "Escape") {
+                  revertField("rot");
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+        </div>
+      </div>
+
+      {node.kind === "frame" && (
+        <label
+          className={`flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2.5 py-1.5 text-[11px] text-zinc-300 ${
+            isLocked ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+          }`}
+        >
+          <span>Clip content</span>
+          <input
+            type="checkbox"
+            checked={Boolean(node.clip_content)}
+            disabled={isLocked}
+            onChange={(e) => onClipChange(e.target.checked)}
+            className="h-3.5 w-3.5 accent-primary cursor-pointer disabled:cursor-not-allowed"
+          />
+        </label>
+      )}
+
+      {node.kind === "group" && (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={isLocked}
+          className="h-7 w-full justify-start text-[11px]"
+          onClick={onUngroup}
+        >
+          <Ungroup className="size-3.5" />
+          Ungroup (Ctrl+Shift+G)
+        </Button>
+      )}
+
+      {node.kind !== "group" && (
+        <FillSection
+          key={node.id}
+          label="Fill"
+          fill={node.fill ?? null}
+          allowNone={node.kind === "frame"}
+          canClear={node.kind === "frame" && Boolean(node.fill)}
+          mixed={false}
+          disabled={isLocked}
+          commitRef={fillCommitRef}
+          onSolidChange={onFillChange}
+          onClear={onClearFill}
+        />
+      )}
+    </div>
+  );
+}
+
+interface PageInspectorProps {
+  pageId: string;
+  pageName: string;
+  pageWidth: number;
+  pageHeight: number;
+  pageBackground: RgbaColor;
+  guides: EditorViewState["guides"];
+  guidesVisible: boolean;
+  commitPendingRef: RefObject<(() => void) | null>;
+  onRename: (name: string) => void;
+  onResize: (width: number, height: number) => void;
+  onBackgroundChange: (rgba: RgbaColor) => void;
+  onToggleGuides: () => void;
+  onDeleteGuide: (guideId: string) => void;
+}
+
+type PageField = "name" | "width" | "height";
+
+function PageInspector({
+  pageId,
+  pageName,
+  pageWidth,
+  pageHeight,
+  pageBackground,
+  guides,
+  guidesVisible,
+  commitPendingRef,
+  onRename,
+  onResize,
+  onBackgroundChange,
+  onToggleGuides,
+  onDeleteGuide,
+}: PageInspectorProps) {
+  const [name, setName] = useState(pageName);
+  const [w, setW] = useState(() => formatNum(pageWidth));
+  const [h, setH] = useState(() => formatNum(pageHeight));
+
+  const focusedRef = useRef<PageField | null>(null);
+  const dirtyRef = useRef<Set<PageField>>(new Set());
+  const bgCommitRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (focusedRef.current !== "name" && !dirtyRef.current.has("name")) setName(pageName);
+    if (focusedRef.current !== "width" && !dirtyRef.current.has("width"))
+      setW(formatNum(pageWidth));
+    if (focusedRef.current !== "height" && !dirtyRef.current.has("height"))
+      setH(formatNum(pageHeight));
+  }, [pageHeight, pageName, pageWidth]);
+
+  const commitName = useCallback(() => {
+    if (!dirtyRef.current.has("name")) return;
+    dirtyRef.current.delete("name");
+    const trimmed = name.trim();
+    if (trimmed && trimmed !== pageName) {
+      onRename(trimmed);
+    } else {
+      setName(pageName);
+    }
+  }, [name, onRename, pageName]);
+
+  const commitSize = useCallback(
+    (explicit?: "width" | "height") => {
+      const targets = new Set<"width" | "height">();
+      if (dirtyRef.current.has("width")) targets.add("width");
+      if (dirtyRef.current.has("height")) targets.add("height");
+      if (explicit) targets.add(explicit);
+      if (targets.size === 0) return;
+
+      let nextW = pageWidth;
+      let nextH = pageHeight;
+      let changed = false;
+
+      if (targets.has("width")) {
+        dirtyRef.current.delete("width");
+        const parsed = Number.parseFloat(w);
+        if (Number.isFinite(parsed) && parsed >= 1 && parsed !== pageWidth) {
+          nextW = parsed;
+          changed = true;
+        } else {
+          setW(formatNum(pageWidth));
+        }
+      }
+      if (targets.has("height")) {
+        dirtyRef.current.delete("height");
+        const parsed = Number.parseFloat(h);
+        if (Number.isFinite(parsed) && parsed >= 1 && parsed !== pageHeight) {
+          nextH = parsed;
+          changed = true;
+        } else {
+          setH(formatNum(pageHeight));
+        }
+      }
+      if (changed) {
+        onResize(nextW, nextH);
+      }
+    },
+    [h, onResize, pageHeight, pageWidth, w],
+  );
+
+  useEffect(() => {
+    commitPendingRef.current = () => {
+      commitName();
+      commitSize();
+      bgCommitRef.current?.();
+    };
+    return () => {
+      commitPendingRef.current = null;
+    };
+  }, [commitName, commitPendingRef, commitSize]);
+
+  return (
+    <div className="space-y-4 p-3 text-xs">
+      <div className="space-y-2">
+        <div className="text-[11px] font-medium text-muted-foreground">Page</div>
+        <label className="block space-y-1">
+          <span className="text-[10px] text-zinc-400">Name</span>
+          <Input
+            aria-label="Page name"
+            value={name}
+            onFocus={() => {
+              focusedRef.current = "name";
+            }}
+            onChange={(e) => {
+              dirtyRef.current.add("name");
+              setName(e.target.value);
+            }}
+            onBlur={() => {
+              focusedRef.current = null;
+              commitName();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitName();
+              if (e.key === "Escape") {
+                dirtyRef.current.delete("name");
+                setName(pageName);
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+          />
+        </label>
+
+        <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">W</span>
+            <Input
+              type="number"
+              step="any"
+              min={1}
+              aria-label="Page width"
+              value={w}
+              onFocus={() => {
+                focusedRef.current = "width";
+              }}
+              onChange={(e) => {
+                dirtyRef.current.add("width");
+                setW(e.target.value);
+              }}
+              onBlur={() => {
+                focusedRef.current = null;
+                commitSize("width");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitSize("width");
+                if (e.key === "Escape") {
+                  dirtyRef.current.delete("width");
+                  setW(formatNum(pageWidth));
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[10px] text-zinc-400">H</span>
+            <Input
+              type="number"
+              step="any"
+              min={1}
+              aria-label="Page height"
+              value={h}
+              onFocus={() => {
+                focusedRef.current = "height";
+              }}
+              onChange={(e) => {
+                dirtyRef.current.add("height");
+                setH(e.target.value);
+              }}
+              onBlur={() => {
+                focusedRef.current = null;
+                commitSize("height");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitSize("height");
+                if (e.key === "Escape") {
+                  dirtyRef.current.delete("height");
+                  setH(formatNum(pageHeight));
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+        </div>
+      </div>
+
+      <FillSection
+        key={pageId}
+        label="Background"
+        fill={pageBackground}
+        allowNone={false}
+        canClear={false}
+        mixed={false}
+        disabled={false}
+        commitRef={bgCommitRef}
+        onSolidChange={onBackgroundChange}
+      />
+
+      {guides.length > 0 && (
+        <div>
+          <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span>Guides ({guides.length})</span>
+            <button
+              type="button"
+              onClick={onToggleGuides}
+              className="text-[10px] text-cyan-400 hover:underline cursor-pointer"
+            >
+              {guidesVisible ? "Hide" : "Show"}
+            </button>
+          </div>
+          <div className="space-y-1">
+            {guides.map((g) => (
+              <div
+                key={g.id}
+                className="flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2 py-1 text-[11px]"
+              >
+                <span className="font-mono text-zinc-300">
+                  {g.axis === "vertical" ? "X" : "Y"} {Math.round(g.position * 10) / 10}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onDeleteGuide(g.id)}
+                  aria-label="Delete guide"
+                  className="text-zinc-500 hover:text-red-400 cursor-pointer"
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <p className="text-[11px] leading-relaxed text-zinc-500">
+        Press <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">R</kbd> or select
+        Rectangle to draw on {pageName}. Drag from rulers to add guides; use{" "}
+        <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Shift</kbd>/
+        <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Ctrl</kbd> or marquee to
+        select.
+      </p>
+    </div>
+  );
+}
+
+interface MultiSelectInspectorProps {
+  view: EditorViewState;
+  commitPendingRef: RefObject<(() => void) | null>;
+  onSetFill: (nodeIds: string[], fill: RgbaColor) => void;
+  onClearFill: (nodeIds: string[]) => void;
+  onDeleteNodes: (nodeIds: string[]) => void;
+  onAlign: (option: string) => void;
+  onDistribute: (axis: string) => void;
+  onGroup: () => void;
+}
+
+function MultiSelectInspector({
+  view,
+  commitPendingRef,
+  onSetFill,
+  onClearFill,
+  onDeleteNodes,
+  onAlign,
+  onDistribute,
+  onGroup,
+}: MultiSelectInspectorProps) {
+  const fillCommitRef = useRef<(() => void) | null>(null);
+  const fillableCount = view.selection_fillable_count ?? 0;
+
+  useEffect(() => {
+    commitPendingRef.current = () => {
+      fillCommitRef.current?.();
+    };
+    return () => {
+      commitPendingRef.current = null;
+    };
+  }, [commitPendingRef]);
+
+  return (
+    <div className="space-y-4 p-3 text-xs">
+      <div className="flex items-center justify-between">
+        <span className="font-medium text-zinc-200">{view.selection.length} items selected</span>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-6 w-6 text-zinc-400 hover:text-red-400"
+          onClick={() => onDeleteNodes(view.selection)}
+          title="Delete selection (Del)"
+        >
+          <Trash2 />
+        </Button>
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-medium text-muted-foreground">Align</div>
+        <div className="grid grid-cols-6 gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => onAlign("left")}
+            title="Align Left"
+            aria-label="Align Left"
+          >
+            <AlignStartVertical className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => onAlign("center_x")}
+            title="Align Horizontal Center"
+            aria-label="Align Horizontal Center"
+          >
+            <AlignCenterVertical className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => onAlign("right")}
+            title="Align Right"
+            aria-label="Align Right"
+          >
+            <AlignEndVertical className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => onAlign("top")}
+            title="Align Top"
+            aria-label="Align Top"
+          >
+            <AlignStartHorizontal className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => onAlign("middle_y")}
+            title="Align Vertical Middle"
+            aria-label="Align Vertical Middle"
+          >
+            <AlignCenterHorizontal className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => onAlign("bottom")}
+            title="Align Bottom"
+            aria-label="Align Bottom"
+          >
+            <AlignEndHorizontal className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      {view.selection.length >= 3 && (
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-medium text-muted-foreground">Distribute</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 justify-start text-[11px]"
+              onClick={() => onDistribute("horizontal")}
+            >
+              <AlignHorizontalSpaceBetween className="size-3.5" />
+              Horizontal
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 justify-start text-[11px]"
+              onClick={() => onDistribute("vertical")}
+            >
+              <AlignVerticalSpaceBetween className="size-3.5" />
+              Vertical
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {fillableCount > 0 && (
+        <FillSection
+          key={view.selection.join(",")}
+          label="Fill"
+          fill={view.selection_fill ?? null}
+          allowNone={Boolean(view.selection_can_clear_fill)}
+          canClear={Boolean(view.selection_can_clear_fill)}
+          mixed={Boolean(view.selection_fill_mixed)}
+          disabled={false}
+          commitRef={fillCommitRef}
+          onSolidChange={(rgba) => onSetFill(view.selection, rgba)}
+          onClear={() => onClearFill(view.selection)}
+        />
+      )}
+
+      <div className="pt-1">
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 w-full justify-start text-[11px]"
+          onClick={onGroup}
+        >
+          <Group className="size-3.5" />
+          Group Selection (Ctrl+G)
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+interface FillSectionProps {
+  label: string;
+  fill: RgbaColor | null;
+  allowNone: boolean;
+  canClear: boolean;
+  mixed: boolean;
+  disabled: boolean;
+  commitRef: RefObject<(() => void) | null>;
+  onSolidChange: (rgba: RgbaColor) => void;
+  onClear?: () => void;
+}
+
+const DEFAULT_FALLBACK_SOLID: RgbaColor = { r: 59, g: 130, b: 246, a: 255 };
+
+function FillSection({
+  label,
+  fill,
+  allowNone,
+  canClear,
+  mixed,
+  disabled,
+  commitRef,
+  onSolidChange,
+  onClear,
+}: FillSectionProps) {
+  const effectiveSolid = fill ?? DEFAULT_FALLBACK_SOLID;
+  const authoritativeHex = mixed ? "" : fill ? rgbaToHex(fill) : "";
+  const authoritativeAlpha = mixed ? "" : fill ? alphaToPercentString(fill.a) : "100";
+
+  const [hex, setHex] = useState(authoritativeHex);
+  const [alphaPct, setAlphaPct] = useState(authoritativeAlpha);
+
+  const focusedRef = useRef<"hex" | "alpha" | null>(null);
+  const dirtyRef = useRef<Set<"hex" | "alpha">>(new Set());
+
+  useEffect(() => {
+    if (focusedRef.current !== "hex" && !dirtyRef.current.has("hex")) {
+      setHex(authoritativeHex);
+    }
+    if (focusedRef.current !== "alpha" && !dirtyRef.current.has("alpha")) {
+      setAlphaPct(authoritativeAlpha);
+    }
+  }, [authoritativeAlpha, authoritativeHex]);
+
+  const commitHex = useCallback(() => {
+    if (disabled || !dirtyRef.current.has("hex")) return;
+    dirtyRef.current.delete("hex");
+    const trimmed = hex.trim();
+    if (!trimmed) {
+      if (allowNone && canClear && onClear) {
+        onClear();
+      } else {
+        setHex(authoritativeHex);
+      }
+      return;
+    }
+    const parsed = hexToRgba(trimmed);
+    if (!parsed) {
+      setHex(authoritativeHex);
+      return;
+    }
+    // Preserve current alpha if user entered 3- or 6-digit hex when current fill has custom alpha
+    const cleanLen = trimmed.replace(/^#/, "").length;
+    const withAlpha = cleanLen !== 8 && fill && fill.a < 255 ? { ...parsed, a: fill.a } : parsed;
+    if (mixed || !fill || !sameRgba(withAlpha, fill)) {
+      setHex(rgbaToHex(withAlpha));
+      setAlphaPct(alphaToPercentString(withAlpha.a));
+      onSolidChange(withAlpha);
+    } else {
+      setHex(authoritativeHex);
+    }
+  }, [allowNone, authoritativeHex, canClear, disabled, fill, hex, mixed, onClear, onSolidChange]);
+
+  const commitAlpha = useCallback(() => {
+    if (disabled || !dirtyRef.current.has("alpha")) return;
+    dirtyRef.current.delete("alpha");
+    const parsed = Number.parseFloat(alphaPct);
+    if (!Number.isFinite(parsed)) {
+      setAlphaPct(authoritativeAlpha);
+      return;
+    }
+    const clampedPct = Math.max(0, Math.min(100, parsed));
+    const nextAlpha = Math.round((clampedPct / 100) * 255);
+    const base = fill ?? DEFAULT_FALLBACK_SOLID;
+    const nextColor = { ...base, a: nextAlpha };
+    if (mixed || !fill || !sameRgba(nextColor, fill)) {
+      setAlphaPct(alphaToPercentString(nextAlpha));
+      setHex(rgbaToHex(nextColor));
+      onSolidChange(nextColor);
+    } else {
+      setAlphaPct(authoritativeAlpha);
+    }
+  }, [alphaPct, authoritativeAlpha, disabled, fill, mixed, onSolidChange]);
+
+  useEffect(() => {
+    commitRef.current = () => {
+      commitHex();
+      commitAlpha();
+    };
+    return () => {
+      commitRef.current = null;
+    };
+  }, [commitAlpha, commitHex, commitRef]);
+
+  const isNone = !mixed && fill === null;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] font-medium text-muted-foreground">{label}</span>
+          {mixed && (
+            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+              Mixed
+            </span>
+          )}
+        </div>
+        {allowNone && (
+          <div className="flex overflow-hidden rounded border border-border text-[10px]">
+            <button
+              type="button"
+              disabled={disabled || isNone}
+              onClick={() => onClear?.()}
+              className={`px-1.5 py-0.5 cursor-pointer disabled:cursor-not-allowed ${
+                isNone
+                  ? "bg-zinc-800 font-medium text-zinc-100"
+                  : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+              }`}
+            >
+              None
+            </button>
+            <button
+              type="button"
+              disabled={disabled || (!isNone && !mixed)}
+              onClick={() => onSolidChange(effectiveSolid)}
+              className={`px-1.5 py-0.5 cursor-pointer disabled:cursor-not-allowed ${
+                !isNone && !mixed
+                  ? "bg-zinc-800 font-medium text-zinc-100"
+                  : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+              }`}
+            >
+              Solid
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        <div className="relative h-7 w-8 shrink-0">
+          <input
+            type="color"
+            aria-label={`${label} color picker`}
+            disabled={disabled}
+            value={rgbaToHexOpaque(effectiveSolid)}
+            onChange={(e) => {
+              const picked = hexToRgba(e.target.value);
+              if (!picked) return;
+              const nextColor = { ...picked, a: fill ? fill.a : 255 };
+              dirtyRef.current.delete("hex");
+              setHex(rgbaToHex(nextColor));
+              setAlphaPct(alphaToPercentString(nextColor.a));
+              onSolidChange(nextColor);
+            }}
+            className="h-7 w-8 cursor-pointer rounded border border-input bg-transparent p-0.5 disabled:cursor-not-allowed disabled:opacity-45"
+          />
+          {isNone && (
+            <button
+              type="button"
+              disabled={disabled}
+              title="Transparent (click to add solid fill)"
+              onClick={() => onSolidChange(DEFAULT_FALLBACK_SOLID)}
+              className="absolute inset-0.5 rounded-[3px] border border-zinc-600 bg-[repeating-conic-gradient(#27272a_0%_25%,#18181b_0%_50%)] bg-size-[8px_8px] cursor-pointer disabled:cursor-not-allowed"
+              aria-label="Enable solid fill"
+            />
+          )}
+        </div>
+
+        <Input
+          aria-label={`${label} hex`}
+          value={hex}
+          disabled={disabled}
+          placeholder={mixed ? "Mixed" : isNone ? "None" : "#RRGGBB"}
+          onFocus={() => {
+            focusedRef.current = "hex";
+          }}
+          onChange={(e) => {
+            dirtyRef.current.add("hex");
+            setHex(e.target.value);
+          }}
+          onBlur={() => {
+            focusedRef.current = null;
+            commitHex();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              commitHex();
+            } else if (e.key === "Escape") {
+              dirtyRef.current.delete("hex");
+              setHex(authoritativeHex);
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+          className="min-w-0 flex-1 font-mono uppercase"
+        />
+
+        <div className="relative w-14 shrink-0">
+          <Input
+            type="number"
+            step="any"
+            min={0}
+            max={100}
+            aria-label={`${label} opacity percent`}
+            value={alphaPct}
+            disabled={disabled}
+            placeholder={mixed ? "Mix" : "100"}
+            onFocus={() => {
+              focusedRef.current = "alpha";
+            }}
+            onChange={(e) => {
+              dirtyRef.current.add("alpha");
+              setAlphaPct(e.target.value);
+            }}
+            onBlur={() => {
+              focusedRef.current = null;
+              commitAlpha();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                commitAlpha();
+              } else if (e.key === "Escape") {
+                dirtyRef.current.delete("alpha");
+                setAlphaPct(authoritativeAlpha);
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+            className="pr-4 font-mono"
+          />
+          <span className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] text-zinc-500">
+            %
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-8 gap-1 pt-0.5">
+        {CURATED_SWATCHES.map((swatch) => (
+          <button
+            key={swatch}
+            type="button"
+            disabled={disabled}
+            aria-label={`Set ${label.toLowerCase()} ${swatch}`}
+            onClick={() => {
+              const parsed = hexToRgba(swatch);
+              if (!parsed) return;
+              dirtyRef.current.delete("hex");
+              dirtyRef.current.delete("alpha");
+              setHex(swatch);
+              setAlphaPct("100");
+              onSolidChange(parsed);
+            }}
+            className="h-5 w-5 rounded border border-white/15 transition-transform hover:scale-110 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:scale-100"
+            style={{ backgroundColor: swatch }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}

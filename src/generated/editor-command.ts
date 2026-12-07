@@ -84,6 +84,18 @@ export type EditorCommand =
       [k: string]: unknown;
     }
   | {
+      node_ids: NodeId[];
+      type: "clear_fill";
+      [k: string]: unknown;
+    }
+  | {
+      height: number;
+      page_id: NodeId;
+      type: "resize_page";
+      width: number;
+      [k: string]: unknown;
+    }
+  | {
       node_id: NodeId;
       type: "set_visibility";
       visible: boolean;

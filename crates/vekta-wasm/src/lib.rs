@@ -11,9 +11,10 @@ use vekta_core::math::{
 };
 use vekta_core::ops::{
     AlignOption, DistributeAxis, SnapGuideLine, apply_preview_commands, build_align_commands,
-    build_distribute_commands, build_group_selection_commands, build_resize_multi_commands,
-    build_resize_node_commands, build_rotate_nodes_commands, build_ungroup_selection_commands,
-    movable_selected_roots, snap_drag_delta, solve_single_obb_resize,
+    build_distribute_commands, build_group_selection_commands, build_inspector_transform_commands,
+    build_resize_multi_commands, build_resize_node_commands, build_rotate_nodes_commands,
+    build_ungroup_selection_commands, movable_selected_roots, snap_drag_delta,
+    solve_single_obb_resize,
 };
 use vekta_core::{
     Document, EditorCommand, EditorSession, GuideAxis, Node, NodeId, RecoveryRecord,
@@ -229,6 +230,15 @@ struct PointerUpResult {
     view_changed: bool,
     camera_changed: bool,
     active_tool: &'static str,
+}
+
+#[derive(Serialize)]
+struct CanvasCursorState {
+    kind: &'static str,
+    angle_deg: f64,
+    tone: &'static str,
+    surface_hex: String,
+    css_cursor: String,
 }
 
 #[derive(Serialize)]
@@ -1377,7 +1387,180 @@ impl VektaWasmEngine {
                 GuideAxis::Horizontal => "row-resize".to_string(),
             };
         }
+        let doc = self.session.document();
+        let active_page = self.session.active_page();
+        let roots = movable_selected_roots(doc, active_page, self.session.selection());
+        if roots
+            .iter()
+            .any(|&rid| doc.is_point_inside_visible_node(rid, doc_pt.x, doc_pt.y))
+        {
+            return "move".to_string();
+        }
         "default".to_string()
+    }
+
+    /// Computes full adaptive canvas cursor state (`kind`, `angle_deg`, `tone`, `surface_hex`,
+    /// `css_cursor`) at canvas CSS coordinates `(css_x, css_y)` using only local scene data.
+    pub fn canvas_cursor_json(&self, css_x: f64, css_y: f64) -> Result<String, JsValue> {
+        let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
+        let doc = self.session.document();
+        let active_page = self.session.active_page();
+        let surface = doc.sample_surface_color_at(active_page, doc_pt.x, doc_pt.y);
+        let tone = if surface.is_light() { "black" } else { "white" };
+
+        let (kind, angle_deg, css_cursor): (&'static str, f64, String) = match &self.gesture {
+            GestureState::Panning { .. } => ("hand_closed", 0.0, "grabbing".to_string()),
+            _ if self.space_pan => ("hand_open", 0.0, "grab".to_string()),
+            GestureState::CreatingShape { .. } | GestureState::Marquee { .. } => {
+                ("crosshair", 0.0, "crosshair".to_string())
+            }
+            GestureState::DraggingNodes { .. } => ("move", 0.0, "move".to_string()),
+            GestureState::ResizingSingle {
+                node_id,
+                handle_frac,
+                ..
+            } => {
+                let world_rot = doc
+                    .world_transform(*node_id)
+                    .map(|w| {
+                        let [a, b, _, _, _, _] = w.as_coeffs();
+                        b.atan2(a).to_degrees()
+                    })
+                    .unwrap_or(0.0);
+                let angle = resize_angle_for_handle(*handle_frac, world_rot);
+                (
+                    "resize",
+                    angle,
+                    resize_cursor_for_handle(*handle_frac, world_rot).to_string(),
+                )
+            }
+            GestureState::ResizingMulti { handle_frac, .. } => {
+                let angle = resize_angle_for_handle(*handle_frac, 0.0);
+                (
+                    "resize",
+                    angle,
+                    resize_cursor_for_handle(*handle_frac, 0.0).to_string(),
+                )
+            }
+            GestureState::RotatingSelection { pivot_doc, .. } => {
+                let angle = ((doc_pt.y - pivot_doc.y)
+                    .atan2(doc_pt.x - pivot_doc.x)
+                    .to_degrees()
+                    + 450.0)
+                    % 360.0;
+                ("rotate", angle, "grabbing".to_string())
+            }
+            GestureState::CreatingGuide { axis, .. } | GestureState::DraggingGuide { axis, .. } => {
+                match axis {
+                    GuideAxis::Vertical => ("col_resize", 0.0, "col-resize".to_string()),
+                    GuideAxis::Horizontal => ("row_resize", 90.0, "row-resize".to_string()),
+                }
+            }
+            GestureState::Idle => {
+                if matches!(self.tool, ActiveTool::Rectangle | ActiveTool::Frame) {
+                    ("crosshair", 0.0, "crosshair".to_string())
+                } else if let Some(control) = self.hit_test_selection_controls(doc_pt) {
+                    match control {
+                        HitControl::ResizeSingle {
+                            node_id,
+                            handle_frac,
+                            cursor,
+                            ..
+                        } => {
+                            let world_rot = doc
+                                .world_transform(node_id)
+                                .map(|w| {
+                                    let [a, b, _, _, _, _] = w.as_coeffs();
+                                    b.atan2(a).to_degrees()
+                                })
+                                .unwrap_or(0.0);
+                            (
+                                "resize",
+                                resize_angle_for_handle(handle_frac, world_rot),
+                                cursor.to_string(),
+                            )
+                        }
+                        HitControl::ResizeMulti {
+                            handle_frac,
+                            cursor,
+                            ..
+                        } => (
+                            "resize",
+                            resize_angle_for_handle(handle_frac, 0.0),
+                            cursor.to_string(),
+                        ),
+                        HitControl::Rotate { pivot_doc, .. } => {
+                            let angle = ((doc_pt.y - pivot_doc.y)
+                                .atan2(doc_pt.x - pivot_doc.x)
+                                .to_degrees()
+                                + 450.0)
+                                % 360.0;
+                            ("rotate", angle, "grab".to_string())
+                        }
+                    }
+                } else if let Some((_, axis, _)) = self.hit_test_guide(doc_pt) {
+                    match axis {
+                        GuideAxis::Vertical => ("col_resize", 0.0, "col-resize".to_string()),
+                        GuideAxis::Horizontal => ("row_resize", 90.0, "row-resize".to_string()),
+                    }
+                } else {
+                    let roots = movable_selected_roots(doc, active_page, self.session.selection());
+                    if roots
+                        .iter()
+                        .any(|&rid| doc.is_point_inside_visible_node(rid, doc_pt.x, doc_pt.y))
+                    {
+                        ("move", 0.0, "move".to_string())
+                    } else {
+                        ("arrow", 0.0, "default".to_string())
+                    }
+                }
+            }
+        };
+
+        serde_json::to_string(&CanvasCursorState {
+            kind,
+            angle_deg,
+            tone,
+            surface_hex: surface.to_hex(),
+            css_cursor,
+        })
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Applies an Inspector transform change for `node_id`, modifying only `Some` fields and
+    /// routing `Group` resizing cleanly through child-scaling commands in one undo step.
+    pub fn transform_node_from_inspector(
+        &mut self,
+        node_id_str: &str,
+        x: Option<f64>,
+        y: Option<f64>,
+        width: Option<f64>,
+        height: Option<f64>,
+        rotation_deg: Option<f64>,
+    ) -> Result<bool, JsValue> {
+        let node_id: NodeId = serde_json::from_str(&format!("\"{node_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid node_id: {e}")))?;
+        let commands = build_inspector_transform_commands(
+            self.session.document(),
+            node_id,
+            x,
+            y,
+            width,
+            height,
+            rotation_deg,
+        );
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        let tx = Transaction::new(self.session.revision(), "Transform Node", commands);
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.pending_journal.push_back(res.recovery_record);
+        self.sync_page_camera();
+        self.render()?;
+        Ok(true)
     }
 
     pub fn start_ruler_guide(&mut self, axis: &str, css_x: f64, css_y: f64) -> Result<(), JsValue> {
@@ -2364,14 +2547,18 @@ impl VektaWasmEngine {
     }
 }
 
-fn resize_cursor_for_handle(frac: (f64, f64), world_rot_deg: f64) -> &'static str {
+fn resize_angle_for_handle(frac: (f64, f64), world_rot_deg: f64) -> f64 {
     let base_angle = match frac {
         (fx, fy) if (fx - 0.5).abs() > 0.25 || (fy - 0.5).abs() > 0.25 => {
             (fy - 0.5).atan2(fx - 0.5).to_degrees()
         }
-        _ => return "default",
+        _ => return 0.0,
     };
-    let total = (base_angle + world_rot_deg).rem_euclid(180.0);
+    (base_angle + world_rot_deg).rem_euclid(180.0)
+}
+
+fn resize_cursor_for_handle(frac: (f64, f64), world_rot_deg: f64) -> &'static str {
+    let total = resize_angle_for_handle(frac, world_rot_deg);
     let sector = ((total + 22.5) / 45.0).floor() as i32 % 4;
     match sector {
         0 => "ew-resize",

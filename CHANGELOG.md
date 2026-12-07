@@ -5,6 +5,16 @@ All notable changes to Vekta will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.2] - 2026-12-07
+
+### Fixes & Improvements
+
+- **Adaptive Surface-Contrast Canvas Cursors**: Replaces static system keyword cursors on the canvas with custom crisp black/white vector SVG cursors driven by local scene-graph surface luminance sampling beneath the cursor hotspot (`#18181B` pasteboard, page background, and visible clipped shapes bottom-to-top with zero IPC or GPU readback). Supports selection arrow, drawing crosshair, movable-selection `move`, angle-accurate rotated resize arrows, curved rotation arrows, open/closed panning hand (`Space` + drag), and guide col/row resize, updating live on hover, tool switches, modifier keys, and gesture transitions even while stationary. Locked objects never advertise `move` or `resize`.
+- **Full Inspector Overhaul ([InspectorPanel.tsx](src/components/InspectorPanel.tsx))**:
+  - **Focus & Precision Stability**: Keeps focus cleanly across `Tab`/`Enter` edits without unmounting on revision bumps, accepts fractional steps (`step="any"`), commits only changed fields so untouched coordinates retain exact precision (`X = 10.1234` stays `10.1234`), and supports `Escape` revert.
+  - **Group Transforms & Fill Controls**: Routes `Group` resizing from Inspector through Rust child-scaling commands (`build_inspector_transform_commands`) in one undo step, adds explicit `None` / `Solid` toggle + Hex + Alpha `%` controls for `Frame` fills (`ClearFill`), disables all edits cleanly on locked or inherited-locked nodes, and makes Page (`Rename`, `ResizePage`, `Background`) and Multi-selection shared `Fill` (`Mixed` state + `SetFill`/`ClearFill`) directly editable.
+- **Branded Windows NSIS Installer & Dark Theme Polish**: Sets CSS `color-scheme: dark;` for native WebView2 input controls and bundles custom 24-bit Vekta wizard sidebar/header bitmaps (`nsis-sidebar.bmp`, `nsis-header.bmp`) and installer/uninstaller icons (`icon.ico`) with publisher metadata.
+
 ## [0.2.0-alpha.1] - 2026-12-07
 
 ### What Users Can Try (Milestone 02)

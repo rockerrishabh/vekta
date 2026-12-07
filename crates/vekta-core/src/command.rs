@@ -115,6 +115,14 @@ pub enum EditorCommand {
         node_ids: Vec<NodeId>,
         fill: RgbaColor,
     },
+    /// Clears the optional background fill of one or more `Frame` nodes to transparent (`None`).
+    ClearFill { node_ids: Vec<NodeId> },
+    /// Sets page artboard dimensions (`width`, `height`) cleanly in one undo step.
+    ResizePage {
+        page_id: NodeId,
+        width: f64,
+        height: f64,
+    },
     /// Sets visibility (`visible`) on a node without affecting sibling world poses.
     SetVisibility { node_id: NodeId, visible: bool },
     /// Sets lock flag (`locked`) on a node.
@@ -780,13 +788,15 @@ pub(crate) fn apply_transaction_atomic(
                 }
             }
             EditorCommand::SetFill { node_ids, fill } => {
+                let mut first_locked: Option<NodeId> = None;
                 for &node_id in node_ids {
                     let prev = next
                         .nodes
                         .get(&node_id)
                         .cloned()
                         .ok_or(CoreError::NodeNotFound(node_id))?;
-                    if next.is_effectively_locked(node_id) {
+                    if !matches!(prev, Node::Page(_)) && next.is_effectively_locked(node_id) {
+                        first_locked.get_or_insert(node_id);
                         continue;
                     }
                     match next.nodes.get_mut(&node_id) {
@@ -806,6 +816,61 @@ pub(crate) fn apply_transaction_atomic(
                     if !modified_nodes.contains(&node_id) {
                         modified_nodes.push(node_id);
                     }
+                }
+                if modified_nodes.is_empty()
+                    && let Some(locked_id) = first_locked
+                {
+                    return Err(CoreError::NodeLocked(locked_id));
+                }
+            }
+            EditorCommand::ClearFill { node_ids } => {
+                let mut first_locked: Option<NodeId> = None;
+                for &node_id in node_ids {
+                    let prev = next
+                        .nodes
+                        .get(&node_id)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(node_id))?;
+                    if next.is_effectively_locked(node_id) {
+                        first_locked.get_or_insert(node_id);
+                        continue;
+                    }
+                    if let Some(Node::Frame(frame)) = next.nodes.get_mut(&node_id)
+                        && frame.fill.is_some()
+                    {
+                        frame.fill = None;
+                        inverse.push(InverseAction::ReplaceNode { node: prev });
+                        if !modified_nodes.contains(&node_id) {
+                            modified_nodes.push(node_id);
+                        }
+                    }
+                }
+                if modified_nodes.is_empty()
+                    && let Some(locked_id) = first_locked
+                {
+                    return Err(CoreError::NodeLocked(locked_id));
+                }
+            }
+            EditorCommand::ResizePage {
+                page_id,
+                width,
+                height,
+            } => {
+                validate_rect_geometry(*page_id, 0.0, 0.0, *width, *height, 0.0)?;
+                let prev = match next.nodes.get(page_id).cloned() {
+                    Some(Node::Page(p)) => p,
+                    Some(_) => return Err(CoreError::NotAPage(*page_id)),
+                    None => return Err(CoreError::NodeNotFound(*page_id)),
+                };
+                if let Some(Node::Page(page_mut)) = next.nodes.get_mut(page_id) {
+                    page_mut.width = *width;
+                    page_mut.height = *height;
+                }
+                inverse.push(InverseAction::ReplaceNode {
+                    node: Node::Page(prev),
+                });
+                if !modified_nodes.contains(page_id) {
+                    modified_nodes.push(*page_id);
                 }
             }
             EditorCommand::SetVisibility { node_id, visible } => {

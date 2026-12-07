@@ -37,6 +37,10 @@ export interface EditorViewState {
   selected_node?: SelectedNodeView | null;
   selected_rect?: SelectedRectView | null;
   selection: NodeId[];
+  selection_can_clear_fill?: boolean;
+  selection_fill?: RgbaColor | null;
+  selection_fill_mixed?: boolean;
+  selection_fillable_count?: number;
   title: string;
   undo_label?: string | null;
   [k: string]: unknown;
@@ -95,6 +99,7 @@ export interface PageSummaryView {
  */
 export interface SelectedNodeView {
   clip_content?: boolean | null;
+  effectively_locked?: boolean;
   fill?: RgbaColor | null;
   height: number;
   id: NodeId;
