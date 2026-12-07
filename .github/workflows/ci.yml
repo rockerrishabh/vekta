@@ -73,10 +73,11 @@ jobs:
       - name: Rust fmt check
         run: cargo fmt --all -- --check
 
-      - name: Rust Clippy
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p vekta-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: Rust Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust Clippy (wasm32)
+        run: cargo clippy -p vekta-wasm --target wasm32-unknown-unknown -- -D warnings
 
       - name: Cargo workspace tests
         run: cargo test --workspace
@@ -90,12 +91,17 @@ jobs:
       - name: Check manifest version alignment
         run: cargo run -p xtask -- check-versions
 
-      - name: Frontend lint, format, typecheck, and production build
-        run: |
-          pnpm run lint
-          pnpm run format:check
-          pnpm run typecheck
-          pnpm run build
+      - name: Frontend lint
+        run: pnpm run lint
+
+      - name: Frontend format check
+        run: pnpm run format:check
+
+      - name: Frontend typecheck
+        run: pnpm run typecheck
+
+      - name: Frontend production build
+        run: pnpm run build
 
       - name: Build Windows NSIS installer
         run: pnpm tauri build --bundles nsis

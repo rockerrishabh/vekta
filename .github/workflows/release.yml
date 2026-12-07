@@ -9,8 +9,138 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-release-ci:
+    name: Verify Release Commit CI
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify ci.yml succeeded for tagged commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag environment variable TAG is empty."
+          }
+
+          $escapedTag = ($tag.Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+          $refJson = gh api "repos/$repo/git/ref/tags/$escapedTag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to resolve git ref for tag '$tag'."
+          }
+
+          $refObj = $refJson | ConvertFrom-Json
+          $objSha = $refObj.object.sha
+          $objType = $refObj.object.type
+          $depth = 0
+          while ($objType -eq "tag") {
+            $depth++
+            if ($depth -gt 5) {
+              throw "Tag '$tag' exceeded maximum annotated-tag dereference depth."
+            }
+            $tagJson = gh api "repos/$repo/git/tags/$objSha"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to dereference annotated tag '$tag' ($objSha)."
+            }
+            $tagObj = $tagJson | ConvertFrom-Json
+            $objSha = $tagObj.object.sha
+            $objType = $tagObj.object.type
+          }
+
+          if ($objType -ne "commit" -or [string]::IsNullOrWhiteSpace($objSha)) {
+            throw "Tag '$tag' resolved to '$objType' instead of a commit SHA."
+          }
+          $commitSha = $objSha
+          Write-Host "Resolved tag '$tag' to commit $commitSha"
+
+          $start = Get-Date
+          $graceSeconds = 120
+          $deadlineSeconds = 3600
+          $pollSeconds = 30
+          $consecutiveApiErrors = 0
+
+          while ($true) {
+            $elapsed = ((Get-Date) - $start).TotalSeconds
+            $runsJson = gh api "repos/$repo/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$commitSha&per_page=20"
+            if ($LASTEXITCODE -ne 0) {
+              $consecutiveApiErrors++
+              if ($consecutiveApiErrors -ge 3 -or $elapsed -ge $deadlineSeconds) {
+                throw "Unresolved GitHub API error querying ci.yml workflow runs for $commitSha."
+              }
+              Write-Warning "GitHub API error querying ci.yml runs (attempt $consecutiveApiErrors/3); retrying in ${pollSeconds}s..."
+              Start-Sleep -Seconds $pollSeconds
+              continue
+            }
+
+            $runsData = $runsJson | ConvertFrom-Json
+            $latestRun = $runsData.workflow_runs |
+              Sort-Object -Property @{ Expression = { [int64]$_.run_number }; Descending = $true }, @{ Expression = { [datetime]$_.created_at }; Descending = $true } |
+              Select-Object -First 1
+
+            if (-not $latestRun) {
+              $consecutiveApiErrors = 0
+              if ($elapsed -ge $graceSeconds) {
+                throw "No ci.yml run (event=push, branch=main, head_sha=$commitSha) appeared within the ${graceSeconds}s grace period."
+              }
+              Write-Host "Waiting for ci.yml run on main for $commitSha ($([int]$elapsed)s/${graceSeconds}s grace)..."
+              Start-Sleep -Seconds $pollSeconds
+              continue
+            }
+
+            $runId = $latestRun.id
+            $attemptNum = [int]$latestRun.run_attempt
+            $attemptJson = gh api "repos/$repo/actions/runs/$runId/attempts/$attemptNum"
+            if ($LASTEXITCODE -ne 0) {
+              $consecutiveApiErrors++
+              if ($consecutiveApiErrors -ge 3 -or $elapsed -ge $deadlineSeconds) {
+                throw "Unresolved GitHub API error querying ci.yml run $runId attempt $attemptNum."
+              }
+              Write-Warning "GitHub API error querying run $runId attempt $attemptNum (attempt $consecutiveApiErrors/3); retrying in ${pollSeconds}s..."
+              Start-Sleep -Seconds $pollSeconds
+              continue
+            }
+            $consecutiveApiErrors = 0
+
+            $attempt = $attemptJson | ConvertFrom-Json
+            $status = $attempt.status
+            $conclusion = $attempt.conclusion
+            $runUrl = $attempt.html_url
+
+            if ($status -eq "completed") {
+              if ($conclusion -eq "success") {
+                Write-Host "Verified ci.yml run #$($latestRun.run_number) (attempt $attemptNum) succeeded for $commitSha ($runUrl)"
+                @(
+                  "## Release CI Gate Passed"
+                  "- **Tag**: ``$tag``"
+                  "- **Commit SHA**: ``$commitSha``"
+                  "- **CI Run**: [ci.yml #$($latestRun.run_number) (attempt $attemptNum)]($runUrl)"
+                  "- **Result**: ``$status`` / ``$conclusion``"
+                ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+                break
+              }
+              throw "ci.yml run #$($latestRun.run_number) (attempt $attemptNum) for $commitSha completed with conclusion '$conclusion' ($runUrl)."
+            }
+
+            if ($status -notin @("queued", "in_progress", "waiting", "pending", "requested")) {
+              throw "ci.yml run #$($latestRun.run_number) (attempt $attemptNum) for $commitSha entered unexpected status '$status' ($runUrl)."
+            }
+
+            if ($elapsed -ge $deadlineSeconds) {
+              throw "Timed out after ${deadlineSeconds}s waiting for ci.yml run #$($latestRun.run_number) (attempt $attemptNum, status '$status') on $commitSha ($runUrl)."
+            }
+
+            Write-Host "ci.yml run #$($latestRun.run_number) (attempt $attemptNum) is '$status'; polling again in ${pollSeconds}s..."
+            Start-Sleep -Seconds $pollSeconds
+          }
+
   package-windows:
     name: Build & Checksum Windows Installer
+    needs: verify-release-ci
     runs-on: windows-latest
     permissions:
       contents: read
@@ -51,14 +181,19 @@ jobs:
           shared-key: vekta-windows
           save-if: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
+      - name: Check manifest version alignment
+        run: cargo run -p xtask -- check-versions
+
       - name: Verify tag matches manifest versions
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          cargo run -p xtask -- check-versions
-          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $tag = $env:TAG
           $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($tagVer -ne $pkgVer) {
-            throw "Git tag version '$tagVer' does not match package.json version '$pkgVer'"
+          $expectedTag = "v$pkgVer"
+          if ($tag -cne $expectedTag) {
+            throw "Git tag '$tag' does not match expected tag '$expectedTag'"
           }
 
       - name: Install wasm-pack
@@ -84,9 +219,18 @@ jobs:
 
       - name: Generate SHA-256 checksums
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
+          $tag = $env:TAG
+          if (-not $tag.StartsWith("v", [System.StringComparison]::Ordinal)) {
+            throw "Unexpected release tag '$tag'; expected leading 'v'."
+          }
+          $tagVer = $tag.Substring(1)
+          if ($tagVer -notmatch '^[0-9A-Za-z._+-]+$') {
+            throw "Release version '$tagVer' contains invalid characters."
+          }
           New-Item -ItemType Directory -Force dist-release | Out-Null
-          $tagVer = "${{ github.ref_name }}".TrimStart("v")
           $installers = Get-ChildItem "target/release/bundle/nsis/Vekta_${tagVer}_*.exe"
           if (-not $installers) { throw "No NSIS installer produced for version $tagVer" }
           foreach ($file in $installers) {
