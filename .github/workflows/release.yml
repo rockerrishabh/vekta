@@ -123,13 +123,14 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           $tag = $env:TAG
+          $repo = $env:GITHUB_REPOSITORY
           $files = Get-ChildItem "dist-release/*" | ForEach-Object { $_.FullName }
-          $isDraft = gh release view $tag --json isDraft -q .isDraft 2>$null
+          $isDraft = gh release view $tag --repo $repo --json isDraft -q .isDraft 2>$null
           if ($LASTEXITCODE -eq 0) {
             if ($isDraft -ne "true") {
               throw "Release '$tag' is already published; refusing to overwrite existing assets."
             }
-            gh release upload $tag @files --clobber
+            gh release upload $tag @files --repo $repo --clobber
           } else {
-            gh release create $tag @files --draft --prerelease --title "Vekta $tag" --generate-notes
+            gh release create $tag @files --repo $repo --verify-tag --draft --prerelease --title "Vekta $tag" --generate-notes
           }
