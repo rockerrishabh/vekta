@@ -1,15 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use kurbo::{Point, Rect};
+use kurbo::{Affine, Point, Rect};
 use peniko::Color;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::CoreError;
+use crate::math::{corners_of_box, local_affine};
 
 /// Current schema version for serialized `Document` payloads.
-pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Unique identifier for a Vekta document.
 #[derive(
@@ -173,6 +178,22 @@ impl RgbaColor {
     }
 }
 
+/// Orientation axis for a page guide line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// A per-page alignment guide positioned in page coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Guide {
+    pub id: NodeId,
+    pub axis: GuideAxis,
+    pub position: f64,
+}
+
 /// A top-level page artboard in the document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PageNode {
@@ -183,6 +204,9 @@ pub struct PageNode {
     pub background: RgbaColor,
     /// Ordered bottom-to-top child node IDs on this page.
     pub children: Vec<NodeId>,
+    /// Optional per-page alignment guides in page coordinates.
+    #[serde(default)]
+    pub guides: Vec<Guide>,
 }
 
 impl PageNode {
@@ -192,7 +216,73 @@ impl PageNode {
     }
 }
 
-/// An axis-aligned rectangle node in document coordinates.
+/// A rectangular container artboard/frame with explicit dimensions and optional clipping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FrameNode {
+    pub id: NodeId,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default)]
+    pub fill: Option<RgbaColor>,
+    #[serde(default = "default_true")]
+    pub clip_content: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    /// Ordered bottom-to-top direct child node IDs.
+    pub children: Vec<NodeId>,
+}
+
+impl FrameNode {
+    #[must_use]
+    pub fn local_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width, self.height)
+    }
+
+    #[must_use]
+    pub fn local_affine(&self) -> Affine {
+        local_affine(self.x, self.y, self.width, self.height, self.rotation_deg)
+    }
+}
+
+/// A container group whose bounds tightly enclose its children along the group's own axes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GroupNode {
+    pub id: NodeId,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    /// Ordered bottom-to-top direct child node IDs.
+    pub children: Vec<NodeId>,
+}
+
+impl GroupNode {
+    #[must_use]
+    pub fn local_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width, self.height)
+    }
+
+    #[must_use]
+    pub fn local_affine(&self) -> Affine {
+        local_affine(self.x, self.y, self.width, self.height, self.rotation_deg)
+    }
+}
+
+/// A rectangle shape node transformed relative to its parent container.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RectNode {
     pub id: NodeId,
@@ -201,7 +291,13 @@ pub struct RectNode {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    #[serde(default)]
+    pub rotation_deg: f64,
     pub fill: RgbaColor,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl RectNode {
@@ -211,8 +307,19 @@ impl RectNode {
     }
 
     #[must_use]
-    pub fn contains_point(&self, px: f64, py: f64) -> bool {
-        self.to_kurbo_rect().contains(Point::new(px, py))
+    pub fn local_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width, self.height)
+    }
+
+    #[must_use]
+    pub fn local_affine(&self) -> Affine {
+        local_affine(self.x, self.y, self.width, self.height, self.rotation_deg)
+    }
+
+    #[must_use]
+    pub fn contains_point(&self, parent_x: f64, parent_y: f64) -> bool {
+        let local_pt = self.local_affine().inverse() * Point::new(parent_x, parent_y);
+        self.local_rect().contains(local_pt)
     }
 }
 
@@ -221,6 +328,8 @@ impl RectNode {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Node {
     Page(PageNode),
+    Frame(FrameNode),
+    Group(GroupNode),
     Rect(RectNode),
 }
 
@@ -229,6 +338,8 @@ impl Node {
     pub fn id(&self) -> NodeId {
         match self {
             Self::Page(p) => p.id,
+            Self::Frame(f) => f.id,
+            Self::Group(g) => g.id,
             Self::Rect(r) => r.id,
         }
     }
@@ -237,7 +348,68 @@ impl Node {
     pub fn name(&self) -> &str {
         match self {
             Self::Page(p) => &p.name,
+            Self::Frame(f) => &f.name,
+            Self::Group(g) => &g.name,
             Self::Rect(r) => &r.name,
+        }
+    }
+
+    #[must_use]
+    pub fn children(&self) -> Option<&[NodeId]> {
+        match self {
+            Self::Page(p) => Some(&p.children),
+            Self::Frame(f) => Some(&f.children),
+            Self::Group(g) => Some(&g.children),
+            Self::Rect(_) => None,
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Option<&mut Vec<NodeId>> {
+        match self {
+            Self::Page(p) => Some(&mut p.children),
+            Self::Frame(f) => Some(&mut f.children),
+            Self::Group(g) => Some(&mut g.children),
+            Self::Rect(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        match self {
+            Self::Page(_) => true,
+            Self::Frame(f) => f.visible,
+            Self::Group(g) => g.visible,
+            Self::Rect(r) => r.visible,
+        }
+    }
+
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        match self {
+            Self::Page(_) => false,
+            Self::Frame(f) => f.locked,
+            Self::Group(g) => g.locked,
+            Self::Rect(r) => r.locked,
+        }
+    }
+
+    #[must_use]
+    pub fn size(&self) -> (f64, f64) {
+        match self {
+            Self::Page(p) => (p.width, p.height),
+            Self::Frame(f) => (f.width, f.height),
+            Self::Group(g) => (g.width, g.height),
+            Self::Rect(r) => (r.width, r.height),
+        }
+    }
+
+    #[must_use]
+    pub fn local_affine(&self) -> Affine {
+        match self {
+            Self::Page(_) => Affine::IDENTITY,
+            Self::Frame(f) => f.local_affine(),
+            Self::Group(g) => g.local_affine(),
+            Self::Rect(r) => r.local_affine(),
         }
     }
 }
@@ -249,7 +421,9 @@ pub struct Document {
     pub id: DocumentId,
     pub title: String,
     pub revision: u64,
-    pub active_page: NodeId,
+    /// Legacy v1 `active_page` hint deserialized solely to seed initial `EditorSession` selection.
+    #[serde(default, rename = "active_page", skip_serializing)]
+    pub legacy_active_page: Option<NodeId>,
     pub pages: Vec<NodeId>,
     pub nodes: BTreeMap<NodeId, Node>,
 }
@@ -269,6 +443,7 @@ impl Document {
             height: Self::DEFAULT_PAGE_HEIGHT,
             background: RgbaColor::WHITE,
             children: Vec::new(),
+            guides: Vec::new(),
         };
         let mut nodes = BTreeMap::new();
         nodes.insert(page_id, Node::Page(page));
@@ -277,30 +452,324 @@ impl Document {
             id: DocumentId::new(),
             title: title.into(),
             revision: 0,
-            active_page: page_id,
+            legacy_active_page: None,
             pages: vec![page_id],
             nodes,
         }
     }
 
-    /// Returns the active page node.
-    pub fn active_page_node(&self) -> Result<&PageNode, CoreError> {
-        match self.nodes.get(&self.active_page) {
+    /// Resolves the initial active page ID (`legacy_active_page` if valid, otherwise `pages[0]`).
+    #[must_use]
+    pub fn initial_active_page(&self) -> Option<NodeId> {
+        self.legacy_active_page
+            .filter(|id| {
+                self.pages.contains(id) && matches!(self.nodes.get(id), Some(Node::Page(_)))
+            })
+            .or_else(|| self.pages.first().copied())
+    }
+
+    /// Returns the `PageNode` for the given `page_id`.
+    pub fn page_node(&self, page_id: NodeId) -> Result<&PageNode, CoreError> {
+        match self.nodes.get(&page_id) {
             Some(Node::Page(page)) => Ok(page),
-            Some(_) => Err(CoreError::NotAPage(self.active_page)),
-            None => Err(CoreError::NodeNotFound(self.active_page)),
+            Some(_) => Err(CoreError::NotAPage(page_id)),
+            None => Err(CoreError::NodeNotFound(page_id)),
         }
     }
 
-    /// Performs top-to-bottom hit testing on the active page in document coordinates.
+    /// Finds the immediate parent container ID (`Page`, `Frame`, or `Group`) of `node_id`.
     #[must_use]
-    pub fn hit_test_active_page(&self, doc_x: f64, doc_y: f64) -> Option<NodeId> {
-        let page = self.active_page_node().ok()?;
-        for &child_id in page.children.iter().rev() {
-            if let Some(Node::Rect(rect)) = self.nodes.get(&child_id)
-                && rect.contains_point(doc_x, doc_y)
+    pub fn parent_of(&self, node_id: NodeId) -> Option<NodeId> {
+        for (&id, node) in &self.nodes {
+            if let Some(children) = node.children()
+                && children.contains(&node_id)
             {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Finds the ancestor page ID containing `node_id` (or `node_id` itself if it is a page).
+    #[must_use]
+    pub fn parent_page_of(&self, node_id: NodeId) -> Option<NodeId> {
+        let mut cur = node_id;
+        let mut visited = HashSet::new();
+        while visited.insert(cur) {
+            match self.nodes.get(&cur) {
+                Some(Node::Page(_)) => return Some(cur),
+                Some(_) => {
+                    cur = self.parent_of(cur)?;
+                }
+                None => return None,
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `node_id == ancestor_id` or `node_id` sits anywhere inside `ancestor_id`.
+    #[must_use]
+    pub fn is_descendant_of(&self, ancestor_id: NodeId, node_id: NodeId) -> bool {
+        let mut cur = Some(node_id);
+        let mut visited = HashSet::new();
+        while let Some(id) = cur {
+            if id == ancestor_id {
+                return true;
+            }
+            if !visited.insert(id) {
+                break;
+            }
+            cur = self.parent_of(id);
+        }
+        false
+    }
+
+    /// Returns `true` when `node_id` and all of its ancestors are visible.
+    #[must_use]
+    pub fn is_effectively_visible(&self, node_id: NodeId) -> bool {
+        let mut cur = Some(node_id);
+        let mut visited = HashSet::new();
+        while let Some(id) = cur {
+            if !visited.insert(id) {
+                return false;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                return false;
+            };
+            if !node.is_visible() {
+                return false;
+            }
+            if matches!(node, Node::Page(_)) {
+                return true;
+            }
+            cur = self.parent_of(id);
+        }
+        true
+    }
+
+    /// Returns `true` when `node_id` or any ancestor is locked.
+    #[must_use]
+    pub fn is_effectively_locked(&self, node_id: NodeId) -> bool {
+        let mut cur = Some(node_id);
+        let mut visited = HashSet::new();
+        while let Some(id) = cur {
+            if !visited.insert(id) {
+                return true;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                return false;
+            };
+            if node.is_locked() {
+                return true;
+            }
+            if matches!(node, Node::Page(_)) {
+                return false;
+            }
+            cur = self.parent_of(id);
+        }
+        false
+    }
+
+    /// Computes the accumulated page-space transform for `node_id`.
+    pub fn world_transform(&self, node_id: NodeId) -> Result<Affine, CoreError> {
+        let mut chain = Vec::new();
+        let mut cur = node_id;
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(cur) {
+                return Err(CoreError::CyclicReparent {
+                    node_id,
+                    parent_id: cur,
+                });
+            }
+            let node = self.nodes.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
+            chain.push(node.local_affine());
+            if matches!(node, Node::Page(_)) {
+                break;
+            }
+            let Some(parent_id) = self.parent_of(cur) else {
+                break;
+            };
+            cur = parent_id;
+        }
+        let mut world = Affine::IDENTITY;
+        for xform in chain.into_iter().rev() {
+            world *= xform;
+        }
+        Ok(world)
+    }
+
+    /// Computes the accumulated page-space transform of `node_id`'s parent container.
+    pub fn parent_world_transform(&self, node_id: NodeId) -> Result<Affine, CoreError> {
+        let _ = self
+            .nodes
+            .get(&node_id)
+            .ok_or(CoreError::NodeNotFound(node_id))?;
+        match self.parent_of(node_id) {
+            Some(parent_id) => self.world_transform(parent_id),
+            None => Ok(Affine::IDENTITY),
+        }
+    }
+
+    /// Computes the four page-space corners `[TL, TR, BR, BL]` of `node_id`.
+    pub fn world_corners(&self, node_id: NodeId) -> Result<[Point; 4], CoreError> {
+        let node = self
+            .nodes
+            .get(&node_id)
+            .ok_or(CoreError::NodeNotFound(node_id))?;
+        let (w, h) = node.size();
+        let world = self.world_transform(node_id)?;
+        Ok(corners_of_box(world, w, h))
+    }
+
+    fn point_in_node_box(&self, node_id: NodeId, parent_world: Affine, doc_pt: Point) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        let (w, h) = node.size();
+        let world = parent_world * node.local_affine();
+        let local_pt = world.inverse() * doc_pt;
+        Rect::new(0.0, 0.0, w, h).contains(local_pt)
+    }
+
+    fn subtree_contains_visible_hit(
+        &self,
+        node_id: NodeId,
+        parent_world: Affine,
+        doc_pt: Point,
+    ) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if !node.is_visible() {
+            return false;
+        }
+        let world = parent_world * node.local_affine();
+        match node {
+            Node::Rect(r) => {
+                let local_pt = world.inverse() * doc_pt;
+                r.local_rect().contains(local_pt)
+            }
+            Node::Frame(f) => {
+                let local_pt = world.inverse() * doc_pt;
+                let in_frame = f.local_rect().contains(local_pt);
+                if f.clip_content && !in_frame {
+                    return false;
+                }
+                if f.fill.is_some() && in_frame {
+                    return true;
+                }
+                f.children
+                    .iter()
+                    .rev()
+                    .any(|&child_id| self.subtree_contains_visible_hit(child_id, world, doc_pt))
+            }
+            Node::Group(g) => g
+                .children
+                .iter()
+                .rev()
+                .any(|&child_id| self.subtree_contains_visible_hit(child_id, world, doc_pt)),
+            Node::Page(_) => false,
+        }
+    }
+
+    /// Top-to-bottom hit test returning the outermost eligible (`visible && !locked`) child in
+    /// `scope_id` (`Page`, `Frame`, or `Group`).
+    #[must_use]
+    pub fn hit_test_scope(&self, scope_id: NodeId, doc_x: f64, doc_y: f64) -> Option<NodeId> {
+        let scope_node = self.nodes.get(&scope_id)?;
+        let scope_world = self.world_transform(scope_id).ok()?;
+        let children = scope_node.children()?;
+        let doc_pt = Point::new(doc_x, doc_y);
+
+        if let Node::Frame(frame) = scope_node
+            && frame.clip_content
+            && !frame.local_rect().contains(scope_world.inverse() * doc_pt)
+        {
+            return None;
+        }
+
+        for &child_id in children.iter().rev() {
+            let Some(child) = self.nodes.get(&child_id) else {
+                continue;
+            };
+            if !child.is_visible() || child.is_locked() {
+                continue;
+            }
+            let hit = match child {
+                Node::Rect(_) => self.point_in_node_box(child_id, scope_world, doc_pt),
+                Node::Frame(_) | Node::Group(_) => {
+                    self.subtree_contains_visible_hit(child_id, scope_world, doc_pt)
+                }
+                Node::Page(_) => false,
+            };
+            if hit {
                 return Some(child_id);
+            }
+        }
+        None
+    }
+
+    /// Performs top-to-bottom hit testing on the specified `page_id` in page coordinates.
+    #[must_use]
+    pub fn hit_test_page(&self, page_id: NodeId, doc_x: f64, doc_y: f64) -> Option<NodeId> {
+        self.hit_test_scope(page_id, doc_x, doc_y)
+    }
+
+    /// Deepest-first hit test (`Ctrl/Cmd+Click`) returning the deepest eligible (`visible && !locked`)
+    /// node under `(doc_x, doc_y)` inside `scope_id`.
+    #[must_use]
+    pub fn hit_test_deepest(&self, scope_id: NodeId, doc_x: f64, doc_y: f64) -> Option<NodeId> {
+        let scope_node = self.nodes.get(&scope_id)?;
+        let scope_world = self.world_transform(scope_id).ok()?;
+        self.hit_test_deepest_in_world(scope_node, scope_world, Point::new(doc_x, doc_y))
+    }
+
+    fn hit_test_deepest_in_world(
+        &self,
+        scope_node: &Node,
+        scope_world: Affine,
+        doc_pt: Point,
+    ) -> Option<NodeId> {
+        let children = scope_node.children()?;
+        if let Node::Frame(frame) = scope_node
+            && frame.clip_content
+            && !frame.local_rect().contains(scope_world.inverse() * doc_pt)
+        {
+            return None;
+        }
+        for &child_id in children.iter().rev() {
+            let Some(child) = self.nodes.get(&child_id) else {
+                continue;
+            };
+            if !child.is_visible() || child.is_locked() {
+                continue;
+            }
+            let child_world = scope_world * child.local_affine();
+            match child {
+                Node::Rect(r) => {
+                    if r.local_rect().contains(child_world.inverse() * doc_pt) {
+                        return Some(child_id);
+                    }
+                }
+                Node::Frame(f) => {
+                    let in_frame = f.local_rect().contains(child_world.inverse() * doc_pt);
+                    if f.clip_content && !in_frame {
+                        continue;
+                    }
+                    if let Some(deep) = self.hit_test_deepest_in_world(child, child_world, doc_pt) {
+                        return Some(deep);
+                    }
+                    if f.fill.is_some() && in_frame {
+                        return Some(child_id);
+                    }
+                }
+                Node::Group(_) => {
+                    if let Some(deep) = self.hit_test_deepest_in_world(child, child_world, doc_pt) {
+                        return Some(deep);
+                    }
+                }
+                Node::Page(_) => {}
             }
         }
         None
@@ -317,16 +786,31 @@ impl Document {
         format!("Rectangle {}", count + 1)
     }
 
-    /// Finds the parent page ID containing `node_id`.
+    /// Returns the next default frame name (e.g. `Frame 1`, `Frame 2`).
     #[must_use]
-    pub fn parent_page_of(&self, node_id: NodeId) -> Option<NodeId> {
-        for &page_id in &self.pages {
-            if let Some(Node::Page(page)) = self.nodes.get(&page_id)
-                && page.children.contains(&node_id)
-            {
-                return Some(page_id);
-            }
-        }
-        None
+    pub fn next_frame_name(&self) -> String {
+        let count = self
+            .nodes
+            .values()
+            .filter(|n| matches!(n, Node::Frame(_)))
+            .count();
+        format!("Frame {}", count + 1)
+    }
+
+    /// Returns the next default group name (e.g. `Group 1`, `Group 2`).
+    #[must_use]
+    pub fn next_group_name(&self) -> String {
+        let count = self
+            .nodes
+            .values()
+            .filter(|n| matches!(n, Node::Group(_)))
+            .count();
+        format!("Group {}", count + 1)
+    }
+
+    /// Returns the next default page name (e.g. `Page 2`, `Page 3`).
+    #[must_use]
+    pub fn next_page_name(&self) -> String {
+        format!("Page {}", self.pages.len() + 1)
     }
 }

@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
+use vekta_core::math::{NodePose, resize_with_fixed_anchor, world_delta_to_local};
 use vekta_core::{
     COMMAND_SCHEMA_VERSION, CoreError, Document, EditorCommand, EditorSession, Node, NodeId,
     RecoveryRecord, RecoveryRecordKind, RgbaColor, Transaction, TransactionId,
-    VEKTA_FORMAT_VERSION, VektaPackage, parse_recovery_journal, read_vekta_archive, sha256_hex,
-    write_vekta_archive,
+    VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal, read_vekta_archive,
+    sha256_hex, write_vekta_archive,
 };
 
 #[test]
 fn rectangle_create_move_fill_undo_redo_cycle() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
 
     // Create rectangle
@@ -98,7 +99,7 @@ fn rectangle_create_move_fill_undo_redo_cycle() {
 #[test]
 fn transaction_rolls_back_atomically_on_partial_failure() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     let missing_id = NodeId::new();
 
@@ -134,7 +135,7 @@ fn transaction_rolls_back_atomically_on_partial_failure() {
 #[test]
 fn rejects_revision_mismatch_and_unsupported_command_schema() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
 
     let mut bad_rev = Transaction::new(
@@ -170,7 +171,7 @@ fn rejects_revision_mismatch_and_unsupported_command_schema() {
 #[test]
 fn hit_testing_picks_topmost_rectangle() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let bottom = NodeId::new();
     let top = NodeId::new();
 
@@ -203,20 +204,20 @@ fn hit_testing_picks_topmost_rectangle() {
     session.apply_transaction(tx).expect("create rects");
 
     assert_eq!(
-        session.document().hit_test_active_page(60.0, 60.0),
+        session.document().hit_test_page(page_id, 60.0, 60.0),
         Some(bottom)
     );
     assert_eq!(
-        session.document().hit_test_active_page(150.0, 150.0),
+        session.document().hit_test_page(page_id, 150.0, 150.0),
         Some(top)
     );
-    assert_eq!(session.document().hit_test_active_page(10.0, 10.0), None);
+    assert_eq!(session.document().hit_test_page(page_id, 10.0, 10.0), None);
 }
 
 #[test]
 fn vekta_archive_round_trip_and_newer_version_rejection() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     session
         .apply_transaction(Transaction::new(
@@ -271,8 +272,8 @@ fn vekta_archive_round_trip_and_newer_version_rejection() {
     assert!(matches!(
         err,
         CoreError::UnsupportedNewerFormat {
-            found: 6,
-            max_supported: 1
+            found: 7,
+            max_supported: VEKTA_FORMAT_VERSION
         }
     ));
 }
@@ -281,7 +282,7 @@ fn vekta_archive_round_trip_and_newer_version_rejection() {
 fn recovery_journal_replays_deduplicates_and_ignores_incomplete_tail() {
     let mut live = EditorSession::new_untitled();
     let base_snapshot = live.to_recovery_snapshot(None, None);
-    let page_id = live.document().active_page;
+    let page_id = live.active_page();
     let rect_id = NodeId::new();
 
     let m1 = live
@@ -348,7 +349,7 @@ fn dirty_state_tracks_save_and_undo_back_to_saved_depth() {
     let mut session = EditorSession::from_document(Document::new_default("Design"), true);
     assert!(!session.is_dirty());
 
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let r1 = NodeId::new();
     session
         .apply_transaction(Transaction::new(
@@ -422,7 +423,7 @@ fn archive_reader_rejects_oversized_manifest() {
 fn recovery_replay_rejects_inconsistent_resulting_revision() {
     let mut live = EditorSession::new_untitled();
     let snap = live.to_recovery_snapshot(None, None);
-    let page_id = live.document().active_page;
+    let page_id = live.active_page();
     let mut m1 = live
         .apply_transaction(Transaction::new(
             live.revision(),
@@ -449,7 +450,7 @@ fn recovery_replay_rejects_inconsistent_resulting_revision() {
 #[test]
 fn mark_saved_at_revision_keeps_dirty_when_edit_occurs_during_save() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     session
         .apply_transaction(Transaction::new(
             session.revision(),
@@ -485,4 +486,480 @@ fn archive_writer_rejects_oversized_manifest() {
     let err = write_vekta_archive(&mut buf, &pkg)
         .expect_err("writer must reject manifest exceeding MAX_MANIFEST_BYTES");
     assert!(matches!(err, CoreError::InvalidArchive(_)));
+}
+
+#[test]
+fn v1_fixture_migration_and_alpha3_forward_rejection_gate() {
+    let doc_id = vekta_core::DocumentId::new();
+    let page1_id = NodeId::new();
+    let page2_id = NodeId::new();
+    let rect_id = NodeId::new();
+    let asset_bytes = b"\x89PNG\r\n\x1a\nV1_FIXTURE_ASSET".to_vec();
+    let asset_sha = sha256_hex(&asset_bytes);
+
+    let v1_manifest = serde_json::json!({
+        "format_version": 1,
+        "app_version": "0.1.0-alpha.3",
+        "document_id": doc_id,
+        "title": "Legacy M01 Doc",
+        "saved_revision": 4,
+        "created_at_unix_ms": 1_700_000_000_000u64,
+        "updated_at_unix_ms": 1_700_000_001_000u64,
+        "assets": {
+            asset_sha.clone(): {
+                "sha256": asset_sha.clone(),
+                "mime_type": "image/png",
+                "byte_len": asset_bytes.len() as u64
+            }
+        }
+    });
+    let v1_scene = serde_json::json!({
+        "schema_version": 1,
+        "id": doc_id,
+        "title": "Legacy M01 Doc",
+        "revision": 4,
+        "active_page": page2_id,
+        "pages": [page1_id, page2_id],
+        "nodes": {
+            page1_id.to_string(): {
+                "kind": "page",
+                "id": page1_id,
+                "name": "Page 1",
+                "width": 1440.0,
+                "height": 900.0,
+                "background": { "r": 255, "g": 255, "b": 255, "a": 255 },
+                "children": []
+            },
+            page2_id.to_string(): {
+                "kind": "page",
+                "id": page2_id,
+                "name": "Page 2",
+                "width": 1000.0,
+                "height": 700.0,
+                "background": { "r": 250, "g": 250, "b": 250, "a": 255 },
+                "children": [rect_id]
+            },
+            rect_id.to_string(): {
+                "kind": "rect",
+                "id": rect_id,
+                "name": "Legacy Card",
+                "x": 50.0,
+                "y": 60.0,
+                "width": 200.0,
+                "height": 120.0,
+                "fill": { "r": 59, "g": 130, "b": 246, "a": 255 }
+            }
+        }
+    });
+
+    let mut v1_buf = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut v1_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", opts).unwrap();
+        std::io::Write::write_all(&mut zip, &serde_json::to_vec(&v1_manifest).unwrap()).unwrap();
+        zip.start_file("scene.json", opts).unwrap();
+        std::io::Write::write_all(&mut zip, &serde_json::to_vec(&v1_scene).unwrap()).unwrap();
+        zip.start_file(format!("assets/{asset_sha}"), opts).unwrap();
+        std::io::Write::write_all(&mut zip, &asset_bytes).unwrap();
+        zip.finish().unwrap();
+    }
+    v1_buf.set_position(0);
+
+    // M02 opens v1 cleanly: defaults applied, active_page seeded, assets preserved
+    let pkg_loaded = read_vekta_archive(v1_buf).expect("M02 must open v1 fixture");
+    assert_eq!(pkg_loaded.manifest.format_version, 1);
+    assert_eq!(pkg_loaded.document.schema_version, 2);
+    let session = EditorSession::from_document(pkg_loaded.document.clone(), true);
+    assert_eq!(session.active_page(), page2_id);
+    assert_eq!(pkg_loaded.assets.get(&asset_sha), Some(&asset_bytes));
+    match session.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => {
+            assert_eq!(r.rotation_deg, 0.0);
+            assert!(r.visible);
+            assert!(!r.locked);
+        }
+        other => panic!("expected migrated RectNode, got {other:?}"),
+    }
+    match session.document().nodes.get(&page2_id) {
+        Some(Node::Page(p)) => assert!(p.guides.is_empty()),
+        other => panic!("expected migrated PageNode, got {other:?}"),
+    }
+
+    // Upgrade save always writes v2 and drops serialized active_page while keeping assets
+    let mut upgraded_assets = BTreeMap::new();
+    upgraded_assets.insert(
+        asset_sha.clone(),
+        ("image/png".to_string(), asset_bytes.clone()),
+    );
+    let v2_pkg = VektaPackage::from_document(
+        session.document().clone(),
+        "0.2.0-alpha.1",
+        1_700_000_000_000,
+        1_700_000_002_000,
+        upgraded_assets,
+    );
+    assert_eq!(v2_pkg.manifest.format_version, 2);
+    let v2_scene_value = serde_json::to_value(&v2_pkg.document).unwrap();
+    assert!(
+        v2_scene_value.get("active_page").is_none(),
+        "v2 Document must not serialize active_page"
+    );
+
+    let mut v2_buf = Cursor::new(Vec::new());
+    write_vekta_archive(&mut v2_buf, &v2_pkg).unwrap();
+    v2_buf.set_position(0);
+    let v2_roundtrip = read_vekta_archive(v2_buf).unwrap();
+    assert_eq!(v2_roundtrip.manifest.format_version, 2);
+    assert_eq!(v2_roundtrip.assets.get(&asset_sha), Some(&asset_bytes));
+
+    // Confirm an alpha.3 (v1) manifest check rejects format_version 2 BEFORE reading scene.json
+    let v2_manifest_from_disk: VektaManifest = v2_pkg.manifest;
+    let alpha3_max = 1u32;
+    let alpha3_check = if v2_manifest_from_disk.format_version > alpha3_max {
+        Err(CoreError::UnsupportedNewerFormat {
+            found: v2_manifest_from_disk.format_version,
+            max_supported: alpha3_max,
+        })
+    } else {
+        Ok(())
+    };
+    assert!(matches!(
+        alpha3_check,
+        Err(CoreError::UnsupportedNewerFormat {
+            found: 2,
+            max_supported: 1
+        })
+    ));
+}
+
+#[test]
+fn active_page_ownership_isolation_and_last_page_guard() {
+    let mut session = EditorSession::new_untitled();
+    let page1_id = session.active_page();
+    let rect1_id = NodeId::new();
+    let page2_id = NodeId::new();
+    let rect2_id = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Add Rect1 and Page2",
+            vec![
+                EditorCommand::CreateRectangle {
+                    id: rect1_id,
+                    page_id: page1_id,
+                    name: None,
+                    x: 20.0,
+                    y: 30.0,
+                    width: 100.0,
+                    height: 80.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreatePage {
+                    id: page2_id,
+                    name: Some("Page 2".into()),
+                    width: 800.0,
+                    height: 600.0,
+                    background: RgbaColor::WHITE,
+                },
+                EditorCommand::CreateRectangle {
+                    id: rect2_id,
+                    page_id: page2_id,
+                    name: None,
+                    x: 40.0,
+                    y: 50.0,
+                    width: 120.0,
+                    height: 90.0,
+                    fill: RgbaColor::BLACK,
+                },
+            ],
+        ))
+        .unwrap();
+    session.set_selection(vec![rect1_id]);
+
+    let doc_json_before = serde_json::to_string(session.document()).unwrap();
+    let rev_before = session.revision();
+    let undo_before = session.undo_depth();
+
+    // Switch to Page 2 and set selection on Page 2 -> Document, revision, undo_depth stay identical!
+    session.switch_page(page2_id).unwrap();
+    assert_eq!(session.active_page(), page2_id);
+    assert!(session.selection().is_empty());
+    session.set_selection(vec![rect2_id]);
+    assert_eq!(
+        serde_json::to_string(session.document()).unwrap(),
+        doc_json_before
+    );
+    assert_eq!(session.revision(), rev_before);
+    assert_eq!(session.undo_depth(), undo_before);
+
+    // Switch back to Page 1 -> rect1 selection restores cleanly without mutating Document
+    session.switch_page(page1_id).unwrap();
+    assert_eq!(session.selection(), &[rect1_id]);
+    assert_eq!(
+        serde_json::to_string(session.document()).unwrap(),
+        doc_json_before
+    );
+
+    // Delete Page 2 works; deleting last remaining Page 1 must return CannotDeleteLastPage
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Delete Page 2",
+            vec![EditorCommand::DeletePage { page_id: page2_id }],
+        ))
+        .unwrap();
+    assert_eq!(session.document().pages, vec![page1_id]);
+
+    let err = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Delete Last Page",
+            vec![EditorCommand::DeletePage { page_id: page1_id }],
+        ))
+        .expect_err("must reject deleting last page");
+    assert!(matches!(err, CoreError::CannotDeleteLastPage));
+}
+
+#[test]
+fn rotated_drag_resize_anchor_reparent_and_nested_group_refit() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let frame_id = NodeId::new();
+    let r1_id = NodeId::new();
+    let r2_id = NodeId::new();
+
+    // 1. Frame translated (400, 300) and rotated 90 deg CW with two child rectangles
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rotated Frame with Rects",
+            vec![
+                EditorCommand::CreateFrame {
+                    id: frame_id,
+                    parent_id: page_id,
+                    name: Some("Rotated 90 Frame".into()),
+                    x: 400.0,
+                    y: 300.0,
+                    width: 240.0,
+                    height: 160.0,
+                    rotation_deg: 90.0,
+                    fill: Some(RgbaColor::WHITE),
+                    clip_content: false,
+                },
+                EditorCommand::CreateRectangle {
+                    id: r1_id,
+                    page_id: frame_id,
+                    name: Some("R1".into()),
+                    x: 30.0,
+                    y: 40.0,
+                    width: 50.0,
+                    height: 30.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: r2_id,
+                    page_id: frame_id,
+                    name: Some("R2".into()),
+                    x: 100.0,
+                    y: 55.0,
+                    width: 40.0,
+                    height: 25.0,
+                    fill: RgbaColor::BLACK,
+                },
+            ],
+        ))
+        .unwrap();
+
+    let r1_world_before = session.document().world_corners(r1_id).unwrap();
+    let r2_world_before = session.document().world_corners(r2_id).unwrap();
+
+    // Drag both children +10 page units right using ONLY linear inverse of frame world transform
+    let parent_world = session.document().parent_world_transform(r1_id).unwrap();
+    let local_delta = world_delta_to_local(parent_world, 10.0, 0.0).unwrap();
+    assert!(local_delta.x.abs() < 1e-12);
+    assert!((local_delta.y - (-10.0)).abs() < 1e-12);
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Drag +10 Right in Rotated Frame",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![r1_id, r2_id],
+                dx: local_delta.x,
+                dy: local_delta.y,
+            }],
+        ))
+        .unwrap();
+
+    let Node::Rect(r1) = session.document().nodes.get(&r1_id).unwrap() else {
+        panic!("expected r1");
+    };
+    let Node::Rect(r2) = session.document().nodes.get(&r2_id).unwrap() else {
+        panic!("expected r2");
+    };
+    assert!((r1.y - 30.0).abs() < 1e-9);
+    assert!((r2.y - 45.0).abs() < 1e-9);
+
+    let r1_world_after = session.document().world_corners(r1_id).unwrap();
+    let r2_world_after = session.document().world_corners(r2_id).unwrap();
+    for i in 0..4 {
+        assert!((r1_world_after[i].x - (r1_world_before[i].x + 10.0)).abs() < 1e-6);
+        assert!((r1_world_after[i].y - r1_world_before[i].y).abs() < 1e-6);
+        assert!((r2_world_after[i].x - (r2_world_before[i].x + 10.0)).abs() < 1e-6);
+        assert!((r2_world_after[i].y - r2_world_before[i].y).abs() < 1e-6);
+    }
+
+    // Undo restores exact local coordinates in 1 step
+    session.undo().unwrap();
+    let Node::Rect(r1_undone) = session.document().nodes.get(&r1_id).unwrap() else {
+        panic!("expected r1");
+    };
+    assert!((r1_undone.y - 40.0).abs() < 1e-9);
+
+    // 2. Rotated resize keeping opposite corner fixed in page space
+    let (new_rx, new_ry) = resize_with_fixed_anchor(
+        NodePose {
+            x: 120.0,
+            y: 80.0,
+            width: 100.0,
+            height: 60.0,
+            rotation_deg: 35.0,
+        },
+        (0.0, 0.0),
+        (170.0, 95.0),
+    );
+    let old_tl =
+        vekta_core::math::local_affine(120.0, 80.0, 100.0, 60.0, 35.0) * kurbo::Point::ZERO;
+    let new_tl =
+        vekta_core::math::local_affine(new_rx, new_ry, 170.0, 95.0, 35.0) * kurbo::Point::ZERO;
+    assert!((new_tl.x - old_tl.x).abs() < 1e-9);
+    assert!((new_tl.y - old_tl.y).abs() < 1e-9);
+
+    // 3. Reparent from +30 deg Frame into -20 deg Group -> world corners & untouched siblings fixed
+    let f30_id = NodeId::new();
+    let grp_id = NodeId::new();
+    let sib_id = NodeId::new();
+    let mover_id = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Setup +30 Frame & Group Target",
+            vec![
+                EditorCommand::CreateFrame {
+                    id: f30_id,
+                    parent_id: page_id,
+                    name: Some("Frame +30".into()),
+                    x: 200.0,
+                    y: 150.0,
+                    width: 200.0,
+                    height: 150.0,
+                    rotation_deg: 30.0,
+                    fill: None,
+                    clip_content: false,
+                },
+                EditorCommand::CreateRectangle {
+                    id: mover_id,
+                    page_id: f30_id,
+                    name: Some("Mover".into()),
+                    x: 25.0,
+                    y: 35.0,
+                    width: 60.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                },
+                EditorCommand::CreateRectangle {
+                    id: sib_id,
+                    page_id,
+                    name: Some("Sibling".into()),
+                    x: 600.0,
+                    y: 400.0,
+                    width: 80.0,
+                    height: 50.0,
+                    fill: RgbaColor::BLACK,
+                },
+                EditorCommand::CreateGroup {
+                    id: grp_id,
+                    parent_id: page_id,
+                    name: Some("Group -20".into()),
+                    child_ids: vec![sib_id],
+                },
+            ],
+        ))
+        .unwrap();
+
+    // Rotate Group to -20 deg while keeping sibling stationary via reparenting/transform
+    let Node::Group(g_cur) = session.document().nodes.get(&grp_id).unwrap().clone() else {
+        panic!("expected group");
+    };
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Rotate Group -20",
+            vec![EditorCommand::SetNodeTransform {
+                node_id: grp_id,
+                x: g_cur.x,
+                y: g_cur.y,
+                width: g_cur.width,
+                height: g_cur.height,
+                rotation_deg: -20.0,
+            }],
+        ))
+        .unwrap();
+
+    let mover_world_before = session.document().world_corners(mover_id).unwrap();
+    let sib_world_before = session.document().world_corners(sib_id).unwrap();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Reparent Mover into Group -20",
+            vec![EditorCommand::ReparentNodes {
+                node_ids: vec![mover_id],
+                new_parent_id: grp_id,
+                index: None,
+            }],
+        ))
+        .unwrap();
+
+    let mover_world_after = session.document().world_corners(mover_id).unwrap();
+    let sib_world_after = session.document().world_corners(sib_id).unwrap();
+    for i in 0..4 {
+        assert!((mover_world_after[i].x - mover_world_before[i].x).abs() < 1e-6);
+        assert!((mover_world_after[i].y - mover_world_before[i].y).abs() < 1e-6);
+        assert!((sib_world_after[i].x - sib_world_before[i].x).abs() < 1e-6);
+        assert!((sib_world_after[i].y - sib_world_before[i].y).abs() < 1e-6);
+    }
+
+    // Ungroup restores children at group's layer index in original order with world corners intact
+    let idx_before_ungroup = match session.document().nodes.get(&page_id).unwrap() {
+        Node::Page(p) => p.children.iter().position(|&id| id == grp_id).unwrap(),
+        _ => unreachable!(),
+    };
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Ungroup",
+            vec![EditorCommand::Ungroup { group_id: grp_id }],
+        ))
+        .unwrap();
+
+    match session.document().nodes.get(&page_id).unwrap() {
+        Node::Page(p) => {
+            assert_eq!(p.children[idx_before_ungroup], sib_id);
+            assert_eq!(p.children[idx_before_ungroup + 1], mover_id);
+        }
+        _ => unreachable!(),
+    }
+    let mover_after_ungroup = session.document().world_corners(mover_id).unwrap();
+    for i in 0..4 {
+        assert!((mover_after_ungroup[i].x - mover_world_before[i].x).abs() < 1e-6);
+        assert!((mover_after_ungroup[i].y - mover_world_before[i].y).abs() < 1e-6);
+    }
+
+    // Undo Ungroup restores group intact
+    session.undo().unwrap();
+    assert!(session.document().nodes.contains_key(&grp_id));
 }

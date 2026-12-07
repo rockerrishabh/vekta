@@ -36,10 +36,10 @@
   ],
   "$defs": {
     "EditorCommand": {
-      "description": "Versioned mutation commands operating on stable node IDs in document coordinates.",
+      "description": "Versioned mutation commands operating on stable node IDs.",
       "oneOf": [
         {
-          "description": "Creates a new rectangle on the specified page.",
+          "description": "Creates a new rectangle inside the specified container (`Page`, `Frame`, or `Group`).",
           "type": "object",
           "properties": {
             "fill": {
@@ -90,7 +90,158 @@
           ]
         },
         {
-          "description": "Translates one or more existing nodes by `(dx, dy)` in document coordinates.",
+          "description": "Creates a new frame container inside the specified container (`Page`, `Frame`, or `Group`).",
+          "type": "object",
+          "properties": {
+            "clip_content": {
+              "type": "boolean",
+              "default": true
+            },
+            "fill": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RgbaColor"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "rotation_deg": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            },
+            "type": {
+              "type": "string",
+              "const": "create_frame"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "parent_id",
+            "x",
+            "y",
+            "width",
+            "height"
+          ]
+        },
+        {
+          "description": "Groups existing sibling nodes under a tight-fitting `GroupNode` at the top-most child index.",
+          "type": "object",
+          "properties": {
+            "child_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "create_group"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "parent_id",
+            "child_ids"
+          ]
+        },
+        {
+          "description": "Dissolves a group into its parent container at the group's layer index, preserving world poses.",
+          "type": "object",
+          "properties": {
+            "group_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "ungroup"
+            }
+          },
+          "required": [
+            "type",
+            "group_id"
+          ]
+        },
+        {
+          "description": "Moves nodes to a new parent container (or index), preserving page-space poses.",
+          "type": "object",
+          "properties": {
+            "index": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "new_parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "reparent_nodes"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "new_parent_id"
+          ]
+        },
+        {
+          "description": "Translates one or more existing nodes by `(dx, dy)` in their respective parent-local coordinates.",
           "type": "object",
           "properties": {
             "dx": {
@@ -120,7 +271,7 @@
           ]
         },
         {
-          "description": "Sets the exact position and dimensions of a rectangle in document coordinates.",
+          "description": "Sets the exact position and dimensions of a rectangle in parent-local coordinates.",
           "type": "object",
           "properties": {
             "height": {
@@ -157,7 +308,49 @@
           ]
         },
         {
-          "description": "Sets the solid fill color of one or more nodes.",
+          "description": "Sets position, dimensions, and rotation of a `Rect`, `Frame`, or `Group` in parent-local space.",
+          "type": "object",
+          "properties": {
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "rotation_deg": {
+              "type": "number",
+              "format": "double"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_node_transform"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "x",
+            "y",
+            "width",
+            "height",
+            "rotation_deg"
+          ]
+        },
+        {
+          "description": "Sets the solid fill color of one or more nodes (or frame background).",
           "type": "object",
           "properties": {
             "fill": {
@@ -181,7 +374,124 @@
           ]
         },
         {
-          "description": "Deletes one or more child nodes from their parent pages.",
+          "description": "Sets visibility (`visible`) on a node without affecting sibling world poses.",
+          "type": "object",
+          "properties": {
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_visibility"
+            },
+            "visible": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "visible"
+          ]
+        },
+        {
+          "description": "Sets lock flag (`locked`) on a node.",
+          "type": "object",
+          "properties": {
+            "locked": {
+              "type": "boolean"
+            },
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_locked"
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "locked"
+          ]
+        },
+        {
+          "description": "Toggles `clip_content` on a `FrameNode`.",
+          "type": "object",
+          "properties": {
+            "clip_content": {
+              "type": "boolean"
+            },
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_frame_clip"
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "clip_content"
+          ]
+        },
+        {
+          "description": "Creates a new page in the document.",
+          "type": "object",
+          "properties": {
+            "background": {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "create_page"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "width",
+            "height",
+            "background"
+          ]
+        },
+        {
+          "description": "Deletes a page from the document (fails with `CannotDeleteLastPage` if only 1 page remains).",
+          "type": "object",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "delete_page"
+            }
+          },
+          "required": [
+            "type",
+            "page_id"
+          ]
+        },
+        {
+          "description": "Deletes one or more child nodes (and their subtrees) from their parents.",
           "type": "object",
           "properties": {
             "node_ids": {

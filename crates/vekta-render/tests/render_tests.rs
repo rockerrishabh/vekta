@@ -32,7 +32,7 @@ fn sample_rgba(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn cpu_renderer_draws_page_and_rectangle_accurately() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     let fill = RgbaColor::rgb(220, 38, 38);
 
@@ -63,7 +63,7 @@ fn cpu_renderer_draws_page_and_rectangle_accurately() {
     };
 
     let mut cpu = CpuRenderer::new(400, 300);
-    let (w, h, pixels) = cpu.render_rgba(session.document(), &[], None, &viewport);
+    let (w, h, pixels) = cpu.render_rgba(session.document(), page_id, &[], None, &viewport);
     assert_eq!((w, h), (400, 300));
 
     // Pasteboard outside page (5, 5)
@@ -102,7 +102,7 @@ fn gpu_and_cpu_renderers_match_within_tolerance_when_adapter_present() {
     };
 
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     session
         .apply_transaction(Transaction::new(
@@ -131,12 +131,23 @@ fn gpu_and_cpu_renderers_match_within_tolerance_when_adapter_present() {
     };
 
     let mut cpu = CpuRenderer::new(384, 256);
-    let (_, _, cpu_rgba) =
-        cpu.render_rgba(session.document(), session.selection(), None, &viewport);
+    let (_, _, cpu_rgba) = cpu.render_rgba(
+        session.document(),
+        page_id,
+        session.selection(),
+        None,
+        &viewport,
+    );
 
     let mut gpu = GpuRenderer::new(device, queue);
     let (_, _, gpu_rgba) = gpu
-        .render_to_rgba_blocking(session.document(), session.selection(), None, &viewport)
+        .render_to_rgba_blocking(
+            session.document(),
+            page_id,
+            session.selection(),
+            None,
+            &viewport,
+        )
         .expect("render GPU");
 
     let diff = compare_rgba_images(&cpu_rgba, &gpu_rgba, 8);
@@ -220,4 +231,76 @@ fn fit_rect_and_zoom_steps_respect_bounds() {
         vp.zoom_step_around_center(-1);
     }
     assert!((vp.zoom - MIN_ZOOM).abs() < 1e-12);
+}
+
+#[test]
+fn clipped_frame_and_visibility_render_accurately() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let frame_id = NodeId::new();
+    let clipped_child = NodeId::new();
+    let hidden_child = NodeId::new();
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Clipped Frame Test",
+            vec![
+                EditorCommand::CreateFrame {
+                    id: frame_id,
+                    parent_id: page_id,
+                    name: Some("Clipped".into()),
+                    x: 50.0,
+                    y: 50.0,
+                    width: 100.0,
+                    height: 100.0,
+                    rotation_deg: 0.0,
+                    fill: Some(RgbaColor::WHITE),
+                    clip_content: true,
+                },
+                EditorCommand::CreateRectangle {
+                    id: clipped_child,
+                    page_id: frame_id,
+                    name: None,
+                    x: 40.0,
+                    y: 40.0,
+                    width: 140.0,
+                    height: 80.0,
+                    fill: RgbaColor::rgb(220, 38, 38),
+                },
+                EditorCommand::CreateRectangle {
+                    id: hidden_child,
+                    page_id,
+                    name: None,
+                    x: 200.0,
+                    y: 200.0,
+                    width: 60.0,
+                    height: 60.0,
+                    fill: RgbaColor::rgb(16, 185, 129),
+                },
+                EditorCommand::SetVisibility {
+                    node_id: hidden_child,
+                    visible: false,
+                },
+            ],
+        ))
+        .unwrap();
+
+    let viewport = Viewport {
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
+        dpr: 1.0,
+        width_px: 300,
+        height_px: 300,
+    };
+    let mut cpu = CpuRenderer::new(300, 300);
+    let (w, _, pixels) = cpu.render_rgba(session.document(), page_id, &[], None, &viewport);
+
+    // Inside frame (120, 120) -> frame (50..150), child (90..230, 90..170): red
+    assert_eq!(sample_rgba(&pixels, w, 120, 120), [220, 38, 38, 255]);
+    // Overflowing outside frame right edge (170, 120): clipped to white page!
+    assert_eq!(sample_rgba(&pixels, w, 170, 120), [255, 255, 255, 255]);
+    // Hidden child at (220, 220): omitted -> white page!
+    assert_eq!(sample_rgba(&pixels, w, 220, 220), [255, 255, 255, 255]);
 }

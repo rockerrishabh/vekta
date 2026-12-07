@@ -39,6 +39,12 @@
       "type": "number",
       "format": "double"
     },
+    "pages": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PageSummaryView"
+      }
+    },
     "redo_label": {
       "type": [
         "string",
@@ -82,6 +88,7 @@
     "revision",
     "dirty",
     "active_page_id",
+    "pages",
     "page_name",
     "page_width",
     "page_height",
@@ -101,8 +108,20 @@
       "description": "Layer tree item derived from Rust scene state.",
       "type": "object",
       "properties": {
+        "depth": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
         "fill": {
-          "$ref": "#/$defs/RgbaColor"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "id": {
           "$ref": "#/$defs/NodeId"
@@ -110,10 +129,16 @@
         "kind": {
           "type": "string"
         },
+        "locked": {
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },
         "selected": {
+          "type": "boolean"
+        },
+        "visible": {
           "type": "boolean"
         }
       },
@@ -121,14 +146,42 @@
         "id",
         "name",
         "kind",
+        "depth",
         "selected",
-        "fill"
+        "visible",
+        "locked"
       ]
     },
     "NodeId": {
       "description": "Stable identifier for any node in the scene graph.",
       "type": "string",
       "format": "uuid"
+    },
+    "PageSummaryView": {
+      "description": "Compact page metadata exposed to the UI page bar and view state.",
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "width",
+        "height"
+      ]
     },
     "RgbaColor": {
       "description": "Straight (unpremultiplied) 8-bit sRGB + Alpha color.",
@@ -183,6 +236,10 @@
         "name": {
           "type": "string"
         },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double"
+        },
         "width": {
           "type": "number",
           "format": "double"
@@ -203,6 +260,7 @@
         "y",
         "width",
         "height",
+        "rotation_deg",
         "fill"
       ]
     }

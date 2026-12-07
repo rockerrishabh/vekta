@@ -1,6 +1,7 @@
 pub mod command;
 pub mod error;
 pub mod format;
+pub mod math;
 pub mod model;
 pub mod session;
 
@@ -8,15 +9,17 @@ pub use command::{COMMAND_SCHEMA_VERSION, EditorCommand, Transaction, Transactio
 pub use error::CoreError;
 pub use format::{
     AssetManifestEntry, HistoryEntry, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, MAX_SCENE_BYTES,
-    MAX_TOTAL_ARCHIVE_BYTES, ParsedRecoveryJournal, RecoveryRecord, RecoveryRecordKind,
-    RecoverySnapshot, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal,
-    parse_recovery_journal_bytes_checked, parse_recovery_journal_checked, read_vekta_archive,
-    sha256_hex, write_vekta_archive,
+    MAX_TOTAL_ARCHIVE_BYTES, MIN_SUPPORTED_VEKTA_FORMAT_VERSION, ParsedRecoveryJournal,
+    RecoveryRecord, RecoveryRecordKind, RecoverySnapshot, VEKTA_FORMAT_VERSION, VektaManifest,
+    VektaPackage, parse_recovery_journal, parse_recovery_journal_bytes_checked,
+    parse_recovery_journal_checked, read_vekta_archive, sha256_hex, write_vekta_archive,
+    write_vekta_archive_json,
 };
 pub use model::{
-    CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, Node, NodeId, PageNode, RectNode,
-    RgbaColor, TransactionId,
+    CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis,
+    Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
 };
 pub use session::{
-    CommittedMutation, EditorSession, EditorViewState, LayerItemView, SelectedRectView,
+    CommittedMutation, EditorSession, EditorViewState, LayerItemView, PageSummaryView,
+    SelectedRectView,
 };

@@ -778,7 +778,9 @@ export function EditorShell() {
                     >
                       <span
                         className="h-3 w-3 shrink-0 rounded-[2px] border border-white/20"
-                        style={{ backgroundColor: rgbaToHex(layer.fill) }}
+                        style={{
+                          backgroundColor: layer.fill ? rgbaToHex(layer.fill) : "transparent",
+                        }}
                       />
                       <span className="truncate">{layer.name}</span>
                     </button>

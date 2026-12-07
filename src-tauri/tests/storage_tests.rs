@@ -18,7 +18,7 @@ fn atomic_save_and_open_preserves_document_and_reopen_allows_continued_editing()
     let file_path = dir.path().join("hero.vekta");
 
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     session
         .apply_transaction(Transaction::new(
@@ -75,7 +75,7 @@ fn forced_exit_recovery_restores_final_position_and_deduplicates_records() {
     let base_snapshot = session.to_recovery_snapshot(None, None);
     store.write_snapshot(&base_snapshot).unwrap();
 
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     let m1 = session
         .apply_transaction(Transaction::new(
@@ -147,7 +147,7 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
         .write_snapshot(&session.to_recovery_snapshot(None, None))
         .unwrap();
 
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     let m1 = session
         .apply_transaction(Transaction::new(
@@ -226,7 +226,7 @@ fn append_records_sanitizes_incomplete_trailing_line_before_writing() {
         .write_snapshot(&session.to_recovery_snapshot(None, None))
         .unwrap();
 
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     let m1 = session
         .apply_transaction(Transaction::new(
@@ -305,7 +305,7 @@ fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery()
     store
         .write_snapshot(&healthy.to_recovery_snapshot(None, None))
         .unwrap();
-    let page_id = healthy.document().active_page;
+    let page_id = healthy.active_page();
     let m1 = healthy
         .apply_transaction(Transaction::new(
             healthy.revision(),
@@ -363,7 +363,7 @@ fn torn_multibyte_utf8_tail_preserves_prior_move_and_allows_subsequent_edits() {
     let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
 
     let mut session = EditorSession::new_untitled();
-    let page_id = session.document().active_page;
+    let page_id = session.active_page();
     let rect_id = NodeId::new();
     session
         .apply_transaction(Transaction::new(
@@ -547,4 +547,95 @@ fn newline_terminated_invalid_utf8_record_errors() {
     let err = vekta_core::parse_recovery_journal_bytes_checked(bytes)
         .expect_err("newline-terminated invalid UTF-8 record must error");
     assert!(matches!(err, CoreError::RecoveryError(_)));
+}
+
+#[test]
+fn v1_file_open_leaves_source_untouched_and_save_upgrades_to_v2_preserving_assets() {
+    let dir = TempDir::new().unwrap();
+    let src_v1_path = dir.path().join("legacy-m01.vekta");
+    let upgraded_path = dir.path().join("upgraded-m02.vekta");
+
+    let doc_id = vekta_core::DocumentId::new();
+    let page_id = NodeId::new();
+    let rect_id = NodeId::new();
+    let png_payload = b"\x89PNG\r\n\x1a\nLEGACY_ASSET".to_vec();
+    let digest = sha256_hex(&png_payload);
+
+    let manifest = serde_json::json!({
+        "format_version": 1,
+        "app_version": "0.1.0-alpha.3",
+        "document_id": doc_id,
+        "title": "legacy-m01",
+        "saved_revision": 1,
+        "created_at_unix_ms": 1_700_000_000_000u64,
+        "updated_at_unix_ms": 1_700_000_000_500u64,
+        "assets": {
+            digest.clone(): {
+                "sha256": digest.clone(),
+                "mime_type": "image/png",
+                "byte_len": png_payload.len() as u64
+            }
+        }
+    });
+    let scene = serde_json::json!({
+        "schema_version": 1,
+        "id": doc_id,
+        "title": "legacy-m01",
+        "revision": 1,
+        "active_page": page_id,
+        "pages": [page_id],
+        "nodes": {
+            page_id.to_string(): {
+                "kind": "page",
+                "id": page_id,
+                "name": "Page 1",
+                "width": 1440.0,
+                "height": 900.0,
+                "background": { "r": 255, "g": 255, "b": 255, "a": 255 },
+                "children": [rect_id]
+            },
+            rect_id.to_string(): {
+                "kind": "rect",
+                "id": rect_id,
+                "name": "Rectangle 1",
+                "x": 100.0,
+                "y": 100.0,
+                "width": 200.0,
+                "height": 120.0,
+                "fill": { "r": 16, "g": 185, "b": 129, "a": 255 }
+            }
+        }
+    });
+
+    let mut raw_assets = BTreeMap::new();
+    raw_assets.insert(digest.clone(), png_payload.clone());
+    vekta_core::write_vekta_archive_json(
+        File::create(&src_v1_path).unwrap(),
+        &manifest,
+        &scene,
+        &raw_assets,
+    )
+    .unwrap();
+    let orig_sha = sha256_hex(&fs::read(&src_v1_path).unwrap());
+
+    let loaded = open_vekta_file(&src_v1_path).unwrap();
+    // Opening a v1 file must leave the source file completely untouched on disk
+    assert_eq!(sha256_hex(&fs::read(&src_v1_path).unwrap()), orig_sha);
+    assert_eq!(loaded.assets.get(&digest).map(|v| &v.1), Some(&png_payload));
+
+    save_vekta_file_with_assets(
+        &upgraded_path,
+        loaded.document,
+        "0.2.0-alpha.1",
+        Some(loaded.created_at_unix_ms),
+        loaded.assets,
+    )
+    .unwrap();
+
+    let reopened = read_vekta_archive(File::open(&upgraded_path).unwrap()).unwrap();
+    assert_eq!(reopened.manifest.format_version, 2);
+    assert_eq!(reopened.document.schema_version, 2);
+    assert_eq!(reopened.assets.get(&digest), Some(&png_payload));
+    // Source v1 file STILL untouched on disk
+    assert_eq!(sha256_hex(&fs::read(&src_v1_path).unwrap()), orig_sha);
 }

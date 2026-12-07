@@ -24,6 +24,7 @@ export interface EditorViewState {
   page_height: number;
   page_name: string;
   page_width: number;
+  pages: PageSummaryView[];
   redo_label?: string | null;
   revision: number;
   selected_rect?: SelectedRectView | null;
@@ -36,11 +37,14 @@ export interface EditorViewState {
  * Layer tree item derived from Rust scene state.
  */
 export interface LayerItemView {
-  fill: RgbaColor;
+  depth: number;
+  fill?: RgbaColor | null;
   id: NodeId;
   kind: string;
+  locked: boolean;
   name: string;
   selected: boolean;
+  visible: boolean;
   [k: string]: unknown;
 }
 /**
@@ -54,6 +58,16 @@ export interface RgbaColor {
   [k: string]: unknown;
 }
 /**
+ * Compact page metadata exposed to the UI page bar and view state.
+ */
+export interface PageSummaryView {
+  height: number;
+  id: NodeId;
+  name: string;
+  width: number;
+  [k: string]: unknown;
+}
+/**
  * Selected rectangle details for the inspector panel.
  */
 export interface SelectedRectView {
@@ -61,6 +75,7 @@ export interface SelectedRectView {
   height: number;
   id: NodeId;
   name: string;
+  rotation_deg: number;
   width: number;
   x: number;
   y: number;
