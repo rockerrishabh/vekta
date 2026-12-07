@@ -18,17 +18,19 @@ export interface EditorCanvasHandle {
   syncCamera: () => void;
 }
 
+export type CanvasTool = "select" | "rectangle" | "frame";
+
 interface EditorCanvasProps {
   engine: VektaWasmEngine;
   preference: RendererPreference;
-  tool: "select" | "rectangle";
+  tool: CanvasTool;
   pageWidth: number;
   pageHeight: number;
   guidesVisible: boolean;
   spacePressed: boolean;
   canvasHandleRef: RefObject<EditorCanvasHandle | null>;
   onBackendChange: (backend: ActiveBackend, fallbackReason: string | null) => void;
-  onToolSync: (tool: "select" | "rectangle") => void;
+  onToolSync: (tool: CanvasTool) => void;
   onToggleGuides: () => void;
   onViewStateSync: () => void;
   onTransactionCommitted: () => void;
@@ -43,7 +45,7 @@ interface PointerUpPayload {
   committed: boolean;
   view_changed: boolean;
   camera_changed: boolean;
-  active_tool: "select" | "rectangle";
+  active_tool: CanvasTool;
 }
 
 export function EditorCanvas({
@@ -414,7 +416,7 @@ export function EditorCanvas({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     engine.cancel_gesture();
-    setCursorStyle(tool === "rectangle" ? "crosshair" : "default");
+    setCursorStyle(tool === "rectangle" || tool === "frame" ? "crosshair" : "default");
     syncCameraAndRulers();
   };
 
@@ -428,7 +430,7 @@ export function EditorCanvas({
       ? "grabbing"
       : spacePressed
         ? "grab"
-        : tool === "rectangle" && cursorStyle === "default"
+        : (tool === "rectangle" || tool === "frame") && cursorStyle === "default"
           ? "crosshair"
           : cursorStyle;
 

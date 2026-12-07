@@ -10,8 +10,9 @@ import {
   Cpu,
   FilePlus2,
   FolderOpen,
+  Frame,
   Gpu,
-  Layers,
+  Group,
   MousePointer2,
   Redo2,
   Save,
@@ -19,15 +20,19 @@ import {
   Square,
   Trash2,
   Undo2,
+  Ungroup,
 } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type ActiveBackend,
+  type CanvasTool,
   EditorCanvas,
   type EditorCanvasHandle,
   type RendererPreference,
 } from "@/components/EditorCanvas";
+import { LayersPanel } from "@/components/LayersPanel";
+import { PageBar } from "@/components/PageBar";
 import { VektaMark } from "@/components/VektaMark";
 import { Button } from "@/components/ui/button";
 import {
@@ -66,7 +71,7 @@ type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
 export function EditorShell() {
   const [engine, setEngine] = useState<VektaWasmEngine | null>(null);
   const [view, setView] = useState<EditorViewState | null>(null);
-  const [tool, setTool] = useState<"select" | "rectangle">("select");
+  const [tool, setTool] = useState<CanvasTool>("select");
   const [renderPref, setRenderPref] = useState<RendererPreference>("auto");
   const [activeBackend, setActiveBackend] = useState<ActiveBackend>("initializing");
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
@@ -248,7 +253,7 @@ export function EditorShell() {
     }
   }, [handleTransactionCommitted]);
 
-  const handleSelectTool = useCallback((next: "select" | "rectangle") => {
+  const handleSelectTool = useCallback((next: CanvasTool) => {
     setTool(next);
     engineRef.current?.set_tool(next);
   }, []);
@@ -471,6 +476,21 @@ export function EditorShell() {
         }
         return;
       }
+      if (mod && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        const eng = engineRef.current;
+        if (!eng) return;
+        try {
+          const changed = e.shiftKey ? eng.ungroup_selection() : eng.group_selection();
+          if (changed) {
+            setStatusError(null);
+            handleTransactionCommitted();
+          }
+        } catch (err) {
+          setStatusError(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
 
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
@@ -487,6 +507,8 @@ export function EditorShell() {
         handleSelectTool("select");
       } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
         handleSelectTool("rectangle");
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+        handleSelectTool("frame");
       } else if (e.key === "Escape") {
         const canceled = engineRef.current?.cancel_gesture() ?? false;
         if (!canceled) {
@@ -533,6 +555,7 @@ export function EditorShell() {
     refreshViewState,
     runCommands,
     runIntentWithDirtyCheck,
+    handleTransactionCommitted,
     view?.selection,
   ]);
 
@@ -611,6 +634,28 @@ export function EditorShell() {
   const handleDistribute = (axis: string) => {
     if (engine.distribute_selection(axis)) {
       handleTransactionCommitted();
+    }
+  };
+
+  const handleGroupSelection = () => {
+    try {
+      if (engine.group_selection()) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUngroupSelection = () => {
+    try {
+      if (engine.ungroup_selection()) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -780,58 +825,105 @@ export function EditorShell() {
               </TooltipTrigger>
               <TooltipContent>Rectangle (R)</TooltipContent>
             </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={tool === "frame" ? "activeTool" : "ghost"}
+                  size="icon"
+                  onClick={() => handleSelectTool("frame")}
+                  aria-label="Frame Tool"
+                >
+                  <Frame />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Frame (F)</TooltipContent>
+            </Tooltip>
           </aside>
 
-          {/* Left Layers Panel (Derived from Rust Scene State) */}
+          {/* Left Structure & Layers Sidebar */}
           <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-card">
-            <div className="flex h-8 items-center justify-between border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-              <span className="flex items-center gap-1.5">
-                <Layers className="size-3.5" />
-                Layers
-              </span>
-              <span>{view.layers.length}</span>
-            </div>
+            <PageBar
+              pages={view.pages}
+              activePageId={view.active_page_id}
+              onSwitchPage={(pageId) => {
+                try {
+                  engine.switch_page(pageId);
+                  setStatusError(null);
+                  refreshViewState();
+                } catch (err) {
+                  setStatusError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onCreatePage={() => {
+                try {
+                  engine.create_page(null);
+                  setStatusError(null);
+                  handleTransactionCommitted();
+                } catch (err) {
+                  setStatusError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onRenamePage={(pageId, name) => {
+                runCommands("Rename Page", [{ type: "rename_node", node_id: pageId, name }]);
+              }}
+              onDeletePage={(pageId) => {
+                try {
+                  engine.delete_page(pageId);
+                  setStatusError(null);
+                  handleTransactionCommitted();
+                } catch (err) {
+                  setStatusError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onReorderPage={(pageId, newIndex) => {
+                try {
+                  engine.reorder_page(pageId, newIndex);
+                  setStatusError(null);
+                  handleTransactionCommitted();
+                } catch (err) {
+                  setStatusError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
 
-            <div className="flex-1 overflow-y-auto p-1.5">
-              <div className="mb-1 rounded px-2 py-1 text-[11px] font-medium text-zinc-400">
-                {view.page_name}
-              </div>
-              {view.layers.length === 0 ? (
-                <div className="px-2 py-3 text-[11px] text-zinc-500">
-                  No shapes yet. Choose Rectangle (R) and drag on the page.
-                </div>
-              ) : (
-                <div className="space-y-0.5">
-                  {view.layers.map((layer) => (
-                    <button
-                      key={layer.id}
-                      type="button"
-                      onClick={(e) => {
-                        engine.toggle_select_node(layer.id, e.shiftKey);
-                        refreshViewState();
-                      }}
-                      style={{ paddingLeft: `${8 + layer.depth * 12}px` }}
-                      className={`flex w-full items-center gap-2 rounded pr-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                        layer.selected
-                          ? "bg-primary/20 text-zinc-100"
-                          : "text-zinc-300 hover:bg-zinc-800/70"
-                      }`}
-                    >
-                      <span
-                        className="h-3 w-3 shrink-0 rounded-[2px] border border-white/20"
-                        style={{
-                          backgroundColor: layer.fill ? rgbaToHex(layer.fill) : "transparent",
-                        }}
-                      />
-                      <span className="truncate flex-1">{layer.name}</span>
-                      {layer.locked && (
-                        <span className="text-[9px] text-zinc-500 uppercase">L</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <LayersPanel
+              activePageId={view.active_page_id}
+              pageName={view.page_name}
+              editingScopeId={view.editing_scope_id}
+              layers={view.layers}
+              selection={view.selection}
+              onSelectLayer={(layerId, shiftKey) => {
+                engine.toggle_select_node(layerId, shiftKey);
+                refreshViewState();
+              }}
+              onEnterScope={(containerId) => {
+                engine.enter_scope(containerId);
+                refreshViewState();
+              }}
+              onRenameLayer={(layerId, name) => {
+                runCommands("Rename Layer", [{ type: "rename_node", node_id: layerId, name }]);
+              }}
+              onToggleVisibility={(layerId, visible) => {
+                runCommands(visible ? "Show Layer" : "Hide Layer", [
+                  { type: "set_visibility", node_id: layerId, visible },
+                ]);
+              }}
+              onToggleLocked={(layerId, locked) => {
+                runCommands(locked ? "Lock Layer" : "Unlock Layer", [
+                  { type: "set_locked", node_id: layerId, locked },
+                ]);
+              }}
+              onReparent={(nodeIds, newParentId, index) => {
+                try {
+                  engine.reparent_nodes(JSON.stringify(nodeIds), newParentId, index ?? undefined);
+                  setStatusError(null);
+                  handleTransactionCommitted();
+                } catch (err) {
+                  setStatusError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
           </aside>
 
           {/* Center Interactive WASM Canvas */}
@@ -974,6 +1066,18 @@ export function EditorShell() {
                     </div>
                   </div>
                 )}
+
+                <div className="pt-1">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 w-full justify-start text-[11px]"
+                    onClick={handleGroupSelection}
+                  >
+                    <Group className="size-3.5" />
+                    Group Selection (Ctrl+G)
+                  </Button>
+                </div>
               </div>
             ) : selectedNode ? (
               <NodeInspector
@@ -1004,6 +1108,16 @@ export function EditorShell() {
                     },
                   ]);
                 }}
+                onClipChange={(clipContent) => {
+                  runCommands("Toggle Clip Content", [
+                    {
+                      type: "set_frame_clip",
+                      node_id: selectedNode.id,
+                      clip_content: clipContent,
+                    },
+                  ]);
+                }}
+                onUngroup={handleUngroupSelection}
                 onRename={(name) => {
                   if (!name.trim()) return;
                   runCommands("Rename Layer", [
@@ -1168,6 +1282,8 @@ interface NodeInspectorProps {
     rotationDeg: number,
   ) => void;
   onFillChange: (hex: string) => void;
+  onClipChange: (clipContent: boolean) => void;
+  onUngroup: () => void;
   onRename: (name: string) => void;
   onDelete: () => void;
 }
@@ -1177,6 +1293,8 @@ function NodeInspector({
   commitPendingRef,
   onTransformChange,
   onFillChange,
+  onClipChange,
+  onUngroup,
   onRename,
   onDelete,
 }: NodeInspectorProps) {
@@ -1341,6 +1459,30 @@ function NodeInspector({
           </label>
         </div>
       </div>
+
+      {node.kind === "frame" && (
+        <label className="flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2.5 py-1.5 text-[11px] text-zinc-300 cursor-pointer">
+          <span>Clip content</span>
+          <input
+            type="checkbox"
+            checked={Boolean(node.clip_content)}
+            onChange={(e) => onClipChange(e.target.checked)}
+            className="h-3.5 w-3.5 accent-primary cursor-pointer"
+          />
+        </label>
+      )}
+
+      {node.kind === "group" && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 w-full justify-start text-[11px]"
+          onClick={onUngroup}
+        >
+          <Ungroup className="size-3.5" />
+          Ungroup (Ctrl+Shift+G)
+        </Button>
+      )}
 
       {node.kind !== "group" && (
         <div className="space-y-2">

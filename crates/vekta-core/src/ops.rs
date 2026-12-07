@@ -791,3 +791,105 @@ pub fn solve_single_obb_resize(
 
     (anchor_frac, (raw_w, raw_h))
 }
+
+/// Plans atomic commands (`ReparentNodes` if mixed parents, then `CreateGroup`) to group `>= 1`
+/// unlocked selected roots in one undoable transaction, preserving world poses and layer order.
+#[must_use]
+pub fn build_group_selection_commands(
+    doc: &Document,
+    active_page: NodeId,
+    selection: &[NodeId],
+) -> (Vec<EditorCommand>, Option<NodeId>) {
+    let roots = movable_selected_roots(doc, active_page, selection);
+    if roots.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let Some(first_parent) = doc.parent_of(roots[0]) else {
+        return (Vec::new(), None);
+    };
+    let same_parent = roots
+        .iter()
+        .all(|&id| doc.parent_of(id) == Some(first_parent));
+
+    let target_parent = if same_parent {
+        first_parent
+    } else {
+        lowest_common_unlocked_container(doc, active_page, &roots)
+    };
+
+    let mut commands = Vec::new();
+    if !same_parent {
+        let needs_reparent: Vec<NodeId> = roots
+            .iter()
+            .copied()
+            .filter(|&id| doc.parent_of(id) != Some(target_parent))
+            .collect();
+        if !needs_reparent.is_empty() {
+            commands.push(EditorCommand::ReparentNodes {
+                node_ids: needs_reparent,
+                new_parent_id: target_parent,
+                index: None,
+            });
+        }
+    }
+
+    let group_id = NodeId::new();
+    commands.push(EditorCommand::CreateGroup {
+        id: group_id,
+        parent_id: target_parent,
+        name: None,
+        child_ids: roots,
+    });
+    (commands, Some(group_id))
+}
+
+/// Plans `Ungroup` commands for all unlocked selected `GroupNode` roots on `active_page`,
+/// returning the commands and the ordered child IDs that will become top-level siblings.
+#[must_use]
+pub fn build_ungroup_selection_commands(
+    doc: &Document,
+    active_page: NodeId,
+    selection: &[NodeId],
+) -> (Vec<EditorCommand>, Vec<NodeId>) {
+    let roots = movable_selected_roots(doc, active_page, selection);
+    let mut commands = Vec::new();
+    let mut released_children = Vec::new();
+    for id in roots {
+        if let Some(Node::Group(group)) = doc.nodes.get(&id) {
+            released_children.extend_from_slice(&group.children);
+            commands.push(EditorCommand::Ungroup { group_id: id });
+        }
+    }
+    (commands, released_children)
+}
+
+fn lowest_common_unlocked_container(
+    doc: &Document,
+    active_page: NodeId,
+    roots: &[NodeId],
+) -> NodeId {
+    let Some(first) = roots.first().copied() else {
+        return active_page;
+    };
+    let mut candidate = doc.parent_of(first);
+    let mut visited = HashSet::new();
+    while let Some(cid) = candidate {
+        if !visited.insert(cid) {
+            break;
+        }
+        if cid == active_page {
+            return active_page;
+        }
+        let all_inside = roots.iter().all(|&rid| doc.is_descendant_of(cid, rid));
+        let is_valid_container = matches!(
+            doc.nodes.get(&cid),
+            Some(Node::Page(_) | Node::Frame(_) | Node::Group(_))
+        ) && !doc.is_effectively_locked(cid);
+        if all_inside && is_valid_container && !roots.contains(&cid) {
+            return cid;
+        }
+        candidate = doc.parent_of(cid);
+    }
+    active_page
+}
