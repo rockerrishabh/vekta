@@ -11,6 +11,34 @@ pub const PAGE_BORDER_COLOR: Color = Color::from_rgba8(63, 63, 70, 255);
 /// Selection outline and handle accent color (`#3B82F6`).
 pub const SELECTION_ACCENT: Color = Color::from_rgba8(59, 130, 246, 255);
 
+/// Minimum supported viewport zoom factor (2%).
+pub const MIN_ZOOM: f64 = 0.02;
+/// Maximum supported viewport zoom factor (6400%).
+pub const MAX_ZOOM: f64 = 64.0;
+
+const ZOOM_STEPS: &[f64] = &[
+    0.02, 0.03, 0.05, 0.08, 0.1, 0.125, 0.15, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5,
+    2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0,
+];
+
+/// Serializable camera pose for a page (`pan` in CSS pixels, `zoom` multiplier).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraState {
+    pub pan_x: f64,
+    pub pan_y: f64,
+    pub zoom: f64,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            pan_x: 40.0,
+            pan_y: 40.0,
+            zoom: 1.0,
+        }
+    }
+}
+
 /// Camera / viewport transform between document coordinates and canvas pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
@@ -36,18 +64,120 @@ impl Default for Viewport {
 }
 
 impl Viewport {
-    /// Fits and centers a page inside a canvas of CSS dimensions `(css_w, css_h)`.
-    pub fn fit_page(&mut self, page_w: f64, page_h: f64, css_w: f64, css_h: f64) {
-        if css_w <= 0.0 || css_h <= 0.0 || page_w <= 0.0 || page_h <= 0.0 {
+    /// Returns the current camera pose (`pan_x`, `pan_y`, `zoom`) independent of `dpr`.
+    #[must_use]
+    pub fn camera(&self) -> CameraState {
+        CameraState {
+            pan_x: self.pan_x,
+            pan_y: self.pan_y,
+            zoom: self.zoom,
+        }
+    }
+
+    /// Restores a previously saved camera pose (`pan_x`, `pan_y`, `zoom`), clamping invalid zoom.
+    pub fn set_camera(&mut self, camera: CameraState) {
+        if camera.pan_x.is_finite() && camera.pan_y.is_finite() && camera.zoom.is_finite() {
+            self.pan_x = camera.pan_x;
+            self.pan_y = camera.pan_y;
+            self.zoom = camera.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        }
+    }
+
+    /// Current canvas size in CSS pixels derived from backing pixels and `dpr`.
+    #[must_use]
+    pub fn css_size(&self) -> (f64, f64) {
+        let safe_dpr = self.dpr.clamp(1.0, 4.0);
+        (
+            f64::from(self.width_px) / safe_dpr,
+            f64::from(self.height_px) / safe_dpr,
+        )
+    }
+
+    /// Fits and centers an arbitrary document-space rectangle inside `(css_w, css_h)`.
+    pub fn fit_rect(&mut self, rect: Rect, css_w: f64, css_h: f64, max_zoom: f64) {
+        let w = rect.width();
+        let h = rect.height();
+        if !css_w.is_finite()
+            || !css_h.is_finite()
+            || css_w <= 0.0
+            || css_h <= 0.0
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+        {
             return;
         }
         let padding = 64.0;
         let avail_w = (css_w - padding * 2.0).max(120.0);
         let avail_h = (css_h - padding * 2.0).max(120.0);
-        let zoom = (avail_w / page_w).min(avail_h / page_h).clamp(0.1, 2.0);
+        let cap = max_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = (avail_w / w).min(avail_h / h).clamp(MIN_ZOOM, cap);
+        let center = rect.center();
         self.zoom = zoom;
-        self.pan_x = (css_w - page_w * zoom) * 0.5;
-        self.pan_y = (css_h - page_h * zoom) * 0.5;
+        self.pan_x = css_w * 0.5 - center.x * zoom;
+        self.pan_y = css_h * 0.5 - center.y * zoom;
+    }
+
+    /// Fits and centers a page inside a canvas of CSS dimensions `(css_w, css_h)`.
+    pub fn fit_page(&mut self, page_w: f64, page_h: f64, css_w: f64, css_h: f64) {
+        self.fit_rect(Rect::new(0.0, 0.0, page_w, page_h), css_w, css_h, 2.0);
+    }
+
+    /// Pans the camera by `(dx_css, dy_css)` CSS pixels without affecting `dpr`.
+    pub fn pan_by_css(&mut self, dx_css: f64, dy_css: f64) {
+        if dx_css.is_finite() && dy_css.is_finite() {
+            self.pan_x += dx_css;
+            self.pan_y += dy_css;
+        }
+    }
+
+    /// Zooms to `new_zoom` while keeping the document point under `(css_x, css_y)` stationary.
+    pub fn zoom_at_css(&mut self, css_x: f64, css_y: f64, new_zoom: f64) {
+        if !css_x.is_finite() || !css_y.is_finite() || !new_zoom.is_finite() || new_zoom <= 0.0 {
+            return;
+        }
+        let target_zoom = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let anchor_doc = self.screen_css_to_doc(css_x, css_y);
+        self.zoom = target_zoom;
+        self.pan_x = css_x - anchor_doc.x * target_zoom;
+        self.pan_y = css_y - anchor_doc.y * target_zoom;
+    }
+
+    /// Multiplies the current zoom by `factor` around `(css_x, css_y)` CSS pixels.
+    pub fn zoom_by_factor_at_css(&mut self, css_x: f64, css_y: f64, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.zoom_at_css(css_x, css_y, self.zoom * factor);
+        }
+    }
+
+    /// Steps zoom in (`direction > 0`) or out (`direction < 0`) along preset stops around canvas center.
+    pub fn zoom_step_around_center(&mut self, direction: i32) {
+        if direction == 0 {
+            return;
+        }
+        let next_zoom = if direction > 0 {
+            ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|&z| z > self.zoom * 1.005)
+                .unwrap_or(MAX_ZOOM)
+        } else {
+            ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&z| z < self.zoom * 0.995)
+                .unwrap_or(MIN_ZOOM)
+        };
+        let (css_w, css_h) = self.css_size();
+        self.zoom_at_css(css_w * 0.5, css_h * 0.5, next_zoom);
+    }
+
+    /// Resets zoom to 100% (`1.0`) centered on the current viewport center.
+    pub fn zoom_100_around_center(&mut self) {
+        let (css_w, css_h) = self.css_size();
+        self.zoom_at_css(css_w * 0.5, css_h * 0.5, 1.0);
     }
 
     /// Converts canvas-relative CSS pixel coordinates into document coordinates.

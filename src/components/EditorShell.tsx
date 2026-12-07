@@ -17,6 +17,7 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import {
   type ActiveBackend,
   EditorCanvas,
+  type EditorCanvasHandle,
   type RendererPreference,
 } from "@/components/EditorCanvas";
 import { VektaMark } from "@/components/VektaMark";
@@ -70,12 +71,14 @@ export function EditorShell() {
 
   const [dirtyGuardIntent, setDirtyGuardIntent] = useState<PendingIntent | null>(null);
   const [pendingRecovery, setPendingRecovery] = useState<PendingRecoveryPayload | null>(null);
+  const [spacePressed, setSpacePressed] = useState<boolean>(false);
 
   const recoveryQueueRunningRef = useRef(false);
   const recoveryFlushNeededRef = useRef(false);
   const engineRef = useRef<VektaWasmEngine | null>(null);
   const currentFilePathRef = useRef<string | null>(null);
   const commitInspectorRef = useRef<(() => void) | null>(null);
+  const canvasHandleRef = useRef<EditorCanvasHandle | null>(null);
 
   useEffect(() => {
     currentFilePathRef.current = currentFilePath;
@@ -85,6 +88,7 @@ export function EditorShell() {
     const parsed = JSON.parse(eng.view_state_json()) as EditorViewState;
     setView(parsed);
     setRecoveryPendingCount(eng.pending_journal_count());
+    canvasHandleRef.current?.syncCamera();
     return parsed;
   }, []);
 
@@ -405,6 +409,51 @@ export function EditorShell() {
       // Let focused text/number inputs handle their own undo/redo, copy/paste, and editing keys.
       if (isEditingInput) return;
 
+      if (e.code === "Space" && !mod && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) {
+          setSpacePressed(true);
+        }
+        return;
+      }
+
+      if (mod && (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd")) {
+        e.preventDefault();
+        engineRef.current?.zoom_step(1);
+        canvasHandleRef.current?.syncCamera();
+        return;
+      }
+      if (
+        mod &&
+        (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract")
+      ) {
+        e.preventDefault();
+        engineRef.current?.zoom_step(-1);
+        canvasHandleRef.current?.syncCamera();
+        return;
+      }
+      if (
+        (mod && (e.code === "Digit0" || e.code === "Numpad0" || e.key === "0")) ||
+        (!mod && !e.altKey && e.shiftKey && e.code === "Digit1")
+      ) {
+        e.preventDefault();
+        engineRef.current?.fit_active_page();
+        canvasHandleRef.current?.syncCamera();
+        return;
+      }
+      if (!mod && !e.altKey && e.shiftKey && e.code === "Digit2") {
+        e.preventDefault();
+        engineRef.current?.zoom_selection();
+        canvasHandleRef.current?.syncCamera();
+        return;
+      }
+      if (mod && !e.shiftKey && (e.code === "Digit1" || e.code === "Numpad1" || e.key === "1")) {
+        e.preventDefault();
+        engineRef.current?.zoom_100();
+        canvasHandleRef.current?.syncCamera();
+        return;
+      }
+
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
@@ -416,9 +465,9 @@ export function EditorShell() {
         return;
       }
 
-      if (e.key.toLowerCase() === "v") {
+      if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "v") {
         handleSelectTool("select");
-      } else if (e.key.toLowerCase() === "r") {
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
         handleSelectTool("rectangle");
       } else if (e.key === "Escape") {
         const canceled = engineRef.current?.cancel_gesture() ?? false;
@@ -432,8 +481,27 @@ export function EditorShell() {
       }
     };
 
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        setSpacePressed(false);
+      }
+    };
+
+    const clearSpacePan = () => setSpacePressed(false);
+    const onVisibilityChange = () => {
+      if (document.hidden) clearSpacePan();
+    };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", clearSpacePan);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", clearSpacePan);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [
     handleRedo,
     handleSelectTool,
@@ -726,6 +794,10 @@ export function EditorShell() {
               engine={engine}
               preference={renderPref}
               tool={tool}
+              pageWidth={view.page_width}
+              pageHeight={view.page_height}
+              spacePressed={spacePressed}
+              canvasHandleRef={canvasHandleRef}
               onBackendChange={(backend, reason) => {
                 setActiveBackend(backend);
                 setFallbackReason(reason);
