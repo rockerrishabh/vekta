@@ -5,6 +5,20 @@ All notable changes to Vekta will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.1] - 2026-12-07
+
+### What Users Can Try (Milestone 02)
+
+- **Infinite Canvas Navigation & Per-Page Cameras**: Smooth cursor-centered zoom (`100%` & `200%` DPI accurate), wheel/Space+drag/middle-drag panning, zoom shortcuts (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, `Shift+1`, `Shift+2`, `Ctrl+1`), per-page saved camera views without dirtying the document, and top/left CSS rulers synced to cursor position.
+- **Multi-Page Documents, Frames & Groups**: Page switcher bar (create, rename, reorder, delete with last-page guard), `Frame` tool (`F`, optional background fill and `clip_content` clipping), `Group` / `Ungroup` (`Ctrl+G` / `Ctrl+Shift+G`) with inside-out bounding-box refits, center-pivot rotation (`rotation_deg`), and a collapsible Layers tree with drag reordering, cross-parent reparenting, visibility, and lock inheritance.
+- **Selection, Snapping, Guides & OBB Transforms**: `Shift`-click, `Ctrl`-click deep select, marquee box selection, double-click container scope navigation (`Escape` to exit one level), zoom-scaled drag snapping (`6 / zoom` CSS-pixel threshold with live `Ctrl` bypass), draggable horizontal/vertical page guides (`Ctrl+;` visibility toggle), 8-handle OBB resize (fixed opposite world corner) and 15° snap rotation, plus shared-parent / page-space Align and Distribute.
+- **Clipboard, Duplicate & Compaction / Autosave**: `Ctrl+D` (`+10, +10` page-unit offset above each source in 1 undo step), `Ctrl+C`/`Ctrl+V` (`vekta/clipboard.v1` cross-document and rotated-container paste), strict per-document recovery checkpoint vs. file-save revision ordering (`r25` vs. `r26` lock check + 25-transaction journal compaction), and opt-in 5s idle serialized File Autosave (`Autosave Off/On` toggle) with close-guard timer cancellation.
+- **`.vekta` Format v2 & Compatibility**: Upgrades `.vekta` archive format to `format_version = 2` and scene `schema_version = 2` cleanly from `v0.1.0-alpha.3` (`v1`) fixtures while preserving embedded assets and keeping strict `UnsupportedNewerFormat` forward-version rejection.
+
+### Fixes & Tooling
+
+- Updated Windows CI and Release workflows with independent step exit-code checks, environment-variable tag handling, exact-commit CI gating in `release.yml`, closed-PR cache cleanup, and Vite/Rolldown chunk splitting.
+
 ## [0.1.0-alpha.3] - 2026-12-06
 
 ### Fixes
