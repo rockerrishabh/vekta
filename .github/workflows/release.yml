@@ -164,7 +164,7 @@ jobs:
             throw "Unexpected packageManager '$pkgMgr' in package.json; expected pnpm@<version>."
           }
           $pnpmVer = $Matches[1]
-          npm install -g --no-audit --no-fund "pnpm@$pnpmVer"
+          npm install -g --no-audit --no-fund --allow-scripts=pnpm "pnpm@$pnpmVer"
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to install pnpm@$pnpmVer via npm (exit code $LASTEXITCODE)."
           }
