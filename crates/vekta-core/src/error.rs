@@ -28,8 +28,20 @@ pub enum CoreError {
     #[error("node {0} is not a rectangle")]
     NotARectangle(NodeId),
 
-    #[error("cannot delete active page {0}")]
+    #[error("node {0} cannot contain children")]
+    NotAContainer(NodeId),
+
+    #[error("cannot delete page {0}")]
     CannotDeletePage(NodeId),
+
+    #[error("cannot delete the last remaining page")]
+    CannotDeleteLastPage,
+
+    #[error("node {0} is locked")]
+    NodeLocked(NodeId),
+
+    #[error("cannot reparent node {node_id} into its own subtree under {parent_id}")]
+    CyclicReparent { node_id: NodeId, parent_id: NodeId },
 
     #[error("node {0} already exists")]
     DuplicateNodeId(NodeId),

@@ -1,4 +1,4 @@
-use kurbo::{Affine, Point, Rect, Stroke};
+use kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke};
 use peniko::Color;
 use vekta_core::{Document, Node, NodeId, RgbaColor};
 
@@ -8,6 +8,8 @@ pub const PASTEBOARD_COLOR: Color = Color::from_rgba8(24, 24, 27, 255);
 pub const PAGE_SHADOW_COLOR: Color = Color::from_rgba8(0, 0, 0, 96);
 /// Subtle border around the page artboard.
 pub const PAGE_BORDER_COLOR: Color = Color::from_rgba8(63, 63, 70, 255);
+/// Subtle border around frames.
+pub const FRAME_BORDER_COLOR: Color = Color::from_rgba8(113, 113, 122, 180);
 /// Selection outline and handle accent color (`#3B82F6`).
 pub const SELECTION_ACCENT: Color = Color::from_rgba8(59, 130, 246, 255);
 
@@ -209,6 +211,8 @@ pub struct RectPreview {
 pub trait SceneSink {
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect);
     fn stroke_rect(&mut self, transform: Affine, color: Color, width: f64, rect: Rect);
+    fn push_clip_rect(&mut self, transform: Affine, rect: Rect);
+    fn pop_clip(&mut self);
 }
 
 impl SceneSink for vello_gpu::Scene {
@@ -223,6 +227,16 @@ impl SceneSink for vello_gpu::Scene {
         self.set_paint(color);
         self.set_stroke(Stroke::new(width));
         vello_gpu::Scene::stroke_rect(self, &rect);
+    }
+
+    fn push_clip_rect(&mut self, transform: Affine, rect: Rect) {
+        let path: BezPath = rect.to_path(0.1);
+        self.set_transform(transform);
+        vello_gpu::Scene::push_clip_layer(self, &path);
+    }
+
+    fn pop_clip(&mut self) {
+        vello_gpu::Scene::pop_layer(self);
     }
 }
 
@@ -239,12 +253,70 @@ impl SceneSink for vello_cpu::RenderContext {
         self.set_stroke(Stroke::new(width));
         vello_cpu::RenderContext::stroke_rect(self, &rect);
     }
+
+    fn push_clip_rect(&mut self, transform: Affine, rect: Rect) {
+        let path: BezPath = rect.to_path(0.1);
+        self.set_transform(transform);
+        vello_cpu::RenderContext::push_clip_layer(self, &path);
+    }
+
+    fn pop_clip(&mut self) {
+        vello_cpu::RenderContext::pop_layer(self);
+    }
+}
+
+fn render_node_tree<S: SceneSink>(
+    sink: &mut S,
+    doc: &Document,
+    node_id: NodeId,
+    parent_world: Affine,
+    doc_xform: Affine,
+    inv_zoom: f64,
+) {
+    let Some(node) = doc.nodes.get(&node_id) else {
+        return;
+    };
+    if !node.is_visible() {
+        return;
+    }
+
+    let node_world = parent_world * node.local_affine();
+    let xform = doc_xform * node_world;
+
+    match node {
+        Node::Rect(rect) => {
+            sink.fill_rect(xform, rect.fill.to_peniko(), rect.local_rect());
+        }
+        Node::Frame(frame) => {
+            let local_rect = frame.local_rect();
+            if let Some(fill) = frame.fill {
+                sink.fill_rect(xform, fill.to_peniko(), local_rect);
+            }
+            if frame.clip_content {
+                sink.push_clip_rect(xform, local_rect);
+            }
+            for &child_id in &frame.children {
+                render_node_tree(sink, doc, child_id, node_world, doc_xform, inv_zoom);
+            }
+            if frame.clip_content {
+                sink.pop_clip();
+            }
+            sink.stroke_rect(xform, FRAME_BORDER_COLOR, 1.0 * inv_zoom, local_rect);
+        }
+        Node::Group(group) => {
+            for &child_id in &group.children {
+                render_node_tree(sink, doc, child_id, node_world, doc_xform, inv_zoom);
+            }
+        }
+        Node::Page(_) => {}
+    }
 }
 
 /// Builds the complete editor scene using one shared code path for `vello_gpu` and `vello_cpu`.
 pub fn render_document_to_sink<S: SceneSink>(
     sink: &mut S,
     doc: &Document,
+    active_page: NodeId,
     selection: &[NodeId],
     preview: Option<RectPreview>,
     viewport: &Viewport,
@@ -262,7 +334,7 @@ pub fn render_document_to_sink<S: SceneSink>(
     let inv_zoom = 1.0 / viewport.zoom.max(0.01);
 
     // 2. Active page artboard
-    if let Ok(page) = doc.active_page_node() {
+    if let Ok(page) = doc.page_node(active_page) {
         let page_rect = page.to_kurbo_rect();
         let shadow_offset = 6.0 * inv_zoom;
         let shadow_rect = Rect::new(
@@ -275,11 +347,9 @@ pub fn render_document_to_sink<S: SceneSink>(
         sink.fill_rect(doc_xform, page.background.to_peniko(), page_rect);
         sink.stroke_rect(doc_xform, PAGE_BORDER_COLOR, 1.0 * inv_zoom, page_rect);
 
-        // 3. Children bottom-to-top
+        // 3. Children bottom-to-top (including rotated, nested, and clipped nodes)
         for &child_id in &page.children {
-            if let Some(Node::Rect(rect)) = doc.nodes.get(&child_id) {
-                sink.fill_rect(doc_xform, rect.fill.to_peniko(), rect.to_kurbo_rect());
-            }
+            render_node_tree(sink, doc, child_id, Affine::IDENTITY, doc_xform, inv_zoom);
         }
     }
 
@@ -295,19 +365,28 @@ pub fn render_document_to_sink<S: SceneSink>(
     let handle_half = 3.5 * inv_zoom;
     let stroke_w = 1.5 * inv_zoom;
     for &selected_id in selection {
-        if let Some(Node::Rect(rect)) = doc.nodes.get(&selected_id) {
-            let r = rect.to_kurbo_rect();
-            sink.stroke_rect(doc_xform, SELECTION_ACCENT, stroke_w, r);
-            for (hx, hy) in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
-                let handle = Rect::new(
-                    hx - handle_half,
-                    hy - handle_half,
-                    hx + handle_half,
-                    hy + handle_half,
-                );
-                sink.fill_rect(doc_xform, Color::WHITE, handle);
-                sink.stroke_rect(doc_xform, SELECTION_ACCENT, 1.0 * inv_zoom, handle);
-            }
+        let Some(node) = doc.nodes.get(&selected_id) else {
+            continue;
+        };
+        if matches!(node, Node::Page(_)) || doc.parent_page_of(selected_id) != Some(active_page) {
+            continue;
+        }
+        let Ok(world) = doc.world_transform(selected_id) else {
+            continue;
+        };
+        let (w, h) = node.size();
+        let r = Rect::new(0.0, 0.0, w, h);
+        sink.stroke_rect(doc_xform * world, SELECTION_ACCENT, stroke_w, r);
+        for (lx, ly) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+            let corner = world * Point::new(lx, ly);
+            let handle = Rect::new(
+                corner.x - handle_half,
+                corner.y - handle_half,
+                corner.x + handle_half,
+                corner.y + handle_half,
+            );
+            sink.fill_rect(doc_xform, Color::WHITE, handle);
+            sink.stroke_rect(doc_xform, SELECTION_ACCENT, 1.0 * inv_zoom, handle);
         }
     }
 }

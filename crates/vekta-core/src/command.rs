@@ -1,13 +1,19 @@
+use std::collections::HashSet;
+
+use kurbo::{Point, Rect};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::model::{Document, Node, NodeId, RectNode, RgbaColor, TransactionId};
+use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
+use crate::model::{
+    Document, FrameNode, GroupNode, Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
+};
 
 /// Current version of the `EditorCommand` mutation schema.
 pub const COMMAND_SCHEMA_VERSION: u32 = 1;
 
-/// Minimum allowed rectangle width/height in document coordinates.
+/// Minimum allowed node width/height in parent-local coordinates.
 pub const MIN_RECT_SIZE: f64 = 1.0;
 
 /// Atomic command batch submitted by UI tools, inspector controls, or AI proposals.
@@ -33,11 +39,11 @@ impl Transaction {
     }
 }
 
-/// Versioned mutation commands operating on stable node IDs in document coordinates.
+/// Versioned mutation commands operating on stable node IDs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EditorCommand {
-    /// Creates a new rectangle on the specified page.
+    /// Creates a new rectangle inside the specified container (`Page`, `Frame`, or `Group`).
     CreateRectangle {
         id: NodeId,
         page_id: NodeId,
@@ -48,13 +54,45 @@ pub enum EditorCommand {
         height: f64,
         fill: RgbaColor,
     },
-    /// Translates one or more existing nodes by `(dx, dy)` in document coordinates.
+    /// Creates a new frame container inside the specified container (`Page`, `Frame`, or `Group`).
+    CreateFrame {
+        id: NodeId,
+        parent_id: NodeId,
+        name: Option<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default)]
+        fill: Option<RgbaColor>,
+        #[serde(default = "default_true_cmd")]
+        clip_content: bool,
+    },
+    /// Groups existing sibling nodes under a tight-fitting `GroupNode` at the top-most child index.
+    CreateGroup {
+        id: NodeId,
+        parent_id: NodeId,
+        name: Option<String>,
+        child_ids: Vec<NodeId>,
+    },
+    /// Dissolves a group into its parent container at the group's layer index, preserving world poses.
+    Ungroup { group_id: NodeId },
+    /// Moves nodes to a new parent container (or index), preserving page-space poses.
+    ReparentNodes {
+        node_ids: Vec<NodeId>,
+        new_parent_id: NodeId,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    /// Translates one or more existing nodes by `(dx, dy)` in their respective parent-local coordinates.
     MoveNodes {
         node_ids: Vec<NodeId>,
         dx: f64,
         dy: f64,
     },
-    /// Sets the exact position and dimensions of a rectangle in document coordinates.
+    /// Sets the exact position and dimensions of a rectangle in parent-local coordinates.
     SetRectGeometry {
         node_id: NodeId,
         x: f64,
@@ -62,15 +100,44 @@ pub enum EditorCommand {
         width: f64,
         height: f64,
     },
-    /// Sets the solid fill color of one or more nodes.
+    /// Sets position, dimensions, and rotation of a `Rect`, `Frame`, or `Group` in parent-local space.
+    SetNodeTransform {
+        node_id: NodeId,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        rotation_deg: f64,
+    },
+    /// Sets the solid fill color of one or more nodes (or frame background).
     SetFill {
         node_ids: Vec<NodeId>,
         fill: RgbaColor,
     },
-    /// Deletes one or more child nodes from their parent pages.
+    /// Sets visibility (`visible`) on a node without affecting sibling world poses.
+    SetVisibility { node_id: NodeId, visible: bool },
+    /// Sets lock flag (`locked`) on a node.
+    SetLocked { node_id: NodeId, locked: bool },
+    /// Toggles `clip_content` on a `FrameNode`.
+    SetFrameClip { node_id: NodeId, clip_content: bool },
+    /// Creates a new page in the document.
+    CreatePage {
+        id: NodeId,
+        name: Option<String>,
+        width: f64,
+        height: f64,
+        background: RgbaColor,
+    },
+    /// Deletes a page from the document (fails with `CannotDeleteLastPage` if only 1 page remains).
+    DeletePage { page_id: NodeId },
+    /// Deletes one or more child nodes (and their subtrees) from their parents.
     DeleteNodes { node_ids: Vec<NodeId> },
     /// Renames an existing node.
     RenameNode { node_id: NodeId, name: String },
+}
+
+fn default_true_cmd() -> bool {
+    true
 }
 
 /// Summary returned after an atomic transaction succeeds.
@@ -88,18 +155,11 @@ pub struct TransactionSummary {
 /// Exact inverse step recorded for deterministic undo/redo.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum InverseAction {
-    DeleteCreated {
-        page_id: NodeId,
-        node_id: NodeId,
-    },
-    RestoreNode {
-        page_id: NodeId,
-        index: usize,
-        node: Node,
-    },
-    ReplaceNode {
-        node: Node,
-    },
+    DeleteCreated { parent_id: NodeId, node_id: NodeId },
+    RestoreNodeEntry { node: Node },
+    ReplaceNode { node: Node },
+    DeletePage { page_id: NodeId },
+    RestorePage { index: usize, page: PageNode },
 }
 
 /// Validates and applies `tx` atomically to a cloned copy of `doc`, returning
@@ -134,7 +194,7 @@ pub(crate) fn apply_transaction_atomic(
         match cmd {
             EditorCommand::CreateRectangle {
                 id,
-                page_id,
+                page_id: parent_id,
                 name,
                 x,
                 y,
@@ -142,21 +202,16 @@ pub(crate) fn apply_transaction_atomic(
                 height,
                 fill,
             } => {
-                validate_rect_geometry(*id, *x, *y, *width, *height)?;
+                validate_rect_geometry(*id, *x, *y, *width, *height, 0.0)?;
                 if next.nodes.contains_key(id) {
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
+                ensure_container_unlocked(&next, *parent_id)?;
                 let node_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_rectangle_name(),
                 };
-                match next.nodes.get_mut(page_id) {
-                    Some(Node::Page(page)) => {
-                        page.children.push(*id);
-                    }
-                    Some(_) => return Err(CoreError::NotAPage(*page_id)),
-                    None => return Err(CoreError::NodeNotFound(*page_id)),
-                }
+                append_child_to_container(&mut next, *parent_id, *id)?;
                 next.nodes.insert(
                     *id,
                     Node::Rect(RectNode {
@@ -166,23 +221,382 @@ pub(crate) fn apply_transaction_atomic(
                         y: *y,
                         width: *width,
                         height: *height,
+                        rotation_deg: 0.0,
                         fill: *fill,
+                        visible: true,
+                        locked: false,
                     }),
                 );
                 inverse.push(InverseAction::DeleteCreated {
-                    page_id: *page_id,
+                    parent_id: *parent_id,
                     node_id: *id,
                 });
+                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
                 created_nodes.push(*id);
+            }
+            EditorCommand::CreateFrame {
+                id,
+                parent_id,
+                name,
+                x,
+                y,
+                width,
+                height,
+                rotation_deg,
+                fill,
+                clip_content,
+            } => {
+                validate_rect_geometry(*id, *x, *y, *width, *height, *rotation_deg)?;
+                if next.nodes.contains_key(id) {
+                    return Err(CoreError::DuplicateNodeId(*id));
+                }
+                ensure_container_unlocked(&next, *parent_id)?;
+                let node_name = match name {
+                    Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+                    _ => next.next_frame_name(),
+                };
+                append_child_to_container(&mut next, *parent_id, *id)?;
+                next.nodes.insert(
+                    *id,
+                    Node::Frame(FrameNode {
+                        id: *id,
+                        name: node_name,
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        height: *height,
+                        rotation_deg: normalize_angle_deg(*rotation_deg),
+                        fill: *fill,
+                        clip_content: *clip_content,
+                        visible: true,
+                        locked: false,
+                        children: Vec::new(),
+                    }),
+                );
+                inverse.push(InverseAction::DeleteCreated {
+                    parent_id: *parent_id,
+                    node_id: *id,
+                });
+                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                created_nodes.push(*id);
+            }
+            EditorCommand::CreateGroup {
+                id,
+                parent_id,
+                name,
+                child_ids,
+            } => {
+                if next.nodes.contains_key(id) {
+                    return Err(CoreError::DuplicateNodeId(*id));
+                }
+                if child_ids.is_empty() {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *id,
+                        reason: "group requires at least one child node".to_string(),
+                    });
+                }
+                ensure_container_unlocked(&next, *parent_id)?;
+                let parent_before = next
+                    .nodes
+                    .get(parent_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(*parent_id))?;
+                let parent_children = parent_before
+                    .children()
+                    .ok_or(CoreError::NotAContainer(*parent_id))?
+                    .to_vec();
+
+                let mut unique_children = HashSet::new();
+                for &cid in child_ids {
+                    if !unique_children.insert(cid) {
+                        return Err(CoreError::InvalidGeometry {
+                            node_id: cid,
+                            reason: "duplicate child node in group".to_string(),
+                        });
+                    }
+                    if !parent_children.contains(&cid) {
+                        return Err(CoreError::NodeNotFound(cid));
+                    }
+                    if next.is_effectively_locked(cid) {
+                        return Err(CoreError::NodeLocked(cid));
+                    }
+                }
+
+                // Preserve relative layer order bottom-to-top and insert group at top-most child index.
+                let ordered: Vec<NodeId> = parent_children
+                    .iter()
+                    .copied()
+                    .filter(|cid| unique_children.contains(cid))
+                    .collect();
+                let top_idx = parent_children
+                    .iter()
+                    .rposition(|cid| unique_children.contains(cid))
+                    .ok_or(CoreError::NodeNotFound(ordered[0]))?;
+                let removed_before_top = ordered.len() - 1;
+                let insert_idx = top_idx.saturating_sub(removed_before_top);
+
+                let mut bounds: Option<Rect> = None;
+                for &cid in &ordered {
+                    let child = next.nodes.get(&cid).ok_or(CoreError::NodeNotFound(cid))?;
+                    let (w, h) = child.size();
+                    let child_aabb = transformed_aabb(child.local_affine(), w, h);
+                    bounds = Some(match bounds {
+                        Some(acc) => acc.union(child_aabb),
+                        None => child_aabb,
+                    });
+                }
+                let bounds = bounds.ok_or(CoreError::EmptyTransaction)?;
+                let gx = bounds.x0;
+                let gy = bounds.y0;
+                let gw = bounds.width().max(MIN_RECT_SIZE);
+                let gh = bounds.height().max(MIN_RECT_SIZE);
+
+                let group_name = match name {
+                    Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+                    _ => next.next_group_name(),
+                };
+
+                // Record parent snapshot and shift each child into group-local space.
+                inverse.push(InverseAction::ReplaceNode {
+                    node: parent_before,
+                });
+                for &cid in &ordered {
+                    let prev_child = next
+                        .nodes
+                        .get(&cid)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(cid))?;
+                    inverse.push(InverseAction::ReplaceNode { node: prev_child });
+                    if let Some(child_mut) = next.nodes.get_mut(&cid) {
+                        translate_node_local_origin(child_mut, -gx, -gy);
+                    }
+                    if !modified_nodes.contains(&cid) {
+                        modified_nodes.push(cid);
+                    }
+                }
+
+                if let Some(parent_mut) = next.nodes.get_mut(parent_id).and_then(Node::children_mut)
+                {
+                    parent_mut.retain(|cid| !unique_children.contains(cid));
+                    let at = insert_idx.min(parent_mut.len());
+                    parent_mut.insert(at, *id);
+                }
+
+                next.nodes.insert(
+                    *id,
+                    Node::Group(GroupNode {
+                        id: *id,
+                        name: group_name,
+                        x: gx,
+                        y: gy,
+                        width: gw,
+                        height: gh,
+                        rotation_deg: 0.0,
+                        visible: true,
+                        locked: false,
+                        children: ordered,
+                    }),
+                );
+                inverse.push(InverseAction::DeleteCreated {
+                    parent_id: *parent_id,
+                    node_id: *id,
+                });
+                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                created_nodes.push(*id);
+            }
+            EditorCommand::Ungroup { group_id } => {
+                if next.is_effectively_locked(*group_id) {
+                    return Err(CoreError::NodeLocked(*group_id));
+                }
+                let group = match next.nodes.get(group_id).cloned() {
+                    Some(Node::Group(g)) => g,
+                    Some(_) => return Err(CoreError::NotAContainer(*group_id)),
+                    None => return Err(CoreError::NodeNotFound(*group_id)),
+                };
+                let parent_id = next
+                    .parent_of(*group_id)
+                    .ok_or(CoreError::NodeNotFound(*group_id))?;
+                let parent_before = next
+                    .nodes
+                    .get(&parent_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(parent_id))?;
+
+                let group_local = group.local_affine();
+                let mut child_snapshots = Vec::with_capacity(group.children.len());
+                for &cid in &group.children {
+                    let child = next
+                        .nodes
+                        .get(&cid)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(cid))?;
+                    child_snapshots.push(child);
+                }
+
+                // Update children into group's parent coordinates.
+                for child_prev in child_snapshots {
+                    let cid = child_prev.id();
+                    let (w, h) = child_prev.size();
+                    let new_local = group_local * child_prev.local_affine();
+                    let (nx, ny, nrot) = recover_local_pose(new_local, w, h);
+                    inverse.push(InverseAction::ReplaceNode { node: child_prev });
+                    if let Some(child_mut) = next.nodes.get_mut(&cid) {
+                        set_node_local_pose(child_mut, nx, ny, w, h, nrot);
+                    }
+                    if !modified_nodes.contains(&cid) {
+                        modified_nodes.push(cid);
+                    }
+                }
+
+                // Replace group_id with its children in exact original order at group_id's index.
+                inverse.push(InverseAction::ReplaceNode {
+                    node: parent_before,
+                });
+                if let Some(parent_children) =
+                    next.nodes.get_mut(&parent_id).and_then(Node::children_mut)
+                {
+                    let idx = parent_children
+                        .iter()
+                        .position(|id| id == group_id)
+                        .ok_or(CoreError::NodeNotFound(*group_id))?;
+                    parent_children.remove(idx);
+                    for (offset, &cid) in group.children.iter().enumerate() {
+                        parent_children.insert(idx + offset, cid);
+                    }
+                }
+                next.nodes.remove(group_id);
+                inverse.push(InverseAction::RestoreNodeEntry {
+                    node: Node::Group(group),
+                });
+                refit_ancestor_groups(&mut next, Some(parent_id), &mut inverse);
+                deleted_nodes.push(*group_id);
+            }
+            EditorCommand::ReparentNodes {
+                node_ids,
+                new_parent_id,
+                index,
+            } => {
+                ensure_container_unlocked(&next, *new_parent_id)?;
+                let roots = dedup_selected_roots(&next, node_ids);
+                if roots.is_empty() {
+                    continue;
+                }
+                for &id in &roots {
+                    if next.pages.contains(&id) {
+                        return Err(CoreError::CannotDeletePage(id));
+                    }
+                    if next.is_effectively_locked(id) {
+                        return Err(CoreError::NodeLocked(id));
+                    }
+                    if id == *new_parent_id || next.is_descendant_of(id, *new_parent_id) {
+                        return Err(CoreError::CyclicReparent {
+                            node_id: id,
+                            parent_id: *new_parent_id,
+                        });
+                    }
+                }
+
+                let inv_new_parent_world = next.world_transform(*new_parent_id)?.inverse();
+                let mut world_poses = Vec::with_capacity(roots.len());
+                let mut old_parents = Vec::new();
+                for &id in &roots {
+                    let w = next.world_transform(id)?;
+                    let old_p = next.parent_of(id).ok_or(CoreError::NodeNotFound(id))?;
+                    if !old_parents.contains(&old_p) {
+                        old_parents.push(old_p);
+                    }
+                    world_poses.push((id, w));
+                }
+
+                let mut snapped_parents = HashSet::new();
+                for &old_p in &old_parents {
+                    if snapped_parents.insert(old_p) {
+                        let prev_p = next
+                            .nodes
+                            .get(&old_p)
+                            .cloned()
+                            .ok_or(CoreError::NodeNotFound(old_p))?;
+                        inverse.push(InverseAction::ReplaceNode { node: prev_p });
+                    }
+                }
+                if snapped_parents.insert(*new_parent_id) {
+                    let prev_new_p = next
+                        .nodes
+                        .get(new_parent_id)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(*new_parent_id))?;
+                    inverse.push(InverseAction::ReplaceNode { node: prev_new_p });
+                }
+
+                for (id, old_world) in &world_poses {
+                    let old_p = next.parent_of(*id).ok_or(CoreError::NodeNotFound(*id))?;
+                    if let Some(children) = next.nodes.get_mut(&old_p).and_then(Node::children_mut)
+                    {
+                        children.retain(|cid| cid != id);
+                    }
+                    let prev_child = next
+                        .nodes
+                        .get(id)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(*id))?;
+                    let (w, h) = prev_child.size();
+                    inverse.push(InverseAction::ReplaceNode { node: prev_child });
+                    let (nx, ny, nrot) =
+                        recover_local_pose(inv_new_parent_world * *old_world, w, h);
+                    if let Some(child_mut) = next.nodes.get_mut(id) {
+                        set_node_local_pose(child_mut, nx, ny, w, h, nrot);
+                    }
+                    if !modified_nodes.contains(id) {
+                        modified_nodes.push(*id);
+                    }
+                }
+
+                if let Some(new_children) = next
+                    .nodes
+                    .get_mut(new_parent_id)
+                    .and_then(Node::children_mut)
+                {
+                    let base_idx = index.unwrap_or(new_children.len()).min(new_children.len());
+                    for (offset, &(id, _)) in world_poses.iter().enumerate() {
+                        new_children.insert(base_idx + offset, id);
+                    }
+                }
+
+                for old_p in old_parents {
+                    if old_p != *new_parent_id {
+                        refit_ancestor_groups(&mut next, Some(old_p), &mut inverse);
+                    }
+                }
+                refit_ancestor_groups(&mut next, Some(*new_parent_id), &mut inverse);
             }
             EditorCommand::MoveNodes { node_ids, dx, dy } => {
                 if !dx.is_finite() || !dy.is_finite() {
                     return Err(CoreError::InvalidGeometry {
-                        node_id: node_ids.first().copied().unwrap_or(doc.active_page),
+                        node_id: node_ids
+                            .first()
+                            .copied()
+                            .or_else(|| doc.pages.first().copied())
+                            .unwrap_or_default(),
                         reason: "translation delta must be finite".to_string(),
                     });
                 }
-                for &node_id in node_ids {
+                let roots = dedup_selected_roots(&next, node_ids);
+                let mut parents_to_refit = Vec::new();
+                for node_id in roots {
+                    if !next.nodes.contains_key(&node_id) {
+                        return Err(CoreError::NodeNotFound(node_id));
+                    }
+                    if matches!(next.nodes.get(&node_id), Some(Node::Page(_))) {
+                        return Err(CoreError::NotARectangle(node_id));
+                    }
+                    if next.is_effectively_locked(node_id) {
+                        continue;
+                    }
+                    if let Some(pid) = next.parent_of(node_id)
+                        && !parents_to_refit.contains(&pid)
+                    {
+                        parents_to_refit.push(pid);
+                    }
                     let prev = next
                         .nodes
                         .get(&node_id)
@@ -192,9 +606,44 @@ pub(crate) fn apply_transaction_atomic(
                         Some(Node::Rect(rect)) => {
                             let nx = rect.x + *dx;
                             let ny = rect.y + *dy;
-                            validate_rect_geometry(node_id, nx, ny, rect.width, rect.height)?;
+                            validate_rect_geometry(
+                                node_id,
+                                nx,
+                                ny,
+                                rect.width,
+                                rect.height,
+                                rect.rotation_deg,
+                            )?;
                             rect.x = nx;
                             rect.y = ny;
+                        }
+                        Some(Node::Frame(frame)) => {
+                            let nx = frame.x + *dx;
+                            let ny = frame.y + *dy;
+                            validate_rect_geometry(
+                                node_id,
+                                nx,
+                                ny,
+                                frame.width,
+                                frame.height,
+                                frame.rotation_deg,
+                            )?;
+                            frame.x = nx;
+                            frame.y = ny;
+                        }
+                        Some(Node::Group(group)) => {
+                            let nx = group.x + *dx;
+                            let ny = group.y + *dy;
+                            validate_rect_geometry(
+                                node_id,
+                                nx,
+                                ny,
+                                group.width,
+                                group.height,
+                                group.rotation_deg,
+                            )?;
+                            group.x = nx;
+                            group.y = ny;
                         }
                         Some(Node::Page(_)) => return Err(CoreError::NotARectangle(node_id)),
                         None => return Err(CoreError::NodeNotFound(node_id)),
@@ -204,6 +653,9 @@ pub(crate) fn apply_transaction_atomic(
                         modified_nodes.push(node_id);
                     }
                 }
+                for pid in parents_to_refit {
+                    refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
+                }
             }
             EditorCommand::SetRectGeometry {
                 node_id,
@@ -212,12 +664,15 @@ pub(crate) fn apply_transaction_atomic(
                 width,
                 height,
             } => {
-                validate_rect_geometry(*node_id, *x, *y, *width, *height)?;
+                validate_rect_geometry(*node_id, *x, *y, *width, *height, 0.0)?;
                 let prev = next
                     .nodes
                     .get(node_id)
                     .cloned()
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
+                if next.is_effectively_locked(*node_id) {
+                    return Err(CoreError::NodeLocked(*node_id));
+                }
                 match next.nodes.get_mut(node_id) {
                     Some(Node::Rect(rect)) => {
                         rect.x = *x;
@@ -225,10 +680,51 @@ pub(crate) fn apply_transaction_atomic(
                         rect.width = *width;
                         rect.height = *height;
                     }
-                    Some(Node::Page(_)) => return Err(CoreError::NotARectangle(*node_id)),
+                    Some(Node::Frame(frame)) => {
+                        frame.x = *x;
+                        frame.y = *y;
+                        frame.width = *width;
+                        frame.height = *height;
+                    }
+                    Some(Node::Page(_) | Node::Group(_)) => {
+                        return Err(CoreError::NotARectangle(*node_id));
+                    }
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
                 inverse.push(InverseAction::ReplaceNode { node: prev });
+                let pid = next.parent_of(*node_id);
+                refit_ancestor_groups(&mut next, pid, &mut inverse);
+                if !modified_nodes.contains(node_id) {
+                    modified_nodes.push(*node_id);
+                }
+            }
+            EditorCommand::SetNodeTransform {
+                node_id,
+                x,
+                y,
+                width,
+                height,
+                rotation_deg,
+            } => {
+                validate_rect_geometry(*node_id, *x, *y, *width, *height, *rotation_deg)?;
+                let prev = next
+                    .nodes
+                    .get(node_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(*node_id))?;
+                if matches!(prev, Node::Page(_)) {
+                    return Err(CoreError::NotARectangle(*node_id));
+                }
+                if next.is_effectively_locked(*node_id) {
+                    return Err(CoreError::NodeLocked(*node_id));
+                }
+                let rot = normalize_angle_deg(*rotation_deg);
+                if let Some(node_mut) = next.nodes.get_mut(node_id) {
+                    set_node_local_pose(node_mut, *x, *y, *width, *height, rot);
+                }
+                inverse.push(InverseAction::ReplaceNode { node: prev });
+                let pid = next.parent_of(*node_id);
+                refit_ancestor_groups(&mut next, pid, &mut inverse);
                 if !modified_nodes.contains(node_id) {
                     modified_nodes.push(*node_id);
                 }
@@ -240,13 +736,20 @@ pub(crate) fn apply_transaction_atomic(
                         .get(&node_id)
                         .cloned()
                         .ok_or(CoreError::NodeNotFound(node_id))?;
+                    if next.is_effectively_locked(node_id) {
+                        continue;
+                    }
                     match next.nodes.get_mut(&node_id) {
                         Some(Node::Rect(rect)) => {
                             rect.fill = *fill;
                         }
+                        Some(Node::Frame(frame)) => {
+                            frame.fill = Some(*fill);
+                        }
                         Some(Node::Page(page)) => {
                             page.background = *fill;
                         }
+                        Some(Node::Group(_)) => {}
                         None => return Err(CoreError::NodeNotFound(node_id)),
                     }
                     inverse.push(InverseAction::ReplaceNode { node: prev });
@@ -255,36 +758,153 @@ pub(crate) fn apply_transaction_atomic(
                     }
                 }
             }
+            EditorCommand::SetVisibility { node_id, visible } => {
+                let prev = next
+                    .nodes
+                    .get(node_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(*node_id))?;
+                match next.nodes.get_mut(node_id) {
+                    Some(Node::Rect(rect)) => rect.visible = *visible,
+                    Some(Node::Frame(frame)) => frame.visible = *visible,
+                    Some(Node::Group(group)) => group.visible = *visible,
+                    Some(Node::Page(_)) => return Err(CoreError::NotARectangle(*node_id)),
+                    None => return Err(CoreError::NodeNotFound(*node_id)),
+                }
+                inverse.push(InverseAction::ReplaceNode { node: prev });
+                if !modified_nodes.contains(node_id) {
+                    modified_nodes.push(*node_id);
+                }
+            }
+            EditorCommand::SetLocked { node_id, locked } => {
+                let prev = next
+                    .nodes
+                    .get(node_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(*node_id))?;
+                match next.nodes.get_mut(node_id) {
+                    Some(Node::Rect(rect)) => rect.locked = *locked,
+                    Some(Node::Frame(frame)) => frame.locked = *locked,
+                    Some(Node::Group(group)) => group.locked = *locked,
+                    Some(Node::Page(_)) => return Err(CoreError::NotARectangle(*node_id)),
+                    None => return Err(CoreError::NodeNotFound(*node_id)),
+                }
+                inverse.push(InverseAction::ReplaceNode { node: prev });
+                if !modified_nodes.contains(node_id) {
+                    modified_nodes.push(*node_id);
+                }
+            }
+            EditorCommand::SetFrameClip {
+                node_id,
+                clip_content,
+            } => {
+                let prev = next
+                    .nodes
+                    .get(node_id)
+                    .cloned()
+                    .ok_or(CoreError::NodeNotFound(*node_id))?;
+                if next.is_effectively_locked(*node_id) {
+                    return Err(CoreError::NodeLocked(*node_id));
+                }
+                match next.nodes.get_mut(node_id) {
+                    Some(Node::Frame(frame)) => frame.clip_content = *clip_content,
+                    Some(_) => return Err(CoreError::NotAContainer(*node_id)),
+                    None => return Err(CoreError::NodeNotFound(*node_id)),
+                }
+                inverse.push(InverseAction::ReplaceNode { node: prev });
+                if !modified_nodes.contains(node_id) {
+                    modified_nodes.push(*node_id);
+                }
+            }
+            EditorCommand::CreatePage {
+                id,
+                name,
+                width,
+                height,
+                background,
+            } => {
+                validate_rect_geometry(*id, 0.0, 0.0, *width, *height, 0.0)?;
+                if next.nodes.contains_key(id) {
+                    return Err(CoreError::DuplicateNodeId(*id));
+                }
+                let page_name = match name {
+                    Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+                    _ => next.next_page_name(),
+                };
+                next.pages.push(*id);
+                next.nodes.insert(
+                    *id,
+                    Node::Page(PageNode {
+                        id: *id,
+                        name: page_name,
+                        width: *width,
+                        height: *height,
+                        background: *background,
+                        children: Vec::new(),
+                        guides: Vec::new(),
+                    }),
+                );
+                inverse.push(InverseAction::DeletePage { page_id: *id });
+                created_nodes.push(*id);
+            }
+            EditorCommand::DeletePage { page_id } => {
+                if next.pages.len() <= 1 {
+                    return Err(CoreError::CannotDeleteLastPage);
+                }
+                let index = next
+                    .pages
+                    .iter()
+                    .position(|id| id == page_id)
+                    .ok_or(CoreError::NodeNotFound(*page_id))?;
+                let page = match next.nodes.get(page_id).cloned() {
+                    Some(Node::Page(p)) => p,
+                    Some(_) => return Err(CoreError::NotAPage(*page_id)),
+                    None => return Err(CoreError::NodeNotFound(*page_id)),
+                };
+                for &cid in &page.children.clone() {
+                    delete_subtree_entries(&mut next, cid, &mut inverse, &mut deleted_nodes);
+                }
+                next.pages.remove(index);
+                next.nodes.remove(page_id);
+                inverse.push(InverseAction::RestorePage { index, page });
+                deleted_nodes.push(*page_id);
+            }
             EditorCommand::DeleteNodes { node_ids } => {
-                for &node_id in node_ids {
+                let roots = dedup_selected_roots(&next, node_ids);
+                let mut parents_to_refit = Vec::new();
+                for node_id in roots {
                     if next.pages.contains(&node_id) {
                         return Err(CoreError::CannotDeletePage(node_id));
                     }
-                    let page_id = next
-                        .parent_page_of(node_id)
+                    if !next.nodes.contains_key(&node_id) {
+                        return Err(CoreError::NodeNotFound(node_id));
+                    }
+                    if next.is_effectively_locked(node_id) {
+                        continue;
+                    }
+                    let parent_id = next
+                        .parent_of(node_id)
                         .ok_or(CoreError::NodeNotFound(node_id))?;
-                    let index = match next.nodes.get_mut(&page_id) {
-                        Some(Node::Page(page)) => {
-                            let idx = page
-                                .children
-                                .iter()
-                                .position(|&id| id == node_id)
-                                .ok_or(CoreError::NodeNotFound(node_id))?;
-                            page.children.remove(idx);
-                            idx
-                        }
-                        _ => return Err(CoreError::NotAPage(page_id)),
-                    };
-                    let removed = next
+                    let parent_before = next
                         .nodes
-                        .remove(&node_id)
-                        .ok_or(CoreError::NodeNotFound(node_id))?;
-                    inverse.push(InverseAction::RestoreNode {
-                        page_id,
-                        index,
-                        node: removed,
+                        .get(&parent_id)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(parent_id))?;
+                    inverse.push(InverseAction::ReplaceNode {
+                        node: parent_before,
                     });
-                    deleted_nodes.push(node_id);
+                    if let Some(children) =
+                        next.nodes.get_mut(&parent_id).and_then(Node::children_mut)
+                    {
+                        children.retain(|&id| id != node_id);
+                    }
+                    delete_subtree_entries(&mut next, node_id, &mut inverse, &mut deleted_nodes);
+                    if !parents_to_refit.contains(&parent_id) {
+                        parents_to_refit.push(parent_id);
+                    }
+                }
+                for pid in parents_to_refit {
+                    refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
                 }
             }
             EditorCommand::RenameNode { node_id, name } => {
@@ -300,8 +920,13 @@ pub(crate) fn apply_transaction_atomic(
                     .get(node_id)
                     .cloned()
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
+                if !matches!(prev, Node::Page(_)) && next.is_effectively_locked(*node_id) {
+                    return Err(CoreError::NodeLocked(*node_id));
+                }
                 match next.nodes.get_mut(node_id) {
                     Some(Node::Page(page)) => page.name = trimmed.to_string(),
+                    Some(Node::Frame(frame)) => frame.name = trimmed.to_string(),
+                    Some(Node::Group(group)) => group.name = trimmed.to_string(),
                     Some(Node::Rect(rect)) => rect.name = trimmed.to_string(),
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
@@ -335,31 +960,247 @@ pub(crate) fn apply_inverse_actions(
     let mut next = doc.clone();
     for action in actions.iter().rev() {
         match action {
-            InverseAction::DeleteCreated { page_id, node_id } => {
-                if let Some(Node::Page(page)) = next.nodes.get_mut(page_id) {
-                    page.children.retain(|&id| id != *node_id);
+            InverseAction::DeleteCreated { parent_id, node_id } => {
+                if let Some(children) = next.nodes.get_mut(parent_id).and_then(Node::children_mut) {
+                    children.retain(|&id| id != *node_id);
                 }
                 next.nodes.remove(node_id);
             }
-            InverseAction::RestoreNode {
-                page_id,
-                index,
-                node,
-            } => {
-                let id = node.id();
-                if let Some(Node::Page(page)) = next.nodes.get_mut(page_id) {
-                    let insert_at = (*index).min(page.children.len());
-                    page.children.insert(insert_at, id);
-                }
-                next.nodes.insert(id, node.clone());
+            InverseAction::RestoreNodeEntry { node } => {
+                next.nodes.insert(node.id(), node.clone());
             }
             InverseAction::ReplaceNode { node } => {
                 next.nodes.insert(node.id(), node.clone());
+            }
+            InverseAction::DeletePage { page_id } => {
+                next.pages.retain(|&id| id != *page_id);
+                next.nodes.remove(page_id);
+            }
+            InverseAction::RestorePage { index, page } => {
+                let insert_at = (*index).min(next.pages.len());
+                if !next.pages.contains(&page.id) {
+                    next.pages.insert(insert_at, page.id);
+                }
+                next.nodes.insert(page.id, Node::Page(page.clone()));
             }
         }
     }
     next.revision += 1;
     Ok(next)
+}
+
+fn ensure_container_unlocked(doc: &Document, container_id: NodeId) -> Result<(), CoreError> {
+    match doc.nodes.get(&container_id) {
+        Some(Node::Page(_) | Node::Frame(_) | Node::Group(_)) => {
+            if doc.is_effectively_locked(container_id) {
+                Err(CoreError::NodeLocked(container_id))
+            } else {
+                Ok(())
+            }
+        }
+        Some(Node::Rect(_)) => Err(CoreError::NotAPage(container_id)),
+        None => Err(CoreError::NodeNotFound(container_id)),
+    }
+}
+
+fn append_child_to_container(
+    doc: &mut Document,
+    container_id: NodeId,
+    child_id: NodeId,
+) -> Result<(), CoreError> {
+    match doc
+        .nodes
+        .get_mut(&container_id)
+        .and_then(Node::children_mut)
+    {
+        Some(children) => {
+            children.push(child_id);
+            Ok(())
+        }
+        None => match doc.nodes.get(&container_id) {
+            Some(_) => Err(CoreError::NotAPage(container_id)),
+            None => Err(CoreError::NodeNotFound(container_id)),
+        },
+    }
+}
+
+fn delete_subtree_entries(
+    doc: &mut Document,
+    node_id: NodeId,
+    inverse: &mut Vec<InverseAction>,
+    deleted_nodes: &mut Vec<NodeId>,
+) {
+    let Some(removed) = doc.nodes.remove(&node_id) else {
+        return;
+    };
+    if let Some(children) = removed.children() {
+        for &cid in children {
+            delete_subtree_entries(doc, cid, inverse, deleted_nodes);
+        }
+    }
+    deleted_nodes.push(node_id);
+    inverse.push(InverseAction::RestoreNodeEntry { node: removed });
+}
+
+fn dedup_selected_roots(doc: &Document, node_ids: &[NodeId]) -> Vec<NodeId> {
+    let mut set = HashSet::new();
+    for &id in node_ids {
+        set.insert(id);
+    }
+    let mut out = Vec::with_capacity(node_ids.len());
+    let mut seen = HashSet::new();
+    for &id in node_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut ancestor = doc.parent_of(id);
+        let mut covered_by_ancestor = false;
+        let mut visited = HashSet::new();
+        while let Some(anc) = ancestor {
+            if !visited.insert(anc) {
+                break;
+            }
+            if set.contains(&anc) {
+                covered_by_ancestor = true;
+                break;
+            }
+            ancestor = doc.parent_of(anc);
+        }
+        if !covered_by_ancestor {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn translate_node_local_origin(node: &mut Node, dx: f64, dy: f64) {
+    match node {
+        Node::Rect(r) => {
+            r.x += dx;
+            r.y += dy;
+        }
+        Node::Frame(f) => {
+            f.x += dx;
+            f.y += dy;
+        }
+        Node::Group(g) => {
+            g.x += dx;
+            g.y += dy;
+        }
+        Node::Page(_) => {}
+    }
+}
+
+fn set_node_local_pose(
+    node: &mut Node,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    rotation_deg: f64,
+) {
+    match node {
+        Node::Rect(r) => {
+            r.x = x;
+            r.y = y;
+            r.width = width;
+            r.height = height;
+            r.rotation_deg = rotation_deg;
+        }
+        Node::Frame(f) => {
+            f.x = x;
+            f.y = y;
+            f.width = width;
+            f.height = height;
+            f.rotation_deg = rotation_deg;
+        }
+        Node::Group(g) => {
+            g.x = x;
+            g.y = y;
+            g.width = width;
+            g.height = height;
+            g.rotation_deg = rotation_deg;
+        }
+        Node::Page(_) => {}
+    }
+}
+
+/// Refits ancestor `GroupNode`s from the inside out so each group tightly encloses its children
+/// along the group's own axes without moving untouched siblings in world space.
+fn refit_ancestor_groups(
+    doc: &mut Document,
+    mut current_id: Option<NodeId>,
+    inverse: &mut Vec<InverseAction>,
+) {
+    let mut visited = HashSet::new();
+    while let Some(gid) = current_id {
+        if !visited.insert(gid) {
+            break;
+        }
+        let Some(Node::Group(group)) = doc.nodes.get(&gid).cloned() else {
+            break;
+        };
+        if group.children.is_empty() {
+            current_id = doc.parent_of(gid);
+            continue;
+        }
+
+        let mut union: Option<Rect> = None;
+        for &cid in &group.children {
+            let Some(child) = doc.nodes.get(&cid) else {
+                continue;
+            };
+            let (cw, ch) = child.size();
+            let aabb = transformed_aabb(child.local_affine(), cw, ch);
+            union = Some(match union {
+                Some(acc) => acc.union(aabb),
+                None => aabb,
+            });
+        }
+        let Some(bounds) = union else {
+            current_id = doc.parent_of(gid);
+            continue;
+        };
+
+        let new_w = bounds.width().max(MIN_RECT_SIZE);
+        let new_h = bounds.height().max(MIN_RECT_SIZE);
+        let g_old = group.local_affine();
+        let new_c_in_old = Point::new((bounds.x0 + bounds.x1) * 0.5, (bounds.y0 + bounds.y1) * 0.5);
+        let new_c_in_parent = g_old * new_c_in_old;
+        let new_gx = new_c_in_parent.x - new_w * 0.5;
+        let new_gy = new_c_in_parent.y - new_h * 0.5;
+
+        let changed = (group.x - new_gx).abs() > 1e-9
+            || (group.y - new_gy).abs() > 1e-9
+            || (group.width - new_w).abs() > 1e-9
+            || (group.height - new_h).abs() > 1e-9;
+        if changed {
+            let g_new = local_affine(new_gx, new_gy, new_w, new_h, group.rotation_deg);
+            let rel = g_new.inverse() * g_old;
+
+            inverse.push(InverseAction::ReplaceNode {
+                node: Node::Group(group.clone()),
+            });
+            for &cid in &group.children {
+                if let Some(prev_child) = doc.nodes.get(&cid).cloned() {
+                    let (cw, ch) = prev_child.size();
+                    let new_child_local = rel * prev_child.local_affine();
+                    let (nx, ny, nrot) = recover_local_pose(new_child_local, cw, ch);
+                    inverse.push(InverseAction::ReplaceNode { node: prev_child });
+                    if let Some(child_mut) = doc.nodes.get_mut(&cid) {
+                        set_node_local_pose(child_mut, nx, ny, cw, ch, nrot);
+                    }
+                }
+            }
+            if let Some(Node::Group(g_mut)) = doc.nodes.get_mut(&gid) {
+                g_mut.x = new_gx;
+                g_mut.y = new_gy;
+                g_mut.width = new_w;
+                g_mut.height = new_h;
+            }
+        }
+        current_id = doc.parent_of(gid);
+    }
 }
 
 fn validate_rect_geometry(
@@ -368,11 +1209,17 @@ fn validate_rect_geometry(
     y: f64,
     width: f64,
     height: f64,
+    rotation_deg: f64,
 ) -> Result<(), CoreError> {
-    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !rotation_deg.is_finite()
+    {
         return Err(CoreError::InvalidGeometry {
             node_id,
-            reason: "coordinates and dimensions must be finite".to_string(),
+            reason: "coordinates, dimensions, and rotation must be finite".to_string(),
         });
     }
     if width < MIN_RECT_SIZE || height < MIN_RECT_SIZE {

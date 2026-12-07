@@ -136,7 +136,7 @@ fn zoom_selection_fits_selected_rect_without_touching_history() {
 #[test]
 fn per_page_camera_state_persists_and_restores_without_document_mutation() {
     let mut doc = Document::new_default("Two Pages");
-    let page1_id = doc.active_page;
+    let page1_id = doc.initial_active_page().unwrap();
     let page2_id = NodeId::new();
     doc.pages.push(page2_id);
     doc.nodes.insert(
@@ -148,6 +148,7 @@ fn per_page_camera_state_persists_and_restores_without_document_mutation() {
             height: 600.0,
             background: RgbaColor::WHITE,
             children: Vec::new(),
+            guides: Vec::new(),
         }),
     );
 
@@ -189,4 +190,72 @@ fn per_page_camera_state_persists_and_restores_without_document_mutation() {
     assert_eq!(view["dirty"], false);
     assert_eq!(view["can_undo"], false);
     assert_eq!(engine.pending_journal_count(), 0);
+}
+
+#[test]
+fn drag_inside_translated_and_rotated_90_frame_updates_local_y_by_minus_10() {
+    let mut engine = VektaWasmEngine::new();
+    engine.resize(1400.0, 900.0, 1.0).unwrap();
+    engine.zoom_100().unwrap();
+
+    let view0: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    let page_id: NodeId = serde_json::from_value(view0["active_page_id"].clone()).unwrap();
+    let frame_id = NodeId::new();
+    let rect_id = NodeId::new();
+
+    let setup = Transaction::new(
+        0,
+        "Create Rotated Frame & Child",
+        vec![
+            EditorCommand::CreateFrame {
+                id: frame_id,
+                parent_id: page_id,
+                name: Some("F90".into()),
+                x: 400.0,
+                y: 300.0,
+                width: 240.0,
+                height: 160.0,
+                rotation_deg: 90.0,
+                fill: Some(RgbaColor::WHITE),
+                clip_content: false,
+            },
+            EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id: frame_id,
+                name: Some("Child".into()),
+                x: 40.0,
+                y: 50.0,
+                width: 60.0,
+                height: 40.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+        ],
+    );
+    engine
+        .apply_transaction_json(&serde_json::to_string(&setup).unwrap())
+        .unwrap();
+
+    let doc: Document = serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    let parent_world = doc.parent_world_transform(rect_id).unwrap();
+    let delta = vekta_core::math::world_delta_to_local(parent_world, 10.0, 0.0).unwrap();
+    let drag_tx = Transaction::new(
+        1,
+        "Drag +10 Page Right",
+        vec![EditorCommand::MoveNodes {
+            node_ids: vec![rect_id],
+            dx: delta.x,
+            dy: delta.y,
+        }],
+    );
+    engine
+        .apply_transaction_json(&serde_json::to_string(&drag_tx).unwrap())
+        .unwrap();
+
+    let doc_after: Document =
+        serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    let Node::Rect(r_after) = doc_after.nodes.get(&rect_id).unwrap() else {
+        panic!("expected child rect");
+    };
+    assert!((r_after.y - 40.0).abs() < 1e-9);
 }

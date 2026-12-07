@@ -61,13 +61,21 @@ impl CpuRenderer {
     pub fn render_rgba(
         &mut self,
         doc: &Document,
+        active_page: NodeId,
         selection: &[NodeId],
         preview: Option<RectPreview>,
         viewport: &Viewport,
     ) -> (u32, u32, Vec<u8>) {
         self.ensure_size(viewport.width_px, viewport.height_px);
         self.ctx.reset();
-        render_document_to_sink(&mut self.ctx, doc, selection, preview, viewport);
+        render_document_to_sink(
+            &mut self.ctx,
+            doc,
+            active_page,
+            selection,
+            preview,
+            viewport,
+        );
         self.ctx.flush();
 
         let mut pixmap = Pixmap::new(self.width, self.height);

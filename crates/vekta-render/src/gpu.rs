@@ -97,6 +97,7 @@ impl GpuRenderer {
     fn build_scene(
         &mut self,
         doc: &Document,
+        active_page: NodeId,
         selection: &[NodeId],
         preview: Option<RectPreview>,
         viewport: &Viewport,
@@ -104,21 +105,30 @@ impl GpuRenderer {
         let w = viewport.width_px.clamp(1, u32::from(u16::MAX)) as u16;
         let h = viewport.height_px.clamp(1, u32::from(u16::MAX)) as u16;
         self.scene.reset_and_resize(w, h);
-        render_document_to_sink(&mut self.scene, doc, selection, preview, viewport);
+        render_document_to_sink(
+            &mut self.scene,
+            doc,
+            active_page,
+            selection,
+            preview,
+            viewport,
+        );
         (w, h)
     }
 
     /// Renders the document directly into `surface_view` (`surface_format`) via `vello_gpu`.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_surface_view(
         &mut self,
         doc: &Document,
+        active_page: NodeId,
         selection: &[NodeId],
         preview: Option<RectPreview>,
         viewport: &Viewport,
         surface_view: &wgpu::TextureView,
         surface_format: wgpu::TextureFormat,
     ) -> Result<(), GpuRenderError> {
-        let (w, h) = self.build_scene(doc, selection, preview, viewport);
+        let (w, h) = self.build_scene(doc, active_page, selection, preview, viewport);
         let _ = self.ensure_pipeline(surface_format, w, h);
         let target = self.pipeline.as_mut().expect("pipeline initialized");
 
@@ -177,11 +187,12 @@ impl GpuRenderer {
     pub fn render_to_rgba_blocking(
         &mut self,
         doc: &Document,
+        active_page: NodeId,
         selection: &[NodeId],
         preview: Option<RectPreview>,
         viewport: &Viewport,
     ) -> Result<(u32, u32, Vec<u8>), GpuRenderError> {
-        let (w_u16, h_u16) = self.build_scene(doc, selection, preview, viewport);
+        let (w_u16, h_u16) = self.build_scene(doc, active_page, selection, preview, viewport);
         let w = u32::from(w_u16);
         let h = u32::from(h_u16);
 

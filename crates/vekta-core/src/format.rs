@@ -10,10 +10,10 @@ use zip::write::SimpleFileOptions;
 
 use crate::command::{InverseAction, Transaction};
 use crate::error::CoreError;
-use crate::model::{CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, TransactionId};
+use crate::model::{CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, NodeId, TransactionId};
 
 /// Current `.vekta` container format version.
-pub const VEKTA_FORMAT_VERSION: u32 = 1;
+pub const VEKTA_FORMAT_VERSION: u32 = 2;
 pub const MIN_SUPPORTED_VEKTA_FORMAT_VERSION: u32 = 1;
 
 pub const MANIFEST_ENTRY_PATH: &str = "manifest.json";
@@ -111,6 +111,35 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Writes a `.vekta` ZIP archive from raw JSON `manifest`/`scene` values and asset payloads.
+/// Useful for constructing legacy `v1` fixture archives in compatibility tests.
+pub fn write_vekta_archive_json<W: Write + Seek>(
+    writer: W,
+    manifest: &serde_json::Value,
+    scene: &serde_json::Value,
+    assets: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), CoreError> {
+    let mut zip = ZipWriter::new(writer);
+    let json_opts =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let asset_opts =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    zip.start_file(MANIFEST_ENTRY_PATH, json_opts)?;
+    zip.write_all(&serde_json::to_vec_pretty(manifest)?)?;
+
+    zip.start_file(SCENE_ENTRY_PATH, json_opts)?;
+    zip.write_all(&serde_json::to_vec_pretty(scene)?)?;
+
+    for (digest, bytes) in assets {
+        zip.start_file(format!("{ASSETS_ENTRY_PREFIX}{digest}"), asset_opts)?;
+        zip.write_all(bytes)?;
+    }
+
+    zip.finish()?;
+    Ok(())
 }
 
 /// Writes a `.vekta` ZIP archive containing `manifest.json`, `scene.json`, and `assets/<sha256>`.
@@ -283,12 +312,33 @@ pub fn migrate_scene_value(
 ) -> Result<Document, CoreError> {
     match format_version {
         1 => {
+            let mut doc: Document = serde_json::from_value(raw_scene)?;
+            if doc.schema_version > CURRENT_DOCUMENT_SCHEMA_VERSION {
+                return Err(CoreError::UnsupportedNewerFormat {
+                    found: doc.schema_version,
+                    max_supported: CURRENT_DOCUMENT_SCHEMA_VERSION,
+                });
+            }
+            if doc.pages.is_empty() {
+                return Err(CoreError::InvalidArchive(
+                    "v1 scene contains no pages".to_string(),
+                ));
+            }
+            doc.schema_version = CURRENT_DOCUMENT_SCHEMA_VERSION;
+            Ok(doc)
+        }
+        2 => {
             let doc: Document = serde_json::from_value(raw_scene)?;
             if doc.schema_version > CURRENT_DOCUMENT_SCHEMA_VERSION {
                 return Err(CoreError::UnsupportedNewerFormat {
                     found: doc.schema_version,
                     max_supported: CURRENT_DOCUMENT_SCHEMA_VERSION,
                 });
+            }
+            if doc.pages.is_empty() {
+                return Err(CoreError::InvalidArchive(
+                    "v2 scene contains no pages".to_string(),
+                ));
             }
             Ok(doc)
         }
@@ -318,6 +368,8 @@ pub struct RecoverySnapshot {
     pub file_path: Option<String>,
     #[serde(default)]
     pub created_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub active_page: Option<NodeId>,
     pub document: Document,
     pub undo_stack: Vec<HistoryEntry>,
     pub redo_stack: Vec<HistoryEntry>,

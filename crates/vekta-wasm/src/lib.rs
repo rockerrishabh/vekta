@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use kurbo::{Point, Rect};
+use kurbo::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
+use vekta_core::math::{transformed_aabb, world_delta_to_local};
 use vekta_core::{
     Document, EditorCommand, EditorSession, Node, NodeId, RecoveryRecord, RecoverySnapshot,
     RgbaColor, Transaction, parse_recovery_journal,
@@ -31,10 +32,9 @@ enum GestureState {
         current_doc: Point,
     },
     DraggingNodes {
-        node_ids: Vec<NodeId>,
         start_doc: Point,
         last_doc: Point,
-        original_positions: Vec<(NodeId, f64, f64)>,
+        original_positions: Vec<(NodeId, f64, f64, Affine)>,
     },
 }
 
@@ -196,7 +196,6 @@ pub struct VektaWasmEngine {
     viewport: Viewport,
     page_cameras: HashMap<NodeId, CameraState>,
     camera_page_id: NodeId,
-    last_doc_active_page: NodeId,
     space_pan: bool,
     tool: ActiveTool,
     default_fill: RgbaColor,
@@ -226,7 +225,7 @@ impl VektaWasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         let session = EditorSession::new_untitled();
-        let active_page = session.document().active_page;
+        let active_page = session.active_page();
         let viewport = Viewport::default();
         let mut page_cameras = HashMap::new();
         page_cameras.insert(active_page, viewport.camera());
@@ -235,7 +234,6 @@ impl VektaWasmEngine {
             viewport,
             page_cameras,
             camera_page_id: active_page,
-            last_doc_active_page: active_page,
             space_pan: false,
             tool: ActiveTool::Select,
             default_fill: RgbaColor::DEFAULT_RECT_FILL,
@@ -324,11 +322,23 @@ impl VektaWasmEngine {
     /// Fits and centers the active page within the canvas CSS bounds.
     pub fn fit_page(&mut self, css_width: f64, css_height: f64) -> Result<(), JsValue> {
         self.sync_page_camera();
-        if let Ok(page) = self.session.document().active_page_node() {
+        if let Ok(page) = self.session.active_page_node() {
             self.viewport
                 .fit_page(page.width, page.height, css_width, css_height);
             self.save_active_camera();
         }
+        self.render()
+    }
+
+    /// Switches the session's active page, saving/restoring per-page camera and selection without
+    /// modifying `Document`, `revision`, `undo_depth`, or `dirty`.
+    pub fn switch_page(&mut self, page_id_str: &str) -> Result<(), JsValue> {
+        let page_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
+        self.session
+            .switch_page(page_id)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.sync_page_camera();
         self.render()
     }
 
@@ -459,21 +469,26 @@ impl VektaWasmEngine {
                 cursor = "crosshair";
             }
             ActiveTool::Select => {
-                if let Some(hit_id) = self
-                    .session
-                    .document()
-                    .hit_test_active_page(doc_pt.x, doc_pt.y)
+                let active_page = self.session.active_page();
+                if let Some(hit_id) =
+                    self.session
+                        .document()
+                        .hit_test_page(active_page, doc_pt.x, doc_pt.y)
                 {
                     if self.session.selection() != [hit_id] {
                         self.session.set_selection(vec![hit_id]);
                         selection_changed = true;
                     }
                     let mut orig = Vec::new();
-                    if let Some(Node::Rect(r)) = self.session.document().nodes.get(&hit_id) {
-                        orig.push((hit_id, r.x, r.y));
+                    if let Some((ox, oy)) = node_local_origin(self.session.document(), hit_id) {
+                        let parent_world = self
+                            .session
+                            .document()
+                            .parent_world_transform(hit_id)
+                            .unwrap_or(Affine::IDENTITY);
+                        orig.push((hit_id, ox, oy, parent_world));
                     }
                     self.gesture = GestureState::DraggingNodes {
-                        node_ids: vec![hit_id],
                         start_doc: doc_pt,
                         last_doc: doc_pt,
                         original_positions: orig,
@@ -550,7 +565,7 @@ impl VektaWasmEngine {
                     )
                 };
 
-                let page_id = self.session.document().active_page;
+                let page_id = self.session.active_page();
                 let tx = Transaction::new(
                     self.session.revision(),
                     "Create Rectangle",
@@ -576,25 +591,38 @@ impl VektaWasmEngine {
                 view_changed = true;
             }
             GestureState::DraggingNodes {
-                node_ids,
                 start_doc,
+                original_positions,
                 ..
             } => {
-                let dx = doc_pt.x - start_doc.x;
-                let dy = doc_pt.y - start_doc.y;
-                if dx.abs() > 0.25 || dy.abs() > 0.25 {
-                    let tx = Transaction::new(
-                        self.session.revision(),
-                        "Move Rectangle",
-                        vec![EditorCommand::MoveNodes { node_ids, dx, dy }],
-                    );
-                    let res = self
-                        .session
-                        .apply_transaction(tx)
-                        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                    self.pending_journal.push_back(res.recovery_record);
-                    committed = true;
-                    view_changed = true;
+                let world_dx = doc_pt.x - start_doc.x;
+                let world_dy = doc_pt.y - start_doc.y;
+                if (world_dx.abs() > 0.25 || world_dy.abs() > 0.25)
+                    && !original_positions.is_empty()
+                {
+                    let mut commands = Vec::with_capacity(original_positions.len());
+                    for &(node_id, _, _, parent_world) in &original_positions {
+                        if let Some(local_delta) =
+                            world_delta_to_local(parent_world, world_dx, world_dy)
+                        {
+                            commands.push(EditorCommand::MoveNodes {
+                                node_ids: vec![node_id],
+                                dx: local_delta.x,
+                                dy: local_delta.y,
+                            });
+                        }
+                    }
+                    if !commands.is_empty() {
+                        let tx =
+                            Transaction::new(self.session.revision(), "Move Selection", commands);
+                        let res = self
+                            .session
+                            .apply_transaction(tx)
+                            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                        self.pending_journal.push_back(res.recovery_record);
+                        committed = true;
+                        view_changed = true;
+                    }
                 }
             }
         }
@@ -754,6 +782,7 @@ impl VektaWasmEngine {
     pub fn render(&mut self) -> Result<(), JsValue> {
         let (render_doc, preview) =
             Self::build_render_inputs(&self.session, &self.gesture, self.default_fill);
+        let active_page = self.session.active_page();
         let selection = self.session.selection();
 
         match &mut self.backend {
@@ -785,6 +814,7 @@ impl VektaWasmEngine {
                 gpu.renderer
                     .render_to_surface_view(
                         render_doc.as_ref(),
+                        active_page,
                         selection,
                         preview,
                         &self.viewport,
@@ -798,6 +828,7 @@ impl VektaWasmEngine {
             RenderBackend::Cpu(ctx) => {
                 let (w, h, rgba) = self.cpu_renderer.render_rgba(
                     render_doc.as_ref(),
+                    active_page,
                     selection,
                     preview,
                     &self.viewport,
@@ -822,32 +853,22 @@ impl VektaWasmEngine {
         }
     }
 
-    /// Switches camera tracking to `page_id`, saving the previous page camera and restoring or
-    /// fitting the target page camera without touching `Document`, revision, or undo history.
+    /// Switches session + camera tracking to `target_page` without mutating `Document`, revision, or undo history.
     pub fn switch_camera_page(&mut self, target_page: NodeId) -> bool {
-        let Some(Node::Page(target_node)) = self.session.document().nodes.get(&target_page) else {
+        let prev_page = self.camera_page_id;
+        if self.session.switch_page(target_page).is_err() {
             return false;
-        };
-        let target_w = target_node.width;
-        let target_h = target_node.height;
-        if target_page == self.camera_page_id {
-            return true;
         }
-        if self
-            .session
-            .document()
-            .nodes
-            .contains_key(&self.camera_page_id)
-        {
-            self.page_cameras
-                .insert(self.camera_page_id, self.viewport.camera());
+        if prev_page != target_page && self.session.document().nodes.contains_key(&prev_page) {
+            self.page_cameras.insert(prev_page, self.viewport.camera());
         }
         self.camera_page_id = target_page;
         if let Some(&saved) = self.page_cameras.get(&target_page) {
             self.viewport.set_camera(saved);
-        } else {
+        } else if let Ok(page) = self.session.active_page_node() {
             let (css_w, css_h) = self.viewport.css_size();
-            self.viewport.fit_page(target_w, target_h, css_w, css_h);
+            self.viewport
+                .fit_page(page.width, page.height, css_w, css_h);
             self.page_cameras
                 .insert(target_page, self.viewport.camera());
         }
@@ -860,20 +881,37 @@ impl VektaWasmEngine {
     }
 
     fn sync_page_camera(&mut self) {
-        let doc_active = self.session.document().active_page;
-        if doc_active == self.last_doc_active_page {
+        let current = self.session.active_page();
+        if current == self.camera_page_id {
             return;
         }
-        self.last_doc_active_page = doc_active;
-        let _ = self.switch_camera_page(doc_active);
+        if self
+            .session
+            .document()
+            .nodes
+            .contains_key(&self.camera_page_id)
+        {
+            self.page_cameras
+                .insert(self.camera_page_id, self.viewport.camera());
+        } else {
+            self.page_cameras.remove(&self.camera_page_id);
+        }
+        self.camera_page_id = current;
+        if let Some(&saved) = self.page_cameras.get(&current) {
+            self.viewport.set_camera(saved);
+        } else if let Ok(page) = self.session.active_page_node() {
+            let (css_w, css_h) = self.viewport.css_size();
+            self.viewport
+                .fit_page(page.width, page.height, css_w, css_h);
+            self.page_cameras.insert(current, self.viewport.camera());
+        }
     }
 
     fn reset_cameras_for_session(&mut self) {
         self.page_cameras.clear();
-        let active = self.session.document().active_page;
+        let active = self.session.active_page();
         self.camera_page_id = active;
-        self.last_doc_active_page = active;
-        if let Ok(page) = self.session.document().active_page_node() {
+        if let Ok(page) = self.session.active_page_node() {
             let (css_w, css_h) = self.viewport.css_size();
             self.viewport
                 .fit_page(page.width, page.height, css_w, css_h);
@@ -883,16 +921,20 @@ impl VektaWasmEngine {
     }
 
     fn selection_bounds_on_active_page(&self) -> Option<Rect> {
-        let page = self.session.document().active_page_node().ok()?;
+        let active_page = self.session.active_page();
+        let doc = self.session.document();
         let mut union: Option<Rect> = None;
         for &id in self.session.selection() {
-            if page.children.contains(&id)
-                && let Some(Node::Rect(rect)) = self.session.document().nodes.get(&id)
+            if doc.parent_page_of(id) == Some(active_page)
+                && let Some(node) = doc.nodes.get(&id)
+                && !matches!(node, Node::Page(_))
+                && let Ok(world) = doc.world_transform(id)
             {
-                let r = rect.to_kurbo_rect();
+                let (w, h) = node.size();
+                let aabb = transformed_aabb(world, w, h);
                 union = Some(match union {
-                    Some(acc) => acc.union(r),
-                    None => r,
+                    Some(acc) => acc.union(aabb),
+                    None => aabb,
                 });
             }
         }
@@ -933,17 +975,48 @@ impl VektaWasmEngine {
                 original_positions,
                 ..
             } => {
-                let dx = last_doc.x - start_doc.x;
-                let dy = last_doc.y - start_doc.y;
+                let world_dx = last_doc.x - start_doc.x;
+                let world_dy = last_doc.y - start_doc.y;
                 let mut preview_doc = session.document().clone();
-                for &(node_id, ox, oy) in original_positions {
-                    if let Some(Node::Rect(rect)) = preview_doc.nodes.get_mut(&node_id) {
-                        rect.x = ox + dx;
-                        rect.y = oy + dy;
+                for &(node_id, ox, oy, parent_world) in original_positions {
+                    if let Some(delta) = world_delta_to_local(parent_world, world_dx, world_dy) {
+                        set_node_local_origin(
+                            &mut preview_doc,
+                            node_id,
+                            ox + delta.x,
+                            oy + delta.y,
+                        );
                     }
                 }
                 (std::borrow::Cow::Owned(preview_doc), None)
             }
         }
+    }
+}
+
+fn node_local_origin(doc: &Document, node_id: NodeId) -> Option<(f64, f64)> {
+    match doc.nodes.get(&node_id)? {
+        Node::Rect(r) => Some((r.x, r.y)),
+        Node::Frame(f) => Some((f.x, f.y)),
+        Node::Group(g) => Some((g.x, g.y)),
+        Node::Page(_) => None,
+    }
+}
+
+fn set_node_local_origin(doc: &mut Document, node_id: NodeId, x: f64, y: f64) {
+    match doc.nodes.get_mut(&node_id) {
+        Some(Node::Rect(r)) => {
+            r.x = x;
+            r.y = y;
+        }
+        Some(Node::Frame(f)) => {
+            f.x = x;
+            f.y = y;
+        }
+        Some(Node::Group(g)) => {
+            g.x = x;
+            g.y = y;
+        }
+        _ => {}
     }
 }
