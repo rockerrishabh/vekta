@@ -30,6 +30,7 @@ export interface InspectorTransformPatch {
 
 interface InspectorPanelProps {
   view: EditorViewState;
+  width?: number;
   commitPendingRef: RefObject<(() => void) | null>;
   onTransformNode: (nodeId: string, patch: InspectorTransformPatch) => void;
   onPreviewTransformNode: (nodeId: string, patch: InspectorTransformPatch) => void;
@@ -62,6 +63,7 @@ function alphaToPercentString(alpha: number): string {
 
 export function InspectorPanel({
   view,
+  width = 256,
   commitPendingRef,
   onTransformNode,
   onPreviewTransformNode,
@@ -91,7 +93,7 @@ export function InspectorPanel({
   }, [selectedNode, view.selection.length]);
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-l border-border bg-card">
+    <aside data-panel="inspector" style={{ width }} className="flex shrink-0 flex-col bg-card">
       <div className="flex h-8 shrink-0 items-center border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
         Inspector
       </div>

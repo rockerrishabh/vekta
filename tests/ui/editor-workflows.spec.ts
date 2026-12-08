@@ -421,4 +421,113 @@ test.describe("Vekta Studio core UI workflows", () => {
       })
       .toBe(true);
   });
+
+  test("resizable Layers and Inspector panels persist locally, preserve >=320px canvas, double-click reset, keep undo untouched, and keep canvas coordinates under pointer", async ({
+    editorPage: page,
+  }) => {
+    const layersPanel = page.locator('[data-panel="layers"]');
+    const inspectorPanel = page.locator('[data-panel="inspector"]');
+    const canvasPanel = page.locator('[data-panel="canvas"]');
+    const layersHandle = page.getByRole("separator", { name: "Resize Layers panel" });
+    const inspectorHandle = page.getByRole("separator", { name: "Resize Inspector panel" });
+
+    // Defaults: Layers 224px, Inspector 256px.
+    await expect
+      .poll(async () => Math.round((await layersPanel.boundingBox())?.width ?? 0))
+      .toBe(224);
+    await expect
+      .poll(async () => Math.round((await inspectorPanel.boundingBox())?.width ?? 0))
+      .toBe(256);
+
+    // Drag Layers divider +100px -> 324px, drag Inspector divider -90px left -> 346px.
+    const lBox = await layersHandle.boundingBox();
+    expect(lBox).not.toBeNull();
+    const lx = (lBox?.x ?? 0) + (lBox?.width ?? 1) * 0.5;
+    const ly = (lBox?.y ?? 0) + (lBox?.height ?? 100) * 0.5;
+    await page.mouse.move(lx, ly);
+    await page.mouse.down();
+    await page.mouse.move(lx + 100, ly, { steps: 5 });
+    await page.mouse.up();
+
+    const iBox = await inspectorHandle.boundingBox();
+    expect(iBox).not.toBeNull();
+    const ix = (iBox?.x ?? 0) + (iBox?.width ?? 1) * 0.5;
+    const iy = (iBox?.y ?? 0) + (iBox?.height ?? 100) * 0.5;
+    await page.mouse.move(ix, iy);
+    await page.mouse.down();
+    await page.mouse.move(ix - 90, iy, { steps: 5 });
+    await page.mouse.up();
+
+    await expect
+      .poll(async () => Math.round((await layersPanel.boundingBox())?.width ?? 0))
+      .toBe(324);
+    await expect
+      .poll(async () => Math.round((await inspectorPanel.boundingBox())?.width ?? 0))
+      .toBe(346);
+
+    // Resizing sidebars must leave document undo history and revision untouched.
+    await expect(page.getByRole("button", { name: "Undo" })).toBeDisabled();
+    expect(await getRevisionNumber(page)).toBe(0);
+
+    // After resizing both panels, dragging a rectangle at the same zoom stays accurately under the pointer.
+    const drawn = await drawRectangle(page, {
+      xFrac: 0.3,
+      yFrac: 0.3,
+      wFrac: 0.35,
+      hFrac: 0.3,
+    });
+    const drawnPixel = await sampleCanvasPixelAtClient(page, drawn.centerX, drawn.centerY);
+    expect(Math.abs(drawnPixel[0] - 59)).toBeLessThanOrEqual(8);
+    expect(Math.abs(drawnPixel[1] - 130)).toBeLessThanOrEqual(8);
+    expect(Math.abs(drawnPixel[2] - 246)).toBeLessThanOrEqual(8);
+
+    // Clicking the drawn rectangle's center selects it cleanly.
+    const cBox = await getCanvasBox(page);
+    await page.mouse.click(cBox.x + 12, cBox.y + 12);
+    await expect(page.getByLabel("Page name")).toBeVisible();
+    await page.mouse.click(drawn.centerX, drawn.centerY);
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+
+    // Local persistence survives page reload.
+    await page.reload();
+    await expect(page.getByRole("button", { name: /vello_cpu/ })).toBeVisible({ timeout: 20_000 });
+    await expect
+      .poll(async () => Math.round((await layersPanel.boundingBox())?.width ?? 0))
+      .toBe(324);
+    await expect
+      .poll(async () => Math.round((await inspectorPanel.boundingBox())?.width ?? 0))
+      .toBe(346);
+
+    // Narrowing the window temporarily squeezes panels while keeping >= 320px canvas,
+    // and widening back restores the preferred saved widths.
+    await page.setViewportSize({ width: 820, height: 800 });
+    await expect
+      .poll(async () => Math.round((await canvasPanel.boundingBox())?.width ?? 0))
+      .toBeGreaterThanOrEqual(320);
+    expect(Math.round((await layersPanel.boundingBox())?.width ?? 0)).toBeLessThan(324);
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect
+      .poll(async () => Math.round((await layersPanel.boundingBox())?.width ?? 0))
+      .toBe(324);
+    await expect
+      .poll(async () => Math.round((await inspectorPanel.boundingBox())?.width ?? 0))
+      .toBe(346);
+
+    // Double-clicking each divider resets only that panel back to default (224px / 256px).
+    await layersHandle.dblclick();
+    await expect
+      .poll(async () => Math.round((await layersPanel.boundingBox())?.width ?? 0))
+      .toBe(224);
+    await expect
+      .poll(async () => Math.round((await inspectorPanel.boundingBox())?.width ?? 0))
+      .toBe(346);
+
+    await inspectorHandle.dblclick();
+    await expect
+      .poll(async () => Math.round((await inspectorPanel.boundingBox())?.width ?? 0))
+      .toBe(256);
+    await expect(page.getByRole("button", { name: "Undo" })).toBeDisabled();
+    expect(await getRevisionNumber(page)).toBe(0);
+  });
 });
