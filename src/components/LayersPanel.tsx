@@ -9,7 +9,7 @@ import {
   Lock,
   Unlock,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import type { LayerItemView } from "@/generated/editor-view";
 import { rgbaToHex } from "@/lib/color";
@@ -66,6 +66,7 @@ export function LayersPanel({
   const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState<string>("");
   const [draggedIds, setDraggedIds] = useState<string[]>([]);
+  const draggedIdsRef = useRef<string[]>([]);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
 
   const layersById = useMemo(() => {
@@ -127,8 +128,9 @@ export function LayersPanel({
   };
 
   const handleDropOnTarget = (target: LayerItemView, hint: DropHint) => {
-    if (draggedIds.length === 0) return;
-    const draggedSet = new Set(draggedIds);
+    const activeIds = draggedIdsRef.current.length > 0 ? draggedIdsRef.current : draggedIds;
+    if (activeIds.length === 0) return;
+    const draggedSet = new Set(activeIds);
     const destParentId = hint.position === "inside" ? target.id : target.parent_id;
 
     if (isAncestorOrSelf(layersById, draggedSet, destParentId)) {
@@ -137,7 +139,7 @@ export function LayersPanel({
 
     if (hint.position === "inside") {
       // Drop inside container at top layer position (end of children list)
-      onReparent(draggedIds, destParentId, null);
+      onReparent(activeIds, destParentId, null);
       setCollapsedIds((prev) => {
         if (!prev.has(destParentId)) return prev;
         const next = new Set(prev);
@@ -149,12 +151,12 @@ export function LayersPanel({
 
     const rawSlot =
       hint.position === "before" ? target.index_in_parent + 1 : target.index_in_parent;
-    const movedBeforeSlot = draggedIds.filter((id) => {
+    const movedBeforeSlot = activeIds.filter((id) => {
       const item = layersById.get(id);
       return item && item.parent_id === destParentId && item.index_in_parent < rawSlot;
     }).length;
     const finalIndex = Math.max(0, rawSlot - movedBeforeSlot);
-    onReparent(draggedIds, destParentId, finalIndex);
+    onReparent(activeIds, destParentId, finalIndex);
   };
 
   const scopeLayer = layersById.get(editingScopeId);
@@ -172,14 +174,18 @@ export function LayersPanel({
       <div
         className="flex-1 overflow-y-auto p-1.5"
         onDragOver={(e) => {
-          if (draggedIds.length > 0 && e.target === e.currentTarget) {
+          const activeIds = draggedIdsRef.current.length > 0 ? draggedIdsRef.current : draggedIds;
+          if (activeIds.length > 0 && e.target === e.currentTarget) {
             e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
           }
         }}
         onDrop={(e) => {
-          if (draggedIds.length > 0 && e.target === e.currentTarget) {
+          const activeIds = draggedIdsRef.current.length > 0 ? draggedIdsRef.current : draggedIds;
+          if (activeIds.length > 0 && e.target === e.currentTarget) {
             e.preventDefault();
-            onReparent(draggedIds, activePageId, 0);
+            onReparent(activeIds, activePageId, 0);
+            draggedIdsRef.current = [];
             setDraggedIds([]);
             setDropHint(null);
           }
@@ -211,16 +217,23 @@ export function LayersPanel({
               return (
                 <div
                   key={layer.id}
+                  data-layer-id={layer.id}
+                  data-layer-name={layer.name}
                   draggable={!isEditing && !layer.effectively_locked}
                   onDragStart={(e) => {
                     const moving = selection.includes(layer.id) ? selection : [layer.id];
+                    draggedIdsRef.current = moving;
                     setDraggedIds(moving);
                     e.dataTransfer.effectAllowed = "move";
                     e.dataTransfer.setData("text/vekta-layer", layer.id);
+                    e.dataTransfer.setData("text/plain", layer.id);
                   }}
                   onDragOver={(e) => {
-                    if (draggedIds.length === 0) return;
+                    const activeIds =
+                      draggedIdsRef.current.length > 0 ? draggedIdsRef.current : draggedIds;
+                    if (activeIds.length === 0) return;
                     e.preventDefault();
+                    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
                     const hint = computeDropTarget(
                       layer,
                       e.clientY,
@@ -242,10 +255,12 @@ export function LayersPanel({
                       e.currentTarget.getBoundingClientRect(),
                     );
                     handleDropOnTarget(layer, hint);
+                    draggedIdsRef.current = [];
                     setDraggedIds([]);
                     setDropHint(null);
                   }}
                   onDragEnd={() => {
+                    draggedIdsRef.current = [];
                     setDraggedIds([]);
                     setDropHint(null);
                   }}

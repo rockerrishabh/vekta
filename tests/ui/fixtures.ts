@@ -60,6 +60,31 @@ export async function drawRectangle(page: Page, region: CanvasRegion) {
   };
 }
 
+export async function drawFrame(page: Page, region: CanvasRegion) {
+  const box = await getCanvasBox(page);
+  const startX = box.x + box.width * region.xFrac;
+  const startY = box.y + box.height * region.yFrac;
+  const endX = startX + box.width * region.wFrac;
+  const endY = startY + box.height * region.hFrac;
+
+  await page.getByRole("button", { name: "Frame Tool" }).click();
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(endX, endY, { steps: 6 });
+  await page.mouse.up();
+
+  return {
+    centerX: (startX + endX) * 0.5,
+    centerY: (startY + endY) * 0.5,
+  };
+}
+
+export async function getLayerOrder(page: Page): Promise<string[]> {
+  return page
+    .locator("[data-layer-name]")
+    .evaluateAll((els) => els.map((el) => el.getAttribute("data-layer-name") ?? ""));
+}
+
 export async function getRevisionNumber(page: Page): Promise<number> {
   const text = await page
     .locator("header")

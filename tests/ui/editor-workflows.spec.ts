@@ -1,10 +1,12 @@
 import {
   countCanvasColorPixels,
+  drawFrame,
   drawRectangle,
   expect,
   getCanvasBox,
   getCanvasCursorStyle,
   getCanvasDataUrl,
+  getLayerOrder,
   getRevisionNumber,
   sampleCanvasPixelAtClient,
   test,
@@ -251,5 +253,172 @@ test.describe("Vekta Studio core UI workflows", () => {
     expect(Math.abs(p2After[0] - 34)).toBeLessThanOrEqual(8);
     expect(Math.abs(p2After[1] - 197)).toBeLessThanOrEqual(8);
     expect(Math.abs(p2After[2] - 94)).toBeLessThanOrEqual(8);
+  });
+
+  test("selected rectangle behind overlapping frame drags on drag and selects frame on in-place click", async ({
+    editorPage: page,
+  }) => {
+    const rectCenter = await drawRectangle(page, {
+      xFrac: 0.38,
+      yFrac: 0.36,
+      wFrac: 0.16,
+      hFrac: 0.18,
+    });
+    const rectInitialX = await page.getByLabel("X", { exact: true }).inputValue();
+    const rectInitialY = await page.getByLabel("Y", { exact: true }).inputValue();
+
+    // Draw overlapping translucent Frame 1 directly above Rectangle 1.
+    await drawFrame(page, {
+      xFrac: 0.32,
+      yFrac: 0.3,
+      wFrac: 0.28,
+      hFrac: 0.3,
+    });
+    const fillHex = page.getByLabel("Fill hex");
+    await fillHex.click();
+    await fillHex.fill("#E4E4E7");
+    await fillHex.press("Enter");
+    const alphaInput = page.getByLabel("Fill opacity percent");
+    await alphaInput.click();
+    await alphaInput.fill("40");
+    await alphaInput.press("Enter");
+
+    const frameInitialX = await page.getByLabel("X", { exact: true }).inputValue();
+    const frameInitialY = await page.getByLabel("Y", { exact: true }).inputValue();
+
+    // 1. Select Rectangle 1 via Layers, click in place at overlap center -> selects topmost Frame 1.
+    const rectLayerBtn = page.getByRole("button", { name: "Rectangle 1", exact: true });
+    await rectLayerBtn.click();
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+
+    await page.mouse.move(rectCenter.centerX, rectCenter.centerY);
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(page.getByLabel("Layer name")).toHaveValue("Frame 1");
+
+    // 2. Re-select Rectangle 1 via Layers and drag from the SAME overlap point -> moves Rectangle 1 cleanly.
+    await rectLayerBtn.click();
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+
+    await page.mouse.move(rectCenter.centerX, rectCenter.centerY);
+    await page.mouse.down();
+    await page.mouse.move(rectCenter.centerX + 48, rectCenter.centerY + 32, { steps: 6 });
+    await page.mouse.up();
+
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+    expect(
+      Number.parseFloat(await page.getByLabel("X", { exact: true }).inputValue()),
+    ).toBeGreaterThan(Number.parseFloat(rectInitialX));
+    expect(
+      Number.parseFloat(await page.getByLabel("Y", { exact: true }).inputValue()),
+    ).toBeGreaterThan(Number.parseFloat(rectInitialY));
+
+    // Frame 1 stayed completely stationary.
+    await page.getByRole("button", { name: "Frame 1", exact: true }).click();
+    await expect(page.getByLabel("X", { exact: true })).toHaveValue(frameInitialX);
+    await expect(page.getByLabel("Y", { exact: true })).toHaveValue(frameInitialY);
+
+    // One Undo restores Rectangle 1 to its original coordinates.
+    await page.getByRole("button", { name: "Undo" }).click();
+    await rectLayerBtn.click();
+    await expect(page.getByLabel("X", { exact: true })).toHaveValue(rectInitialX);
+    await expect(page.getByLabel("Y", { exact: true })).toHaveValue(rectInitialY);
+  });
+
+  test("dragging layers reorders stacking order, supports undo/redo, and keeps dropped-in-frame coordinates in place", async ({
+    editorPage: page,
+  }) => {
+    const rectCenter = await drawRectangle(page, {
+      xFrac: 0.38,
+      yFrac: 0.36,
+      wFrac: 0.16,
+      hFrac: 0.18,
+    });
+    await drawFrame(page, {
+      xFrac: 0.32,
+      yFrac: 0.3,
+      wFrac: 0.28,
+      hFrac: 0.3,
+    });
+    const fillHex = page.getByLabel("Fill hex");
+    await fillHex.click();
+    await fillHex.fill("#E4E4E7");
+    await fillHex.press("Enter");
+    const alphaInput = page.getByLabel("Fill opacity percent");
+    await alphaInput.click();
+    await alphaInput.fill("40");
+    await alphaInput.press("Enter");
+
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Frame 1", "Rectangle 1"]);
+
+    // While Frame 1 is in front, Rectangle 1 center pixel is blended (not pure #3B82F6).
+    const blendedPixel = await sampleCanvasPixelAtClient(
+      page,
+      rectCenter.centerX,
+      rectCenter.centerY,
+    );
+    expect(blendedPixel[0]).toBeGreaterThan(100);
+
+    // Drag Rectangle 1 above Frame 1 (top 15% of Frame 1 row).
+    const rectRow = page.locator('[data-layer-name="Rectangle 1"]');
+    const frameRow = page.locator('[data-layer-name="Frame 1"]');
+    const frameBox = await frameRow.boundingBox();
+    expect(frameBox).not.toBeNull();
+    await rectRow.dragTo(frameRow, {
+      targetPosition: { x: Math.round((frameBox?.width ?? 100) * 0.5), y: 2 },
+    });
+
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Rectangle 1", "Frame 1"]);
+    await expect
+      .poll(async () => {
+        const px = await sampleCanvasPixelAtClient(page, rectCenter.centerX, rectCenter.centerY);
+        return (
+          Math.abs(px[0] - 59) <= 8 && Math.abs(px[1] - 130) <= 8 && Math.abs(px[2] - 246) <= 8
+        );
+      })
+      .toBe(true);
+
+    // Clicking the overlap now selects Rectangle 1 because it sits in front.
+    const box = await getCanvasBox(page);
+    await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.2);
+    await page.mouse.click(rectCenter.centerX, rectCenter.centerY);
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+
+    // One Undo restores Frame 1 on top; Redo reapplies Rectangle 1 on top.
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Frame 1", "Rectangle 1"]);
+    const undonePixel = await sampleCanvasPixelAtClient(
+      page,
+      rectCenter.centerX,
+      rectCenter.centerY,
+    );
+    expect(undonePixel[0]).toBeGreaterThan(100);
+
+    await page.getByRole("button", { name: "Redo" }).click();
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Rectangle 1", "Frame 1"]);
+
+    // Undo back behind Frame 1, then drop Rectangle 1 INSIDE Frame 1 (middle 50% of Frame 1 row).
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Frame 1", "Rectangle 1"]);
+
+    const frameBox2 = await frameRow.boundingBox();
+    expect(frameBox2).not.toBeNull();
+    await rectRow.dragTo(frameRow, {
+      targetPosition: {
+        x: Math.round((frameBox2?.width ?? 100) * 0.5),
+        y: Math.round((frameBox2?.height ?? 24) * 0.5),
+      },
+    });
+
+    await expect(page.getByRole("button", { name: "Collapse Frame 1" })).toBeVisible();
+    // Rectangle 1 stays visually in place on the page inside Frame 1 (same blue center pixel!).
+    await expect
+      .poll(async () => {
+        const px = await sampleCanvasPixelAtClient(page, rectCenter.centerX, rectCenter.centerY);
+        return (
+          Math.abs(px[0] - 59) <= 8 && Math.abs(px[1] - 130) <= 8 && Math.abs(px[2] - 246) <= 8
+        );
+      })
+      .toBe(true);
   });
 });
