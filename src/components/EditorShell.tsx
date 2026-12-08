@@ -24,6 +24,7 @@ import {
 import { InspectorPanel, type InspectorTransformPatch } from "@/components/InspectorPanel";
 import { LayersPanel } from "@/components/LayersPanel";
 import { PageBar } from "@/components/PageBar";
+import { PanelResizeHandle } from "@/components/PanelResizeHandle";
 import { VektaMark } from "@/components/VektaMark";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +38,19 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { EditorCommand, Transaction } from "@/generated/editor-command";
 import type { EditorViewState } from "@/generated/editor-view";
+import {
+  DEFAULT_INSPECTOR_WIDTH,
+  DEFAULT_LAYERS_WIDTH,
+  INSPECTOR_WIDTH_STORAGE_KEY,
+  LAYERS_WIDTH_STORAGE_KEY,
+  MAX_INSPECTOR_WIDTH,
+  MAX_LAYERS_WIDTH,
+  MIN_INSPECTOR_WIDTH,
+  MIN_LAYERS_WIDTH,
+  readStoredPanelWidth,
+  resolvePanelWidths,
+  writeStoredPanelWidth,
+} from "@/lib/panel-layout";
 import {
   armCloseGuardNative,
   confirmCloseWindowNative,
@@ -87,6 +101,26 @@ export function EditorShell() {
   const [pendingRecovery, setPendingRecovery] = useState<PendingRecoveryPayload | null>(null);
   const [spacePressed, setSpacePressed] = useState<boolean>(false);
   const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(false);
+  const [preferredLayersWidth, setPreferredLayersWidth] = useState<number>(() =>
+    readStoredPanelWidth(
+      LAYERS_WIDTH_STORAGE_KEY,
+      DEFAULT_LAYERS_WIDTH,
+      MIN_LAYERS_WIDTH,
+      MAX_LAYERS_WIDTH,
+    ),
+  );
+  const [preferredInspectorWidth, setPreferredInspectorWidth] = useState<number>(() =>
+    readStoredPanelWidth(
+      INSPECTOR_WIDTH_STORAGE_KEY,
+      DEFAULT_INSPECTOR_WIDTH,
+      MIN_INSPECTOR_WIDTH,
+      MAX_INSPECTOR_WIDTH,
+    ),
+  );
+  const [workspaceEl, setWorkspaceEl] = useState<HTMLDivElement | null>(null);
+  const [workspaceWidth, setWorkspaceWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
 
   const recoveryQueueRunningRef = useRef(false);
   const recoveryFlushNeededRef = useRef(false);
@@ -114,6 +148,35 @@ export function EditorShell() {
   useEffect(() => {
     autosaveEnabledRef.current = autosaveEnabled;
   }, [autosaveEnabled]);
+
+  useEffect(() => {
+    if (!workspaceEl) return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      setWorkspaceWidth(entry.contentRect.width);
+    });
+    observer.observe(workspaceEl);
+    return () => observer.disconnect();
+  }, [workspaceEl]);
+
+  const { layersWidth, inspectorWidth, maxLayersForDrag, maxInspectorForDrag } = resolvePanelWidths(
+    {
+      preferredLayers: preferredLayersWidth,
+      preferredInspector: preferredInspectorWidth,
+      workspaceWidth,
+    },
+  );
+
+  const updateLayersWidth = useCallback((nextWidth: number) => {
+    setPreferredLayersWidth(nextWidth);
+    writeStoredPanelWidth(LAYERS_WIDTH_STORAGE_KEY, nextWidth);
+  }, []);
+
+  const updateInspectorWidth = useCallback((nextWidth: number) => {
+    setPreferredInspectorWidth(nextWidth);
+    writeStoredPanelWidth(INSPECTOR_WIDTH_STORAGE_KEY, nextWidth);
+  }, []);
 
   const cancelPendingAutosave = useCallback(() => {
     if (autosaveTimerRef.current !== null) {
@@ -1070,7 +1133,7 @@ export function EditorShell() {
         )}
 
         {/* Main Studio Workspace */}
-        <div className="flex min-h-0 flex-1">
+        <div ref={setWorkspaceEl} className="flex min-h-0 flex-1">
           {/* Minimal M01 Tool Strip */}
           <aside className="flex w-11 shrink-0 flex-col items-center gap-1.5 border-r border-border bg-card py-2">
             <Tooltip>
@@ -1117,7 +1180,11 @@ export function EditorShell() {
           </aside>
 
           {/* Left Structure & Layers Sidebar */}
-          <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-card">
+          <aside
+            data-panel="layers"
+            style={{ width: layersWidth }}
+            className="flex shrink-0 flex-col bg-card"
+          >
             <PageBar
               pages={view.pages}
               activePageId={view.active_page_id}
@@ -1201,8 +1268,19 @@ export function EditorShell() {
             />
           </aside>
 
+          <PanelResizeHandle
+            side="layers"
+            label="Resize Layers panel"
+            currentWidth={layersWidth}
+            minWidth={MIN_LAYERS_WIDTH}
+            maxWidth={maxLayersForDrag}
+            defaultWidth={DEFAULT_LAYERS_WIDTH}
+            onWidthChange={updateLayersWidth}
+            onResetWidth={() => updateLayersWidth(DEFAULT_LAYERS_WIDTH)}
+          />
+
           {/* Center Interactive WASM Canvas */}
-          <main className="relative min-w-0 flex-1">
+          <main data-panel="canvas" className="relative min-w-0 flex-1">
             <EditorCanvas
               engine={engine}
               preference={renderPref}
@@ -1224,8 +1302,20 @@ export function EditorShell() {
           </main>
 
           {/* Right Inspector Panel */}
+          <PanelResizeHandle
+            side="inspector"
+            label="Resize Inspector panel"
+            currentWidth={inspectorWidth}
+            minWidth={MIN_INSPECTOR_WIDTH}
+            maxWidth={maxInspectorForDrag}
+            defaultWidth={DEFAULT_INSPECTOR_WIDTH}
+            onWidthChange={updateInspectorWidth}
+            onResetWidth={() => updateInspectorWidth(DEFAULT_INSPECTOR_WIDTH)}
+          />
+
           <InspectorPanel
             view={view}
+            width={inspectorWidth}
             commitPendingRef={commitInspectorRef}
             onTransformNode={handleInspectorTransform}
             onPreviewTransformNode={handlePreviewInspectorTransform}
