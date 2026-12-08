@@ -651,6 +651,20 @@ impl VektaWasmEngine {
                             .hit_test_scope(scope_id, doc_pt.x, doc_pt.y)
                     };
 
+                    let selected_roots = movable_selected_roots(
+                        self.session.document(),
+                        active_page,
+                        self.session.selection(),
+                    );
+                    let hit_selected_root = !ctrl
+                        && !shift
+                        && click_count == 1
+                        && selected_roots.iter().any(|&rid| {
+                            self.session
+                                .document()
+                                .is_point_inside_visible_node(rid, doc_pt.x, doc_pt.y)
+                        });
+
                     if !ctrl
                         && !shift
                         && click_count >= 2
@@ -672,6 +686,42 @@ impl VektaWasmEngine {
                         selection_changed = true;
                         self.gesture = GestureState::Idle;
                         cursor = "default";
+                    } else if hit_selected_root {
+                        // Pressing inside an already-selected movable layer (even behind an overlapping
+                        // Frame) keeps it selected for dragging; if released without dragging (< 1.5 screen px),
+                        // `pending_narrow` switches selection to the topmost eligible layer at that point.
+                        let pending_narrow = hit_opt
+                            .filter(|top_id| self.session.selection() != [*top_id].as_slice());
+                        let mut orig = Vec::with_capacity(selected_roots.len());
+                        for &rid in &selected_roots {
+                            if let Some((ox, oy)) = node_local_origin(self.session.document(), rid)
+                            {
+                                let parent_world = self
+                                    .session
+                                    .document()
+                                    .parent_world_transform(rid)
+                                    .unwrap_or(Affine::IDENTITY);
+                                orig.push((rid, ox, oy, parent_world));
+                            }
+                        }
+                        if let Some(start_aabb) = self.roots_world_aabb(&selected_roots)
+                            && !orig.is_empty()
+                        {
+                            self.gesture = GestureState::DraggingNodes {
+                                start_doc: doc_pt,
+                                current_doc: doc_pt,
+                                has_dragged: false,
+                                ctrl_bypass: ctrl,
+                                pending_narrow,
+                                start_aabb,
+                                original_positions: orig,
+                                snap_lines: Vec::new(),
+                            };
+                            cursor = "move";
+                        } else {
+                            self.gesture = GestureState::Idle;
+                            cursor = "default";
+                        }
                     } else if let Some(hit_id) = hit_opt {
                         let mut drag_allowed = true;
                         if shift {

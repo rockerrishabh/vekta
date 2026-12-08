@@ -483,3 +483,150 @@ fn ctrl_click_deepest_marquee_and_ruler_guide_interactions() {
         serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
     assert!(doc_after_del.page_node(page_id).unwrap().guides.is_empty());
 }
+
+#[test]
+fn selected_rectangle_behind_overlapping_frame_drags_on_drag_and_selects_frame_on_click() {
+    let mut engine = VektaWasmEngine::new();
+    engine.resize(1200.0, 800.0, 1.0).unwrap();
+    engine.zoom_100().unwrap();
+
+    let view0: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    let page_id: NodeId = serde_json::from_value(view0["active_page_id"].clone()).unwrap();
+    let rect_id = NodeId::new();
+    let frame_id = NodeId::new();
+
+    let setup = Transaction::new(
+        0,
+        "Create Overlapping Rect And Frame",
+        vec![
+            EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: Some("Rectangle 1".into()),
+                x: 120.0,
+                y: 120.0,
+                width: 120.0,
+                height: 80.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::CreateFrame {
+                id: frame_id,
+                parent_id: page_id,
+                name: Some("Frame 1".into()),
+                x: 80.0,
+                y: 80.0,
+                width: 240.0,
+                height: 180.0,
+                rotation_deg: 0.0,
+                fill: Some(RgbaColor::rgba(228, 228, 231, 102)),
+                clip_content: false,
+            },
+        ],
+    );
+    engine
+        .apply_transaction_json(&serde_json::to_string(&setup).unwrap())
+        .unwrap();
+
+    // 1. Select Rectangle 1 via Layers, press at overlap center, and release in place -> selects Frame 1
+    engine.select_node(Some(rect_id.to_string())).unwrap();
+    let (ov_x, ov_y) = doc_to_css(&engine, Point::new(180.0, 160.0));
+    engine
+        .pointer_down_ex(ov_x, ov_y, 0, false, false, false, 1)
+        .unwrap();
+    engine
+        .pointer_up_ex(ov_x + 0.5, ov_y + 0.5, false, false, false)
+        .unwrap();
+
+    let v_after_click: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    assert_eq!(
+        v_after_click["selection"],
+        serde_json::json!([frame_id.to_string()])
+    );
+    let doc_after_click: Document =
+        serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    assert!((doc_after_click.node_pose(rect_id).unwrap().x - 120.0).abs() < 1e-9);
+
+    // 2. Re-select Rectangle 1 and drag from the EXACT same overlap point -> moves Rectangle 1 cleanly
+    engine.select_node(Some(rect_id.to_string())).unwrap();
+    engine
+        .pointer_down_ex(ov_x, ov_y, 0, false, false, false, 1)
+        .unwrap();
+    engine
+        .pointer_move_ex(ov_x + 30.0, ov_y + 20.0, false, true, false)
+        .unwrap();
+    let drag_up: serde_json::Value = serde_json::from_str(
+        &engine
+            .pointer_up_ex(ov_x + 30.0, ov_y + 20.0, false, true, false)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(drag_up["committed"], true);
+
+    let v_after_drag: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    assert_eq!(
+        v_after_drag["selection"],
+        serde_json::json!([rect_id.to_string()])
+    );
+    let doc_after_drag: Document =
+        serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    assert!((doc_after_drag.node_pose(rect_id).unwrap().x - 150.0).abs() < 1e-6);
+    assert!((doc_after_drag.node_pose(rect_id).unwrap().y - 140.0).abs() < 1e-6);
+    assert!((doc_after_drag.node_pose(frame_id).unwrap().x - 80.0).abs() < 1e-9);
+
+    // One undo restores Rectangle 1 back to (120, 120)
+    engine.undo().unwrap();
+    let doc_undo: Document = serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    assert!((doc_undo.node_pose(rect_id).unwrap().x - 120.0).abs() < 1e-9);
+
+    // 3. Threshold is screen-pixel invariant across zooms:
+    // At 50% zoom, 2.0 doc units == 1.0 screen px (< 1.5) -> click selects Frame 1
+    engine.zoom_step(-1).unwrap();
+    engine.zoom_step(-1).unwrap();
+    engine.select_node(Some(rect_id.to_string())).unwrap();
+    let cam50: serde_json::Value =
+        serde_json::from_str(&engine.camera_state_json().unwrap()).unwrap();
+    let zoom50 = cam50["zoom"].as_f64().unwrap();
+    let (ov50_x, ov50_y) = doc_to_css(&engine, Point::new(180.0, 160.0));
+    engine
+        .pointer_down_ex(ov50_x, ov50_y, 0, false, false, false, 1)
+        .unwrap();
+    engine
+        .pointer_up_ex(ov50_x + 1.0, ov50_y, false, false, false)
+        .unwrap();
+    let v_zoom50: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    assert!(zoom50 < 1.0);
+    assert_eq!(
+        v_zoom50["selection"],
+        serde_json::json!([frame_id.to_string()])
+    );
+
+    // At 200% zoom, 2.0 screen px (1.0 doc unit >= 1.5 screen px) -> drags Rectangle 1
+    engine.zoom_100().unwrap();
+    engine.zoom_step(1).unwrap();
+    engine.zoom_step(1).unwrap();
+    engine.select_node(Some(rect_id.to_string())).unwrap();
+    let cam200: serde_json::Value =
+        serde_json::from_str(&engine.camera_state_json().unwrap()).unwrap();
+    let zoom200 = cam200["zoom"].as_f64().unwrap();
+    let (ov200_x, ov200_y) = doc_to_css(&engine, Point::new(180.0, 160.0));
+    engine
+        .pointer_down_ex(ov200_x, ov200_y, 0, false, false, false, 1)
+        .unwrap();
+    engine
+        .pointer_move_ex(ov200_x + 2.0, ov200_y, false, true, false)
+        .unwrap();
+    engine
+        .pointer_up_ex(ov200_x + 2.0, ov200_y, false, true, false)
+        .unwrap();
+    let v_zoom200: serde_json::Value =
+        serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
+    assert!(zoom200 > 1.0);
+    assert_eq!(
+        v_zoom200["selection"],
+        serde_json::json!([rect_id.to_string()])
+    );
+}
