@@ -5,6 +5,16 @@ All notable changes to Vekta will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.4] - 2026-12-08
+
+### Fixes & Improvements
+
+- **Selected-Behind-Frame Drag vs. Topmost Overlap Click ([lib.rs](crates/vekta-wasm/src/lib.rs))**: Pressing inside an already-selected movable layer (even behind an overlapping translucent `Frame`) keeps it selected for dragging past a zoom-invariant `1.5` screen-pixel threshold, while clicking and releasing in place cleanly selects the topmost eligible layer via `pending_narrow`.
+- **Windows WebView2 Layer Drag-and-Drop ([tauri.conf.json](src-tauri/tauri.conf.json), [LayersPanel.tsx](src/components/LayersPanel.tsx))**: Disabled Tauri's native window `dragDropEnabled` interception so HTML5 layer drag-and-drop works identically in WebView2 and Chromium for reordering stacking order and reparenting into frames/groups (preserving world coordinates, undo/redo, and `.vekta` persistence).
+- **Resizable Layers & Inspector Panels ([panel-layout.ts](src/lib/panel-layout.ts), [PanelResizeHandle.tsx](src/components/PanelResizeHandle.tsx), [EditorShell.tsx](src/components/EditorShell.tsx), [InspectorPanel.tsx](src/components/InspectorPanel.tsx))**:
+  - Draggable vertical dividers on both sidebars (Layers `180–420px`, default `224px`; Inspector `220–460px`, default `256px`) with `>=320px` reserved center canvas width, temporary window squeeze/restore without altering saved preferences, double-click per-panel reset, `role="separator"` keyboard control, and `localStorage` persistence with zero document dirty/undo impact.
+- **Playwright Coverage & Windows CI Caching**: Added Playwright Chromium tests covering behind-frame drag vs. overlap click, layer drag reordering/reparenting, and panel resizing (`7` UI tests total), plus Windows Defender path exclusions, `line-tables-only` dev debuginfo, and isolated `main` NSIS caching in CI/release workflows.
+
 ## [0.2.0-alpha.3] - 2026-12-08
 
 ### Fixes & Improvements
