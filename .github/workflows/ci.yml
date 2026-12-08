@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
   verify:
@@ -16,6 +18,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Speed up Windows I/O (Exclude paths from Defender)
+        shell: pwsh
+        run: |
+          foreach ($dir in @("D:\a", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA")) {
+            if (-not [string]::IsNullOrWhiteSpace($dir)) {
+              try {
+                Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue
+              } catch {
+                Write-Warning "Skipping Defender exclusion for ${dir}: $_"
+              }
+            }
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -81,11 +96,10 @@ jobs:
         with:
           path: |
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
-          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-deps-
+            ${{ runner.os }}-cargo-deps-v2-
 
       - name: Cache Cargo dependencies (main)
         if: github.ref == 'refs/heads/main'
@@ -93,16 +107,15 @@ jobs:
         with:
           path: |
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
-          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-deps-
+            ${{ runner.os }}-cargo-deps-v2-
 
       - name: Cache pruned Cargo build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: vekta-windows
+          shared-key: vekta-windows-verify
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install wasm-pack
@@ -161,6 +174,102 @@ jobs:
             test-results/
             playwright-report/
           if-no-files-found: ignore
+
+  package-nsis:
+    name: Build Windows NSIS (main)
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Speed up Windows I/O (Exclude paths from Defender)
+        shell: pwsh
+        run: |
+          foreach ($dir in @("D:\a", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA")) {
+            if (-not [string]::IsNullOrWhiteSpace($dir)) {
+              try {
+                Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue
+              } catch {
+                Write-Warning "Skipping Defender exclusion for ${dir}: $_"
+              }
+            }
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - name: Setup pnpm
+        id: pnpm-setup
+        shell: pwsh
+        run: |
+          $pkgMgr = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager
+          if ($pkgMgr -notmatch '^pnpm@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+.+)?$') {
+            throw "Unexpected packageManager '$pkgMgr' in package.json; expected pnpm@<version>."
+          }
+          $pnpmVer = $Matches[1]
+          npm install -g --no-audit --no-fund --allow-scripts=pnpm "pnpm@$pnpmVer"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install pnpm@$pnpmVer via npm (exit code $LASTEXITCODE)."
+          }
+          $npmPrefix = (npm prefix -g).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($npmPrefix)) {
+            throw "Failed to resolve npm global prefix."
+          }
+          $npmPrefix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $installedPnpm = Join-Path $npmPrefix "pnpm.cmd"
+          $actualVer = (& $installedPnpm --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualVer -cne $pnpmVer) {
+            throw "Expected pnpm $pnpmVer at '$installedPnpm', got '$actualVer'."
+          }
+          $storePath = (& $installedPnpm store path).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storePath)) {
+            throw "Failed to resolve pnpm store path."
+          }
+          "store-path=$storePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Restore pnpm store
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pnpm-setup.outputs.store-path }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Restore Cargo dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-deps-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-v2-
+
+      - name: Cache pruned Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vekta-windows-nsis
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM engine
+        run: pnpm run wasm:build:release
 
       - name: Build Windows NSIS installer
         run: pnpm tauri build --bundles nsis
