@@ -7,6 +7,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
   verify-release-ci:
@@ -150,6 +152,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Speed up Windows I/O (Exclude paths from Defender)
+        shell: pwsh
+        run: |
+          foreach ($dir in @("D:\a", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA")) {
+            if (-not [string]::IsNullOrWhiteSpace($dir)) {
+              try {
+                Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue
+              } catch {
+                Write-Warning "Skipping Defender exclusion for ${dir}: $_"
+              }
+            }
+          }
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -202,16 +217,15 @@ jobs:
         with:
           path: |
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
-          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-deps-
+            ${{ runner.os }}-cargo-deps-v2-
 
       - name: Cache pruned Cargo build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: vekta-windows
+          shared-key: vekta-windows-nsis
           save-if: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Check manifest version alignment
