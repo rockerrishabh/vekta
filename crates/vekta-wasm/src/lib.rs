@@ -391,6 +391,21 @@ impl VektaWasmEngine {
         self.backend = RenderBackend::None;
     }
 
+    /// Fault injection (feature `fault-injection` only, never in release
+    /// builds): destroys the active WebGPU device so the real device-lost
+    /// callback fires and the editor's bounded recovery path runs.
+    /// Returns `true` when a GPU device was destroyed.
+    #[cfg(feature = "fault-injection")]
+    #[wasm_bindgen]
+    pub fn force_device_loss(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if let RenderBackend::Gpu(gpu) = &self.backend {
+            gpu.renderer.device().destroy();
+            return true;
+        }
+        false
+    }
+
     #[wasm_bindgen]
     pub fn gpu_device_lost_reason(&self) -> Option<String> {
         #[cfg(target_arch = "wasm32")]

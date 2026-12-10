@@ -19,9 +19,9 @@ Current work prioritizes:
 7. Reproducible performance baselines.
 8. Contributor documentation, community setup, CI hardening, and a qualified alpha.5 release.
 
-Automated native qualification evidence now exists for layer dragging (sibling/gap reorder, reparenting with preserved world positions, multi-selection reparent in one revision, locked and descendant-cycle rejection), keyboard reorder with UIA-exposed tree items, GPU↔CPU renderer switching and forced adapter-failure fallback, external-file save conflicts, and crash recovery of unsaved work — see [`docs/testing/native-qualification-2026-12-10.md`](testing/native-qualification-2026-12-10.md). Those runs used OS-simulated pointer input, not a physical-human mouse.
+Automated native qualification evidence now exists for layer dragging (sibling/gap reorder, reparenting with preserved world positions, multi-selection reparent in one revision, locked and descendant-cycle rejection), keyboard reorder with UIA-exposed tree items, GPU↔CPU renderer switching, forced adapter-failure fallback, and forced mid-session GPU device loss (fault-injection hook exercised in real Chrome and the native WebView2 build: first loss reattaches, second lands on CPU fallback with document/selection/camera/undo intact), external-file save conflicts, and crash recovery of unsaved work — see [`docs/testing/native-qualification-2026-12-10.md`](testing/native-qualification-2026-12-10.md). Those runs used OS-simulated pointer input, not a physical-human mouse. The installed alpha.5 release binary was also driven directly (draw, reorder, renderer toggle) with isolated app data.
 
-Still required before M02.5 can be declared complete: a physical-human mouse pass, a human Narrator speech pass, forced mid-session WebGPU device-loss/surface-loss on the native build, the published alpha.5 release with verified installer/SBOM/provenance evidence, and at least one passing external Windows tester report.
+Still required before M02.5 can be declared complete: a physical-human mouse pass, a human Narrator speech pass, the published alpha.6 release with verified installer/SBOM/provenance evidence, and at least one passing external Windows tester report.
 
 ## Deferred until after M02.5
 

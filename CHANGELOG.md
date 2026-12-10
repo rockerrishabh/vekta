@@ -5,6 +5,14 @@ All notable changes to Vekta will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.6] - 2026-12-10
+
+### Fixes & qualification
+
+- **Forced GPU device-loss qualification**: Added a feature-gated fault-injection hook (`force_device_loss`, never in release builds) that destroys the active WebGPU device mid-session, exercising the shipped bounded-recovery path (one reattachment attempt, then CPU fallback) in Playwright, real Chrome, and the native WebView2 build. Document, selection, camera, active page, undo history, and pending recovery records are verified to survive.
+- **Dialog path display**: Windows paths shown in save-conflict and recovery dialogs no longer carry the `\\?\` extended-length prefix produced by path canonicalization.
+- **Release pipeline**: cargo-deny/cargo-fuzz installs are cached in CI, an explicit `deny.toml` replaces the implicit default config, and advisory checks now fail on yanked pins (`--deny yanked`).
+
 ## [0.2.0-alpha.5] - 2026-12-10
 
 ### Stabilization & open-source readiness (M02.5)

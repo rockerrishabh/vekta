@@ -11,6 +11,11 @@ description = "WebAssembly interactive canvas engine and presentation bridge for
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Exposes `force_device_loss()` for M02.5 qualification runs. Never enabled
+# in release builds; CI enables it only for the device-loss Playwright test.
+fault-injection = []
+
 [dependencies]
 js-sys.workspace = true
 kurbo.workspace = true

@@ -1,6 +1,6 @@
 {
   "name": "vekta",
-  "version": "0.2.0-alpha.5",
+  "version": "0.2.0-alpha.6",
   "private": true,
   "license": "MIT OR Apache-2.0",
   "type": "module",
@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "wasm:build": "wasm-pack build crates/vekta-wasm --target web --out-dir ../../src/wasm-pkg",
+    "wasm:build:fault-injection": "wasm-pack build crates/vekta-wasm --target web --out-dir ../../src/wasm-pkg -- --features fault-injection",
     "wasm:build:release": "wasm-pack build crates/vekta-wasm --target web --release --out-dir ../../src/wasm-pkg",
     "schema:gen": "cargo run -p xtask -- gen-schemas",
     "schema:check": "cargo run -p xtask -- check-schemas",
