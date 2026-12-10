@@ -413,3 +413,40 @@ Classification retained: provisional Tier A pending that demonstration.
   decision; clipboard copy `parent_page_of` scans remain; undo
   inverse-restoration relies on the snapshot stepwise-validation
   rationale above rather than its own preflight.
+
+## PR 3C — Authoritative candidate validation (Layer 2)
+
+- Branch: `fix/pr3c-authoritative-validation`, based on PR 3A/3B head
+  `d0345c3`. Implementation commit: `a44fde3` (production: `command.rs`
+  +12, `session.rs` 3 lines changed; tests +95).
+- `apply_transaction_atomic` now runs full `Document::validate()` on
+  the candidate after all commands and deferred refits, before the
+  revision assignment; `apply_inverse_actions` validates its candidate
+  before returning, so undo/redo crosses the same boundary (PR 2
+  peek-transfer semantics preserve history when it fails). Snapshot
+  reconstruction dropped its now-redundant explicit per-step validate
+  (inverse application validates internally).
+- Regression tests: S04 guide-collision transaction now rejected at
+  commit with full state equality; S05c refit-to-non-finite second
+  move rejected atomically (first extreme move still commits — its
+  derived geometry is finite and valid).
+- Measured end-to-end cost (release, Ryzen 5 4600H, same session-run
+  methodology as S08; rename transactions, n=100 at 1k / n=30 at 10k):
+  1k median 0.99 ms, p95 1.46 ms; 10k median 15.8 ms, p95 22.3 ms —
+  inside the provisional 10/50 ms budgets. These are measured
+  end-to-end values (preflight + apply + validate), not component
+  sums. Snapshot validation at 10k×100 entries: 2,068 ms single run
+  after de-duplication (2,823 ms before; 1,313 ms pre-PR3C) — the
+  ~1.6× reconstruction increase is the inherent Layer-2 cost of
+  validating every replayed candidate; recorded, not hidden.
+- Verification (executed): `core_tests` 55/55 debug and release;
+  `cargo test --workspace --locked` all suites pass; clippy workspace
+  `-D warnings` clean; fmt clean; xtask schemas pass; wasm32 target
+  check passes. WASM runtime stack qualification still NOT RUN.
+- Remaining limitations: preview path (`apply_preview_commands`)
+  remains transient/unvalidated by design (separate S17 boundary);
+  validate() itself is O(N) with several hash allocations per commit
+  (the known optimization target if budgets tighten — PR 3B-style
+  operation-local maps for validation are a future, separately gated
+  change); deep-create parent-walk costs from PR 3A measurements are
+  unchanged by this PR.
