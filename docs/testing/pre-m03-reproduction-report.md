@@ -89,7 +89,184 @@ Notes and caveats:
   Track A (Round 4 wound 1, partially discharged: clone/validate/apply
   components are now measured).
 
-## Remaining Track A probes
+## Track A/B probes (executed 2026-12-11, baseline code `3b36bf3`)
 
-S02, S03, S05–S07, S09–S12, S17: NOT RUN. Track B (S13–S16): NOT RUN.
-No production code was modified by the pilot.
+Same environment as the pilot. Temporary harnesses in
+`crates/vekta-core/tests/pre_m03_track_probe.rs`,
+`crates/vekta-wasm/tests/pre_m03_track_probe.rs`, and
+`src-tauri/tests/pre_m03_track_probe.rs` (all removed after capture; no
+production code was changed on `main`).
+
+### S02 — Revision overflow: REPRODUCED (debug panic / release wrap)
+
+- Debug: forward apply at `u64::MAX` panics `attempt to add with
+  overflow` at `command.rs:1239`; session state preserved (candidate
+  clone discarded), `undo_depth` unchanged for the forward path.
+- Debug undo at `u64::MAX`: panics at `command.rs:1292` **and consumes
+  the undo entry** (`undo_depth` 1 → 0, `session.rs:567` pops before
+  applying). REPRODUCED history-consumption coupling.
+- Release: both paths wrap revision to `0` and commit `Ok` — a corrupt
+  journal chain (base `MAX`, resulting `0`) rather than a panic.
+
+### S03 — Hierarchy depth: REPRODUCED at every shape tested
+
+- 256-deep insert: commits, `validate()` Ok (at-limit boundary works).
+- 257-deep insert, reparent to combined depth 300, clipboard paste of a
+  300-deep payload: all commit `Ok`, all fail `validate()` with
+  "scene hierarchy exceeds the maximum depth of 256".
+- Undo/redo replay the over-limit state; a recovery snapshot taken from
+  it fails `RecoverySnapshot::validate()` — the session's own recovery
+  data becomes unloadable.
+- 10,000-deep `InsertSubtree`: process aborts `STATUS_STACK_OVERFLOW`
+  (0xc00000fd) during apply in both debug and release test-thread
+  stacks. The precise overflowing frame was not isolated (candidates:
+  recursive view-state/render traversals downstream of apply); depth
+  preflight prevents reaching any of them. S03d (insert+delete same
+  txn) and S03e (clipboard copy) abort at the same insert stage, so
+  their recursion sites (`command.rs:1331`, `clipboard.rs:459/474`)
+  remain SOURCE-CONFIRMED, not runtime-isolated.
+
+### S05 — Extreme geometry: REPRODUCED (refit variant)
+
+Grouping rects at `1.7e308`/`0` and at `1.7e308`/`1.6e308` on a page
+both stayed finite and valid (creation-time group framing avoids the
+sum). The refit path reproduces: after setting both group children to
+extreme local coordinates (`1.7e308`, then `1.6e308`), the second
+commit succeeds with group `x=inf, y=NaN` and both children at
+`NaN` coordinates; post-hoc `validate()` rejects it. Derived-geometry
+corruption commits through the same missing validation boundary as S04.
+
+### S06 — Multi-insert placement: REPRODUCED (exact audit numbers)
+
+Paste into an origin group: first item at world x=−50 refits the group
+origin to −50; second item (intended world x=60, precomputed as local
+x=60 against the original frame) lands at world x=**10**. A control
+fixture without an origin shift placed both items correctly, isolating
+the deferred-refit coordinate-system change as the cause.
+
+### S07 — Parent scans: MEASURED proxy; % attribution NOT MEASURED
+
+`dedup_selected_roots` over all roots (release): 1k roots 4.1 ms;
+10k roots 655.9 ms (debug: 8,177 ms). Copy-selection calls this first,
+so selecting/copying a 10k-node document pays it directly. Attribution
+as a percentage of ordinary-transaction time still requires
+instrumentation; the pre-registered 20% trigger is neither confirmed
+nor refuted by this proxy.
+
+### S09 — Oversized nodes: REPRODUCED (missing bound at commit)
+
+- `validate()` rejects a 100,001-node document immediately (count
+  check, ~0 ms).
+- A 100,001-node `InsertSubtree` payload **commits** in 168 ms
+  (release); only post-hoc `validate()` rejects it.
+- The previously reported `nodes-over` hang was NOT REPRODUCED in the
+  shapes tested here (direct validate, oversized insert, replay
+  fixtures below). The original probe shape is unknown; entry-heavy
+  replay (S11) is the closest measured pathological shape.
+
+### S10/S11 — Replay cost vs. current formula: MEASURED
+
+`RecoverySnapshot::validate()` wall time (release), formula
+`W = nodes × entries × 2` (cap 20,000,000):
+
+| Fixture | W | validate() |
+| --- | --- | --- |
+| R6 intermediate 5002 → final 2 nodes, 8 entries | 32 | 26.9 ms Ok |
+| R5 insert-5000 subtree + 5 renames | 60,024 | 57.2 ms Ok |
+| R1 1k nodes × 1,000 entries | 2,000,000 | 793 ms Ok |
+| R2 10k nodes × 100 entries | 2,000,000 | 1,313 ms Ok |
+| R3 100k nodes × 10 entries | 2,000,000 | 2,136 ms Ok |
+| R1 at cap: 1k nodes × 10,000 entries | 20,000,000 | 6,418 ms Ok |
+
+Identical W values cost 0.79 s / 1.31 s / 2.14 s, and the formula's own
+cap admits a 6.4 s replay — the proxy is not proportional to measured
+work in either direction. Peak memory NOT MEASURED.
+
+### S12 — Compatibility inventory: runtime-confirmed rows
+
+Sample archive loads (40 nodes, title as expected). `validate()`
+accepts: 1,000,000-char title, `revision = u64::MAX`, rect at
+`x = 1.7e308` — confirming those rows are unbounded today, so any new
+limits need the grandfather/read-only policies from the decision
+register. Guide/nil-ID/ownership/cycle/depth rules are already
+load-rejected (S04/S03 context).
+
+### S17 — Inspector preview boundary: MEASURED (host engine) + SOURCE-CONFIRMED
+
+Host-compiled `vekta-wasm` engine, release, 10k-node document:
+
+- `render_cpu_rgba_snapshot`: 6.7 ms/frame baseline (no preview) vs
+  9.2 ms/frame with a SetFill preview active (+38%, consistent with a
+  whole-document clone per render). Revision/history invariant held in
+  every probe.
+- `CreatePage` accepted as a preview command (`Ok(true)`) — no
+  allowlist at the entry point.
+- Oversized vector: 200,000 commands / 21.4 MB JSON accepted in
+  227 ms; the following render took 58.9 ms at 100 nodes (preview
+  commands re-applied to a fresh clone per render).
+
+Browser/WASM-target runtime: NOT RUN.
+
+### S13 — Recovery authorization: SOURCE-CONFIRMED + storage-level runtime flow
+
+A dirty snapshot whose `file_path` points outside any authorized set
+flows through `RecoveryStore::check_pending_recovery()` into the
+pending bundle unchanged, and a traversal-flavored path
+(`../outside.vekta`) passes `RecoverySnapshot::validate()` (non-empty
+check only). The authorize-on-inspect step itself
+(`recovery_check_pending`, `lib.rs:525-527`) is source-confirmed; the
+full IPC overwrite sequence was NOT RUN (needs a Tauri app harness).
+Classification retained: provisional Tier A pending that demonstration.
+
+### S14 — Asset staging crash windows: REPRODUCED
+
+- Window A (`assets/` renamed to backup, crash before staging rename):
+  `load_staged_assets` returns `Ok(empty)` while the backup copy
+  exists — silent asset loss, reproduced.
+- Window B (`assets/` present, `index.json` missing): loud `Err(Io
+  NotFound)`.
+- Window C (valid assets + leftover staging dir): loads correctly,
+  staging ignored.
+- Traversal digest: index key `../../outside.bin` caused a full read
+  of the outside file before hash comparison (outcome
+  `AssetIntegrityMismatch` proves the read occurred).
+
+### S15 — Fault-injection coverage counts: EXECUTED
+
+- Default `cargo test -p vekta-wasm -- --list`: zero
+  `force_device_loss` tests (cfg-gated out).
+- With `--features fault-injection`: exactly one test,
+  `force_device_loss_without_gpu_backend_is_a_noop`, executed and
+  passing — it asserts no-op behavior without a GPU backend and
+  exercises no recovery logic on host.
+- CI wiring (source-confirmed, not re-run here): ci.yml rebuilds the
+  fault-injection WASM and runs the Playwright device-loss suite;
+  ordinary cargo test never enables the feature.
+
+### S16 — Production contamination (WASM level): EXECUTED; NSIS NOT RUN
+
+- `pnpm run wasm:build:fault-injection`: `force_device_loss` present
+  in generated `vekta_wasm.d.ts` and `vekta_wasm.js` (2 matches each).
+- Subsequent `pnpm run wasm:build:release` over the same directory:
+  0 matches; tracked `.d.ts` identical to HEAD. The release workflow
+  runs the release build before packaging (source-confirmed), so the
+  release pipeline is clean.
+- Local `pnpm tauri build` never rebuilds WASM (`beforeBuildCommand`
+  is only `pnpm build` in `tauri.conf.json`): a contaminated
+  `src/wasm-pkg` on disk is bundled as-is. NSIS packaging itself:
+  NOT RUN.
+
+## Standing classifications after Track A/B
+
+- REPRODUCED: S01, S02 (+history consumption), S03 depth commits and
+  10k insert abort, S04, S05c, S06b, S09 commit-side bound, S14
+  window A + read-before-verify.
+- SOURCE-CONFIRMED: S03d/S03e recursion sites, S13 authorization step,
+  S16 local-build leak path.
+- MEASURED: S07 proxy, S08 components, S10/S11 replay costs, S17 host
+  preview costs, S15 counts.
+- NOT RUN: S03d/S03e isolated recursion, S07 % attribution, S13 full
+  IPC exploit, S16 NSIS packaging, S17 browser runtime, all peak
+  memory measurements.
+- NOT REPRODUCED in tested shapes: S05 page-level grouping variants,
+  S06 without origin shift, S09 "hang" shapes tested.
