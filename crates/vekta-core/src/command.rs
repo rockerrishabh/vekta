@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
-    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_NODES, MAX_HIERARCHY_DEPTH,
-    Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
+    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_NODES, MAX_GEOMETRY_MAGNITUDE,
+    MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -533,6 +533,20 @@ pub(crate) fn apply_transaction_atomic(
                 let gy = bounds.y0;
                 let gw = bounds.width().max(MIN_RECT_SIZE);
                 let gh = bounds.height().max(MIN_RECT_SIZE);
+                // Derived group frame must stay within the supported
+                // magnitude envelope: positions within the authored bound,
+                // spans within what two bounded positions plus a bounded
+                // size can produce (with rotation-diagonal headroom).
+                if gx.abs() > MAX_GEOMETRY_MAGNITUDE
+                    || gy.abs() > MAX_GEOMETRY_MAGNITUDE
+                    || gw > 4.0 * MAX_GEOMETRY_MAGNITUDE
+                    || gh > 4.0 * MAX_GEOMETRY_MAGNITUDE
+                {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *id,
+                        reason: "group bounds exceed the supported geometry magnitude".to_string(),
+                    });
+                }
 
                 let group_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
@@ -1698,6 +1712,21 @@ fn validate_rect_geometry(
                 "width ({width}) and height ({height}) must be at least {MIN_RECT_SIZE}"
             ),
         });
+    }
+    // Supported-range policy for newly authored geometry (see
+    // MAX_GEOMETRY_MAGNITUDE). Persisted-document validation remains
+    // finite-only; this check lives only on the command-input path
+    // (create/set/move-result/resize/page/insert-payload).
+    for value in [x, y, width, height] {
+        if value.abs() > MAX_GEOMETRY_MAGNITUDE {
+            return Err(CoreError::InvalidGeometry {
+                node_id,
+                reason: format!(
+                    "geometry value {value:e} exceeds the supported maximum magnitude of \
+                     {MAX_GEOMETRY_MAGNITUDE:e}"
+                ),
+            });
+        }
     }
     Ok(())
 }

@@ -3686,7 +3686,8 @@ fn s06_paste_undo_redo_and_recovery_replay_equivalence() {
 
     // Journal replay from the pre-paste snapshot reproduces the live doc.
     let restored =
-        EditorSession::from_recovery(snapshot0, &[m.recovery_record.clone()]).expect("replay");
+        EditorSession::from_recovery(snapshot0, std::slice::from_ref(&m.recovery_record))
+            .expect("replay");
     assert_eq!(restored.document(), &live_after_paste);
 }
 
@@ -3715,6 +3716,198 @@ fn s06_invalid_final_insertion_preserves_complete_session_state() {
     pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
     assert_eq!(session.selection(), selection_before.as_slice());
     assert_eq!(session.active_page(), page_before);
+}
+
+// ---------------------------------------------------------- S05 geometry magnitude policy
+
+#[test]
+fn authored_geometry_beyond_supported_magnitude_rejected_at_boundary() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+
+    // Exactly at the bound: accepted (inclusive policy).
+    let at_bound = NodeId::new();
+    pr3a_apply(
+        &mut session,
+        "at-bound",
+        vec![EditorCommand::CreateRectangle {
+            id: at_bound,
+            page_id,
+            name: None,
+            x: 1.0e15,
+            y: -1.0e15,
+            width: 1.0e15,
+            height: 10.0,
+            fill: RgbaColor::DEFAULT_RECT_FILL,
+        }],
+    )
+    .expect("geometry exactly at MAX_GEOMETRY_MAGNITUDE must commit");
+    assert!(session.document().validate().is_ok());
+
+    let before = session.document().clone();
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    for (label, cmd) in [
+        (
+            "x-beyond",
+            EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 2.0e15,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+        ),
+        (
+            "width-beyond",
+            EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 1.1e15,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+        ),
+        (
+            "set-beyond",
+            EditorCommand::SetRectGeometry {
+                node_id: at_bound,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 2.0e15,
+            },
+        ),
+        (
+            "resize-page-beyond",
+            EditorCommand::ResizePage {
+                page_id,
+                width: 2.0e15,
+                height: 10.0,
+            },
+        ),
+        (
+            "move-result-beyond",
+            EditorCommand::MoveNodes {
+                node_ids: vec![at_bound],
+                dx: 1.0,
+                dy: 0.0,
+            },
+        ),
+    ] {
+        let r = pr3a_apply(&mut session, label, vec![cmd]);
+        assert!(
+            matches!(r, Err(CoreError::InvalidGeometry { .. })),
+            "{label} must be rejected, got {r:?}"
+        );
+        pr3a_assert_session_unchanged(&session, &before, rev, depth, session.is_dirty());
+    }
+}
+
+#[test]
+fn legacy_extreme_document_still_validates_and_round_trips() {
+    // Persisted-document compatibility: finite-only load validation is
+    // unchanged, so a historical file with extreme finite geometry
+    // loads, validates, and archive round-trips byte-semantically.
+    let mut doc = Document::new_default("legacy-extreme");
+    let page_id = doc.pages[0];
+    let rect_id = NodeId::new();
+    let mut extreme = pr3a_rect(rect_id, "legacy");
+    if let Node::Rect(r) = &mut extreme {
+        r.x = 1.7e308;
+    }
+    doc.nodes.insert(rect_id, extreme);
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(rect_id);
+    }
+    assert!(
+        doc.validate().is_ok(),
+        "legacy finite extreme geometry stays loadable"
+    );
+
+    let pkg = VektaPackage::from_document(doc.clone(), "0.2.0-alpha.6", 1, 2, BTreeMap::new());
+    let mut buf = Cursor::new(Vec::new());
+    write_vekta_archive(&mut buf, &pkg).expect("legacy extreme doc must remain saveable");
+    buf.set_position(0);
+    let loaded = read_vekta_archive(buf).expect("legacy extreme doc must reload");
+    assert_eq!(loaded.document, doc);
+
+    // But *editing* it to new extreme geometry is rejected, and grouping
+    // it into an extreme derived frame is rejected.
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let r = pr3a_apply(
+        &mut session,
+        "group-legacy-extreme",
+        vec![EditorCommand::CreateGroup {
+            id: NodeId::new(),
+            parent_id: page_id,
+            name: None,
+            child_ids: vec![rect_id],
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "derived group frame beyond supported magnitude must reject, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
+}
+
+#[test]
+fn grouping_opposite_bound_extremes_within_span_policy_succeeds() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let (r1, r2) = (NodeId::new(), NodeId::new());
+    pr3a_apply(
+        &mut session,
+        "extremes",
+        vec![
+            EditorCommand::CreateRectangle {
+                id: r1,
+                page_id,
+                name: None,
+                x: -1.0e15,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::CreateRectangle {
+                id: r2,
+                page_id,
+                name: None,
+                x: 1.0e15,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+        ],
+    )
+    .unwrap();
+    let group_id = NodeId::new();
+    pr3a_apply(
+        &mut session,
+        "group-extremes",
+        vec![EditorCommand::CreateGroup {
+            id: group_id,
+            parent_id: page_id,
+            name: None,
+            child_ids: vec![r1, r2],
+        }],
+    )
+    .expect("span of two bounded positions is within derived span policy");
+    if let Some(Node::Group(g)) = session.document().nodes.get(&group_id) {
+        assert!((g.x + 1.0e15).abs() < 1.0 && g.width > 1.9e15 && g.width <= 4.0e15);
+    } else {
+        panic!("group missing");
+    }
+    assert!(session.document().validate().is_ok());
 }
 
 // ---------------------------------------------------------- PR3C authoritative validation
@@ -3778,36 +3971,33 @@ fn extreme_refit_producing_non_finite_geometry_rejected_atomically() {
         ],
     )
     .unwrap();
-    pr3a_apply(
-        &mut session,
-        "first-extreme",
-        vec![EditorCommand::SetRectGeometry {
-            node_id: r1,
-            x: 1.7e308,
-            y: 0.0,
-            width: 10.0,
-            height: 10.0,
-        }],
-    )
-    .unwrap();
+    // With the S05 supported-magnitude policy in place, the extreme
+    // authored values are rejected at the command-input boundary before
+    // they can reach refit arithmetic at all (previously PR3C caught the
+    // derived inf/NaN). Both moves must reject with state preserved.
     let before = session.document().clone();
     let rev = session.revision();
     let depth = session.undo_depth();
     let dirty = session.is_dirty();
-    let r = pr3a_apply(
-        &mut session,
-        "second-extreme",
-        vec![EditorCommand::SetRectGeometry {
-            node_id: r2,
-            x: 1.6e308,
-            y: 0.0,
-            width: 10.0,
-            height: 10.0,
-        }],
-    );
-    assert!(
-        matches!(r, Err(CoreError::InvalidGeometry { .. })),
-        "derived non-finite geometry must be rejected, got {r:?}"
-    );
-    pr3a_assert_session_unchanged(&session, &before, rev, depth, dirty);
+    for (label, node_id, x) in [
+        ("first-extreme", r1, 1.7e308),
+        ("second-extreme", r2, 1.6e308),
+    ] {
+        let r = pr3a_apply(
+            &mut session,
+            label,
+            vec![EditorCommand::SetRectGeometry {
+                node_id,
+                x,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            }],
+        );
+        assert!(
+            matches!(r, Err(CoreError::InvalidGeometry { .. })),
+            "{label} must be rejected, got {r:?}"
+        );
+        pr3a_assert_session_unchanged(&session, &before, rev, depth, dirty);
+    }
 }

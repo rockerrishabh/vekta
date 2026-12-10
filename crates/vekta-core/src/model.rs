@@ -16,6 +16,18 @@ pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
 pub const MAX_DOCUMENT_NODES: usize = 100_000;
 pub const MAX_HIERARCHY_DEPTH: usize = 256;
 pub const MAX_DOCUMENT_GUIDES: usize = 100_000;
+/// Maximum magnitude for newly authored geometry values (positions and
+/// dimensions entering through commands). Derived from representation
+/// constraints, not aesthetics: core math is f64, but renderer encoding
+/// narrows to f32 (max ≈3.4e38) during transform composition, where sums
+/// and products of authored values occur. At 1e15 every such intermediate
+/// (≤ ~1e30 for pairwise products, ≤ ~3e15 for spans) stays far below the
+/// f32 ceiling, so authored geometry can never overflow into inf/NaN at
+/// encode time. This bounds *new* geometry only: persisted-document
+/// validation deliberately remains finite-only, so historical files with
+/// larger finite values still load, save, and round-trip (their editing
+/// to new extreme values is rejected at the command boundary).
+pub const MAX_GEOMETRY_MAGNITUDE: f64 = 1.0e15;
 
 fn default_true() -> bool {
     true
