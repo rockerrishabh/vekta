@@ -9,8 +9,18 @@ use vekta_core::{
     write_vekta_archive,
 };
 use vekta_desktop_lib::storage::{
-    RecoveryStore, StorageError, open_vekta_file, save_vekta_file, save_vekta_file_with_assets,
+    FencedSaveResult, RecoveryStore, StorageError, fingerprint_file, open_vekta_file,
+    save_vekta_file, save_vekta_file_with_assets, save_vekta_file_with_assets_fenced,
+    with_forced_persist_failure,
 };
+
+const TEST_GENERATION: &str = "test-generation";
+
+fn activate(store: &RecoveryStore, document_id: vekta_core::DocumentId) {
+    store
+        .activate_session(document_id, TEST_GENERATION, None, false)
+        .unwrap();
+}
 
 #[test]
 fn atomic_save_and_open_preserves_document_and_reopen_allows_continued_editing() {
@@ -67,13 +77,225 @@ fn atomic_save_and_open_preserves_document_and_reopen_allows_continued_editing()
 }
 
 #[test]
+fn fenced_save_requires_approval_bound_to_the_current_file_fingerprint() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fenced.vekta");
+    let original = vekta_core::Document::new_default("Original");
+    save_vekta_file(&path, original.clone(), "test", None).unwrap();
+    let original_fingerprint = fingerprint_file(&path).unwrap().unwrap();
+
+    fs::write(&path, b"external replacement").unwrap();
+    let external_bytes = fs::read(&path).unwrap();
+    let external_fingerprint = fingerprint_file(&path).unwrap().unwrap();
+    let conflict = save_vekta_file_with_assets_fenced(
+        &path,
+        original.clone(),
+        "test",
+        None,
+        BTreeMap::new(),
+        Some(&original_fingerprint),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        conflict,
+        FencedSaveResult::Conflict {
+            current_fingerprint: Some(external_fingerprint.clone())
+        }
+    );
+    assert_eq!(fs::read(&path).unwrap(), external_bytes);
+
+    let saved = save_vekta_file_with_assets_fenced(
+        &path,
+        original.clone(),
+        "test",
+        None,
+        BTreeMap::new(),
+        Some(&original_fingerprint),
+        Some(Some(&external_fingerprint)),
+    )
+    .unwrap();
+    let FencedSaveResult::Saved { fingerprint, .. } = saved else {
+        panic!("approval matching the observed version should permit save");
+    };
+    assert_eq!(
+        fingerprint_file(&path).unwrap().as_deref(),
+        Some(fingerprint.as_str())
+    );
+
+    fs::write(&path, b"new external replacement").unwrap();
+    let changed_again = save_vekta_file_with_assets_fenced(
+        &path,
+        original,
+        "test",
+        None,
+        BTreeMap::new(),
+        Some(fingerprint.as_str()),
+        Some(Some(external_fingerprint.as_str())),
+    )
+    .unwrap();
+    assert!(matches!(changed_again, FencedSaveResult::Conflict { .. }));
+    assert_eq!(fs::read(&path).unwrap(), b"new external replacement");
+}
+
+#[test]
+fn injected_persist_failure_preserves_saved_file_and_pending_recovery() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+    let file_path = dir.path().join("durable.vekta");
+    let file_path_str = file_path.to_string_lossy().into_owned();
+
+    let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
+    let base_snapshot = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(1_000));
+    store
+        .write_snapshot(&base_snapshot, TEST_GENERATION)
+        .unwrap();
+
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 60.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m1.recovery_record],
+        )
+        .unwrap();
+
+    // Durable save at r1 reaches a clean checkpoint: no pending recovery.
+    let saved =
+        save_vekta_file(&file_path, session.document().clone(), "test", Some(1_000)).unwrap();
+    session.mark_saved_at_revision(saved.saved_revision, Some(saved.title.clone()));
+    let snap_1 =
+        session.to_recovery_snapshot(Some(saved.path.clone()), Some(saved.created_at_unix_ms));
+    assert!(
+        store
+            .checkpoint_after_save(TEST_GENERATION, 1, &snap_1)
+            .unwrap()
+    );
+    assert!(store.check_pending_recovery().unwrap().is_none());
+    let bytes_before = fs::read(&file_path).unwrap();
+    let fingerprint_before = fingerprint_file(&file_path).unwrap().unwrap();
+
+    // Edit to r2 and journal it; this work exists only in recovery until saved.
+    let m2 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move Rect",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 5.0,
+                dy: 7.0,
+            }],
+        ))
+        .unwrap();
+    store
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m2.recovery_record],
+        )
+        .unwrap();
+
+    // Force the durable persist to fail after the temp archive is synced.
+    let failed = with_forced_persist_failure(|| {
+        save_vekta_file_with_assets_fenced(
+            &file_path,
+            session.document().clone(),
+            "test",
+            Some(1_000),
+            BTreeMap::new(),
+            Some(&fingerprint_before),
+            None,
+        )
+    });
+    match failed {
+        Err(StorageError::Io(error)) => {
+            assert_eq!(error.to_string(), "injected persist failure");
+        }
+        other => panic!("expected injected persist failure, got {other:?}"),
+    }
+
+    // The previously saved file is byte-identical and no temp file is left behind.
+    assert_eq!(fs::read(&file_path).unwrap(), bytes_before);
+    assert_eq!(
+        fingerprint_file(&file_path).unwrap().as_deref(),
+        Some(fingerprint_before.as_str())
+    );
+    let leftovers: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        leftovers.len(),
+        2,
+        "unexpected files after failed save: {leftovers:?}"
+    );
+    assert!(leftovers.iter().any(|name| name == "durable.vekta"));
+    assert!(leftovers.iter().any(|name| name == "recovery"));
+
+    // Recovery still offers the r2 edit on top of the clean r1 save point.
+    let bundle = store
+        .check_pending_recovery()
+        .unwrap()
+        .expect("pending recovery preserved");
+    assert_eq!(bundle.snapshot.document.revision, 1);
+    let journal = parse_recovery_journal(&bundle.journal_text).unwrap();
+    let restored = EditorSession::from_recovery(bundle.snapshot, &journal).unwrap();
+    assert_eq!(restored.revision(), 2);
+    assert!(restored.is_dirty());
+
+    // Without injection the same save succeeds and durably stores the r2 edit.
+    let retried = save_vekta_file_with_assets_fenced(
+        &file_path,
+        session.document().clone(),
+        "test",
+        Some(1_000),
+        BTreeMap::new(),
+        Some(&fingerprint_before),
+        None,
+    )
+    .unwrap();
+    let FencedSaveResult::Saved { fingerprint, .. } = retried else {
+        panic!("retry without injection should save");
+    };
+    assert_ne!(fingerprint, fingerprint_before);
+    let loaded = open_vekta_file(&file_path).unwrap();
+    match loaded.document.nodes.get(&rect_id) {
+        Some(Node::Rect(rect)) => {
+            assert_eq!((rect.x, rect.y), (15.0, 27.0));
+        }
+        other => panic!("expected rect, got {other:?}"),
+    }
+}
+
+#[test]
 fn forced_exit_recovery_restores_final_position_and_deduplicates_records() {
     let dir = TempDir::new().unwrap();
     let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
 
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     let base_snapshot = session.to_recovery_snapshot(None, None);
-    store.write_snapshot(&base_snapshot).unwrap();
+    store
+        .write_snapshot(&base_snapshot, TEST_GENERATION)
+        .unwrap();
 
     let page_id = session.active_page();
     let rect_id = NodeId::new();
@@ -109,6 +331,7 @@ fn forced_exit_recovery_restores_final_position_and_deduplicates_records() {
     let acked = store
         .append_records(
             session.document().id,
+            TEST_GENERATION,
             &[
                 m1.recovery_record.clone(),
                 m1.recovery_record,
@@ -143,8 +366,9 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
     let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
 
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     store
-        .write_snapshot(&session.to_recovery_snapshot(None, None))
+        .write_snapshot(&session.to_recovery_snapshot(None, None), TEST_GENERATION)
         .unwrap();
 
     let page_id = session.active_page();
@@ -180,6 +404,7 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
     store
         .append_records(
             session.document().id,
+            TEST_GENERATION,
             &[m1.recovery_record, m2.recovery_record],
         )
         .unwrap();
@@ -187,7 +412,9 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
     // Save at revision 1 while revision 2 already landed in journal
     let mut snap_at_r1 = session.to_recovery_snapshot(Some("test.vekta".into()), Some(12345));
     snap_at_r1.document.revision = 1;
-    store.checkpoint_after_save(1, &snap_at_r1).unwrap();
+    store
+        .checkpoint_after_save(TEST_GENERATION, 1, &snap_at_r1)
+        .unwrap();
 
     let pending = store.check_pending_recovery().unwrap().unwrap();
     let retained = parse_recovery_journal(&pending.journal_text).unwrap();
@@ -222,8 +449,9 @@ fn append_records_sanitizes_incomplete_trailing_line_before_writing() {
     let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
 
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     store
-        .write_snapshot(&session.to_recovery_snapshot(None, None))
+        .write_snapshot(&session.to_recovery_snapshot(None, None), TEST_GENERATION)
         .unwrap();
 
     let page_id = session.active_page();
@@ -248,6 +476,7 @@ fn append_records_sanitizes_incomplete_trailing_line_before_writing() {
     store
         .append_records(
             session.document().id,
+            TEST_GENERATION,
             std::slice::from_ref(&m1.recovery_record),
         )
         .unwrap();
@@ -275,7 +504,11 @@ fn append_records_sanitizes_incomplete_trailing_line_before_writing() {
         .unwrap();
 
     let acked = store
-        .append_records(session.document().id, &[m2.recovery_record])
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m2.recovery_record],
+        )
         .unwrap();
     assert_eq!(acked, 2);
 
@@ -302,8 +535,9 @@ fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery()
 
     // Healthy document with unretired work
     let mut healthy = EditorSession::new_untitled();
+    activate(&store, healthy.document().id);
     store
-        .write_snapshot(&healthy.to_recovery_snapshot(None, None))
+        .write_snapshot(&healthy.to_recovery_snapshot(None, None), TEST_GENERATION)
         .unwrap();
     let page_id = healthy.active_page();
     let m1 = healthy
@@ -323,7 +557,11 @@ fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery()
         ))
         .unwrap();
     store
-        .append_records(healthy.document().id, &[m1.recovery_record])
+        .append_records(
+            healthy.document().id,
+            TEST_GENERATION,
+            &[m1.recovery_record],
+        )
         .unwrap();
 
     // Corrupt document set as active
@@ -358,11 +596,122 @@ fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery()
 }
 
 #[test]
+fn invalid_recovery_history_is_reported_and_preserved_for_inspection() {
+    let dir = TempDir::new().unwrap();
+    let rec_root = dir.path().join("recovery");
+    let store = RecoveryStore::new(rec_root.clone()).unwrap();
+
+    let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
+    let page_id = session.active_page();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+    let snapshot = session.to_recovery_snapshot(None, None);
+    store.write_snapshot(&snapshot, TEST_GENERATION).unwrap();
+
+    let mut invalid_snapshot = serde_json::to_value(snapshot).unwrap();
+    invalid_snapshot["undo_stack"][0]["inverse"] = serde_json::json!([]);
+    let invalid_bytes = serde_json::to_vec(&invalid_snapshot).unwrap();
+    fs::write(
+        rec_root
+            .join(session.document().id.to_string())
+            .join("snapshot.json"),
+        &invalid_bytes,
+    )
+    .unwrap();
+
+    let error = store
+        .check_pending_recovery()
+        .expect_err("invalid history must be surfaced instead of treated as no recovery");
+    assert!(matches!(error, StorageError::Core(_)));
+    assert!(!error.to_string().is_empty());
+
+    let preserved_snapshot = fs::read_dir(&rec_root)
+        .unwrap()
+        .flatten()
+        .find_map(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .filter(|name| name.starts_with(&format!("corrupt-{}-", session.document().id)))
+                .map(|_| entry.path().join("snapshot.json"))
+        })
+        .expect("invalid recovery directory should be quarantined");
+    assert_eq!(fs::read(preserved_snapshot).unwrap(), invalid_bytes);
+}
+
+#[test]
+fn recovery_activation_generation_fences_reopening_the_same_document_id() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+    let document = vekta_core::Document::new_default("Reopened");
+    let document_id = document.id;
+    let session = EditorSession::from_document(document, false);
+    let snapshot = session.to_recovery_snapshot(None, None);
+    let assets = BTreeMap::from([(
+        sha256_hex(&[1, 2, 3]),
+        ("image/png".to_string(), vec![1, 2, 3]),
+    )]);
+
+    store
+        .activate_session(document_id, "activation-one", None, false)
+        .unwrap();
+    assert!(
+        store
+            .is_active_generation(document_id, "activation-one")
+            .unwrap()
+    );
+    store.write_snapshot(&snapshot, "activation-one").unwrap();
+    assert!(
+        store
+            .is_active_generation(document_id, "activation-one")
+            .unwrap()
+    );
+
+    store
+        .activate_session(document_id, "activation-two", None, false)
+        .unwrap();
+    assert!(
+        !store
+            .is_active_generation(document_id, "activation-one")
+            .unwrap()
+    );
+    assert!(
+        store
+            .is_active_generation(document_id, "activation-two")
+            .unwrap()
+    );
+    store
+        .activate_session(document_id, "activation-three", None, true)
+        .unwrap();
+    assert!(store.check_pending_recovery().unwrap().is_none());
+    store.stage_assets(document_id, &assets).unwrap();
+    store
+        .activate_session(document_id, "activation-four", None, true)
+        .unwrap();
+    assert_eq!(store.load_staged_assets(document_id).unwrap(), assets);
+}
+
+#[test]
 fn torn_multibyte_utf8_tail_preserves_prior_move_and_allows_subsequent_edits() {
     let dir = TempDir::new().unwrap();
     let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
 
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     let page_id = session.active_page();
     let rect_id = NodeId::new();
     session
@@ -384,7 +733,7 @@ fn torn_multibyte_utf8_tail_preserves_prior_move_and_allows_subsequent_edits() {
 
     // Baseline snapshot with created rectangle
     store
-        .write_snapshot(&session.to_recovery_snapshot(None, None))
+        .write_snapshot(&session.to_recovery_snapshot(None, None), TEST_GENERATION)
         .unwrap();
 
     // Complete move record written cleanly to journal
@@ -402,6 +751,7 @@ fn torn_multibyte_utf8_tail_preserves_prior_move_and_allows_subsequent_edits() {
     let acked = store
         .append_records(
             session.document().id,
+            TEST_GENERATION,
             std::slice::from_ref(&move_mut.recovery_record),
         )
         .unwrap();
@@ -461,7 +811,11 @@ fn torn_multibyte_utf8_tail_preserves_prior_move_and_allows_subsequent_edits() {
         ))
         .unwrap();
     let acked2 = store
-        .append_records(recovered.document().id, &[next_mut.recovery_record])
+        .append_records(
+            recovered.document().id,
+            TEST_GENERATION,
+            &[next_mut.recovery_record],
+        )
         .unwrap();
     assert_eq!(acked2, recovered.revision());
 
@@ -648,8 +1002,11 @@ fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_sa
     let file_path_str = file_path.to_string_lossy().into_owned();
 
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     let base_snapshot = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(1_000));
-    store.write_snapshot(&base_snapshot).unwrap();
+    store
+        .write_snapshot(&base_snapshot, TEST_GENERATION)
+        .unwrap();
 
     let page_id = session.active_page();
     let rect_id = NodeId::new();
@@ -670,7 +1027,11 @@ fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_sa
         ))
         .unwrap();
     store
-        .append_records(session.document().id, &[m1.recovery_record])
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m1.recovery_record],
+        )
         .unwrap();
 
     for step in 2..=25 {
@@ -686,7 +1047,7 @@ fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_sa
             ))
             .unwrap();
         store
-            .append_records(session.document().id, &[m.recovery_record])
+            .append_records(session.document().id, TEST_GENERATION, &[m.recovery_record])
             .unwrap();
     }
     assert_eq!(session.revision(), 25);
@@ -707,7 +1068,11 @@ fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_sa
         ))
         .unwrap();
     store
-        .append_records(session.document().id, &[m26.recovery_record])
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m26.recovery_record],
+        )
         .unwrap();
 
     let saved = save_vekta_file_with_assets(
@@ -722,11 +1087,19 @@ fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_sa
     let snap_26 =
         session.to_recovery_snapshot(Some(saved.path.clone()), Some(saved.created_at_unix_ms));
     assert_eq!(snap_26.saved_undo_depth, Some(26));
-    assert!(store.checkpoint_after_save(26, &snap_26).unwrap());
+    assert!(
+        store
+            .checkpoint_after_save(TEST_GENERATION, 26, &snap_26)
+            .unwrap()
+    );
 
     // Now execute the stale delayed compaction at r25 -> MUST no-op inside the lock.
     let cloned_store = store.clone();
-    assert!(!cloned_store.compact_recovery(25, &delayed_snap_25).unwrap());
+    assert!(
+        !cloned_store
+            .compact_recovery(TEST_GENERATION, 25, &delayed_snap_25)
+            .unwrap()
+    );
 
     // Clean save point at r26 means startup sees no pending crash recovery and snapshot.json stays at r26.
     assert!(
@@ -757,9 +1130,17 @@ fn delayed_r25_compaction_after_r26_file_save_never_overwrites_or_loses_clean_sa
         ))
         .unwrap();
     store
-        .append_records(session.document().id, &[m27.recovery_record])
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m27.recovery_record],
+        )
         .unwrap();
-    assert!(!cloned_store.compact_recovery(25, &delayed_snap_25).unwrap());
+    assert!(
+        !cloned_store
+            .compact_recovery(TEST_GENERATION, 25, &delayed_snap_25)
+            .unwrap()
+    );
 
     let bundle = store.check_pending_recovery().unwrap().unwrap();
     assert_eq!(bundle.snapshot.document.revision, 26);
@@ -783,6 +1164,7 @@ fn compaction_at_25_tx_persists_snapshot_trims_journal_and_preserves_metadata_an
     let file_path_str = file_path.to_string_lossy().into_owned();
 
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     let doc_id = session.document().id;
     let page_id = session.active_page();
     let rect_id = NodeId::new();
@@ -823,7 +1205,9 @@ fn compaction_at_25_tx_persists_snapshot_trims_journal_and_preserves_metadata_an
     .unwrap();
     session.mark_saved_at_revision(1, Some("compaction-meta".into()));
     let snap_1 = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(5_000));
-    store.checkpoint_after_save(1, &snap_1).unwrap();
+    store
+        .checkpoint_after_save(TEST_GENERATION, 1, &snap_1)
+        .unwrap();
     let _ = m1;
 
     // Perform 25 more committed transactions (r2..=r26)
@@ -839,13 +1223,19 @@ fn compaction_at_25_tx_persists_snapshot_trims_journal_and_preserves_metadata_an
                 }],
             ))
             .unwrap();
-        store.append_records(doc_id, &[m.recovery_record]).unwrap();
+        store
+            .append_records(doc_id, TEST_GENERATION, &[m.recovery_record])
+            .unwrap();
     }
     assert_eq!(session.revision(), 26);
     assert!(session.is_dirty());
 
     let snap_26 = session.to_recovery_snapshot(Some(file_path_str.clone()), Some(5_000));
-    assert!(store.compact_recovery(26, &snap_26).unwrap());
+    assert!(
+        store
+            .compact_recovery(TEST_GENERATION, 26, &snap_26)
+            .unwrap()
+    );
 
     let bundle = store.check_pending_recovery().unwrap().unwrap();
     assert!(
@@ -886,6 +1276,7 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
 
     // Case A (Autosave OFF): Save r1 -> edit r2 -> forced exit restores r2; Discard drops r2 back to r1.
     let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
     let page_id = session.active_page();
     let rect_id = NodeId::new();
     session
@@ -914,6 +1305,7 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
     session.mark_saved_at_revision(saved_r1.saved_revision, Some(saved_r1.title.clone()));
     store
         .checkpoint_after_save(
+            TEST_GENERATION,
             saved_r1.saved_revision,
             &session.to_recovery_snapshot(Some(doc_path_str.clone()), Some(100)),
         )
@@ -931,7 +1323,11 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
         ))
         .unwrap();
     store
-        .append_records(session.document().id, &[m2.recovery_record])
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m2.recovery_record],
+        )
         .unwrap();
 
     // Forced exit restores r2 (x = 50.0)
@@ -945,7 +1341,9 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
     }
 
     // Normal close with Discard retires recovery -> reopening .vekta drops r2 back to r1 (x = 10.0)
-    store.retire_document(session.document().id).unwrap();
+    store
+        .retire_document(session.document().id, TEST_GENERATION)
+        .unwrap();
     assert!(store.check_pending_recovery().unwrap().is_none());
     let loaded_after_discard = open_vekta_file(&doc_path).unwrap();
     match loaded_after_discard.document.nodes.get(&rect_id) {
@@ -956,6 +1354,17 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
     // Case B (5s File Autosave ON): autosave writes r2 durably, then edit r3 arrives;
     // forced exit restores r3 while Discard drops only r3 back to durable r2.
     let mut autosaved_session = EditorSession::from_document(loaded_after_discard.document, true);
+    // Reopening the same document ID is a fresh editor activation: it gets a new
+    // generation and resets recovery state, so the retired generation stays fenced out.
+    const REOPENED_GENERATION: &str = "test-generation-reopened";
+    store
+        .activate_session(
+            autosaved_session.document().id,
+            REOPENED_GENERATION,
+            Some(doc_path_str.clone()),
+            true,
+        )
+        .unwrap();
     autosaved_session
         .apply_transaction(Transaction::new(
             autosaved_session.revision(),
@@ -977,6 +1386,7 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
     autosaved_session.mark_saved_at_revision(saved_r2.saved_revision, Some(saved_r2.title.clone()));
     store
         .checkpoint_after_save(
+            REOPENED_GENERATION,
             saved_r2.saved_revision,
             &autosaved_session
                 .to_recovery_snapshot(Some(doc_path_str), Some(saved_r2.created_at_unix_ms)),
@@ -995,7 +1405,11 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
         ))
         .unwrap();
     store
-        .append_records(autosaved_session.document().id, &[m3.recovery_record])
+        .append_records(
+            autosaved_session.document().id,
+            REOPENED_GENERATION,
+            &[m3.recovery_record],
+        )
         .unwrap();
 
     // Forced exit restores r3 (10 + 90 + 15 = 115)
@@ -1009,7 +1423,7 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
 
     // Discard drops r3 back to autosaved r2 (x = 100.0)
     store
-        .retire_document(autosaved_session.document().id)
+        .retire_document(autosaved_session.document().id, REOPENED_GENERATION)
         .unwrap();
     let reopened_b2 = open_vekta_file(&doc_path).unwrap();
     match reopened_b2.document.nodes.get(&rect_id) {

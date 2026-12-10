@@ -1,0 +1,63 @@
+name: Windows qualification report
+description: Report M02.5 native Windows qualification results for a released installer (gate 12 in issue #27).
+title: "[qualification] v0.2.0-alpha.5 on Windows 11"
+labels: ["qualification"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for qualifying a Vekta release build. Please complete as much of this
+        form as you can and write **pass** or **fail** (with details) for each item.
+        Do not attach private documents, personal information, or credentials.
+  - type: input
+    id: installer
+    attributes:
+      label: Installer and integrity
+      description: "Installer filename, release tag, and whether SHA256SUMS.txt matched (see docs/testing/release-integrity.md)."
+      placeholder: "Vekta_0.2.0-alpha.5_x64-setup.exe — checksum: pass/fail"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version/build, display resolution and scale (DPI), WebView2 Runtime version, input device (physical mouse model).
+      placeholder: "Windows 11 Pro 24H2 (26100), 1920x1080 @125%, WebView2 131.x, Logitech MX Master"
+    validations:
+      required: true
+  - type: textarea
+    id: layer-drag
+    attributes:
+      label: Physical-mouse layer dragging (Layers panel)
+      description: >
+        Pass/fail for each: reorder sibling layers; drop on row gap; reparent into a frame;
+        multi-selection reparent; locked-layer drop (must not mutate); drop onto own descendant
+        (must not mutate). Note whether Undo/Redo and save/reopen preserved order.
+  - type: textarea
+    id: narrator
+    attributes:
+      label: Windows Narrator keyboard workflow
+      description: >
+        Pass/fail for: menus reached and announced; Layers tree navigation (arrows), search, F2 rename,
+        Ctrl+Arrow reorder; sidebar collapse/restore; canvas object selection feedback.
+  - type: textarea
+    id: renderer
+    attributes:
+      label: Renderer recovery
+      description: >
+        Pass/fail for: switching GPU/CPU in the renderer control; any device-loss/surface-loss recovery
+        you observed; whether selection, camera, active page, and Undo survived.
+  - type: textarea
+    id: recovery
+    attributes:
+      label: Save / recovery / external conflict
+      description: >
+        Pass/fail for: save and reopen; external modification of the open file followed by Ctrl+S
+        (conflict prompt: Overwrite / Reload / Save As); kill the app mid-edit and recover on relaunch.
+  - type: textarea
+    id: verdict
+    attributes:
+      label: Overall verdict and notes
+      description: "PASS or FAIL overall, plus anything else you noticed (performance, scaling, crashes)."
+    validations:
+      required: true

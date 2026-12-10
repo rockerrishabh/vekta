@@ -8,6 +8,7 @@ export interface OpenDocumentPayload {
   document_json: string;
   created_at_unix_ms: number;
   updated_at_unix_ms: number;
+  file_fingerprint: string;
 }
 
 export interface SavedVektaFile {
@@ -17,6 +18,16 @@ export interface SavedVektaFile {
   created_at_unix_ms: number;
   updated_at_unix_ms: number;
 }
+
+export type SaveVektaOutcome =
+  | { status: "conflict"; current_fingerprint: string | null }
+  | { status: "saved"; saved: SavedVektaFile; fingerprint: string }
+  | {
+      status: "saved_with_recovery_warning";
+      saved: SavedVektaFile;
+      fingerprint: string;
+      warning: string;
+    };
 
 export interface PendingRecoveryPayload {
   document_id: string;
@@ -43,12 +54,20 @@ export async function saveVektaDocumentNative(params: {
   documentJson: string;
   snapshotJson: string;
   existingCreatedAt: number | null;
-}): Promise<SavedVektaFile> {
-  return invoke<SavedVektaFile>("save_vekta_document", {
+  generation: string;
+  expectedFingerprint: string | null;
+  overwriteConfirmed: boolean;
+  overwriteFingerprint: string | null;
+}): Promise<SaveVektaOutcome> {
+  return invoke<SaveVektaOutcome>("save_vekta_document", {
     path: params.path,
     documentJson: params.documentJson,
     snapshotJson: params.snapshotJson,
     existingCreatedAt: params.existingCreatedAt,
+    generation: params.generation,
+    expectedFingerprint: params.expectedFingerprint,
+    overwriteConfirmed: params.overwriteConfirmed,
+    overwriteFingerprint: params.overwriteFingerprint,
   });
 }
 
@@ -56,33 +75,57 @@ export async function openVektaDocumentNative(path: string): Promise<OpenDocumen
   return invoke<OpenDocumentPayload>("open_vekta_document", { path });
 }
 
-export async function recoveryInitSnapshotNative(snapshotJson: string): Promise<void> {
+export async function recoveryActivateSessionNative(
+  documentId: string,
+  generation: string,
+  filePath: string | null,
+  resetRecovery = false,
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("recovery_init_snapshot", { snapshotJson });
+  await invoke("recovery_activate_session", {
+    documentId,
+    generation,
+    filePath,
+    resetRecovery,
+  });
+}
+
+export async function recoveryInitSnapshotNative(
+  snapshotJson: string,
+  generation: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("recovery_init_snapshot", { snapshotJson, generation });
 }
 
 export async function recoveryAppendRecordsNative(
   documentId: string,
+  generation: string,
   recordsJson: string,
 ): Promise<number> {
   if (!isTauriRuntime()) return 0;
-  return invoke<number>("recovery_append_records", { documentId, recordsJson });
+  return invoke<number>("recovery_append_records", { documentId, generation, recordsJson });
 }
 
 export async function recoveryCompactCheckpointNative(
+  generation: string,
   checkpointRevision: number,
   snapshotJson: string,
 ): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return invoke<boolean>("recovery_compact_checkpoint", {
+    generation,
     checkpointRevision,
     snapshotJson,
   });
 }
 
-export async function recoveryRetireDocumentNative(documentId: string): Promise<void> {
+export async function recoveryRetireDocumentNative(
+  documentId: string,
+  generation: string,
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("recovery_retire_document", { documentId });
+  await invoke("recovery_retire_document", { documentId, generation });
 }
 
 export async function recoveryCheckPendingNative(): Promise<PendingRecoveryPayload | null> {

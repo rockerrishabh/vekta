@@ -49,6 +49,9 @@ pub enum CoreError {
     #[error("invalid geometry for node {node_id}: {reason}")]
     InvalidGeometry { node_id: NodeId, reason: String },
 
+    #[error("invalid document: {0}")]
+    InvalidDocument(String),
+
     #[error("invalid color hex string: {0}")]
     InvalidColor(String),
 

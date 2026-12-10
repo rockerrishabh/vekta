@@ -16,6 +16,222 @@ const DEFAULT_BLUE: [number, number, number] = [59, 130, 246];
 const WHITE_PAGE: [number, number, number] = [255, 255, 255];
 
 test.describe("Vekta Studio core UI workflows", () => {
+  test("global shortcuts do not edit the document behind a modal dialog", async ({
+    editorPage: page,
+  }) => {
+    await drawRectangle(page, {
+      xFrac: 0.35,
+      yFrac: 0.35,
+      wFrac: 0.2,
+      hFrac: 0.18,
+    });
+    const revision = await getRevisionNumber(page);
+
+    await page.getByText("File", { exact: true }).click();
+    await page.getByRole("menuitem", { name: "New Ctrl+N" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.keyboard.press("Control+z");
+
+    expect(await getRevisionNumber(page)).toBe(revision);
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+    await expect(page.getByRole("dialog")).toBeVisible();
+  });
+
+  test("editor menu actions share one transaction path with shortcuts", async ({
+    editorPage: page,
+  }) => {
+    await drawRectangle(page, {
+      xFrac: 0.35,
+      yFrac: 0.35,
+      wFrac: 0.2,
+      hFrac: 0.18,
+    });
+    const revision = await getRevisionNumber(page);
+
+    await page.getByText("Edit", { exact: true }).click();
+    await page.getByRole("menuitem", { name: "Duplicate" }).click();
+    const rectangles = page.getByRole("button", { name: "Rectangle 1", exact: true });
+    await expect(rectangles).toHaveCount(2);
+    expect(await getRevisionNumber(page)).toBe(revision + 1);
+
+    await page.keyboard.press("Control+z");
+    await expect(rectangles).toHaveCount(1);
+  });
+
+  test("menu keyboard navigation owns shortcuts until it closes", async ({ editorPage: page }) => {
+    await drawRectangle(page, {
+      xFrac: 0.35,
+      yFrac: 0.35,
+      wFrac: 0.2,
+      hFrac: 0.18,
+    });
+    const revision = await getRevisionNumber(page);
+
+    const editMenu = page.getByText("Edit", { exact: true });
+    await editMenu.focus();
+    await page.keyboard.press("ArrowDown");
+    const undoItem = page.getByRole("menuitem", { name: "Undo Ctrl+Z" });
+    await expect(undoItem).toBeFocused();
+
+    await page.keyboard.press("Control+z");
+    expect(await getRevisionNumber(page)).toBe(revision);
+    await expect(page.getByRole("button", { name: "Rectangle 1", exact: true })).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Control+z");
+    await expect(page.getByRole("button", { name: "Rectangle 1", exact: true })).toBeHidden();
+  });
+
+  test("object context menu dispatches through the shared command handler", async ({
+    editorPage: page,
+  }) => {
+    const { centerX, centerY } = await drawRectangle(page, {
+      xFrac: 0.35,
+      yFrac: 0.35,
+      wFrac: 0.2,
+      hFrac: 0.18,
+    });
+    const revision = await getRevisionNumber(page);
+
+    await page.mouse.click(centerX, centerY);
+    await page.mouse.click(centerX, centerY, { button: "right" });
+    const menu = page.getByRole("menu", { name: "Object context menu" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Duplicate" }).click();
+
+    await expect(page.getByRole("button", { name: "Rectangle 1", exact: true })).toHaveCount(2);
+    expect(await getRevisionNumber(page)).toBe(revision + 1);
+  });
+
+  test("Layers supports search and keyboard sibling reordering", async ({ editorPage: page }) => {
+    await drawRectangle(page, { xFrac: 0.3, yFrac: 0.3, wFrac: 0.12, hFrac: 0.12 });
+    await drawRectangle(page, { xFrac: 0.55, yFrac: 0.3, wFrac: 0.12, hFrac: 0.12 });
+
+    const search = page.getByRole("searchbox", { name: "Search layers" });
+    await search.fill("Rectangle 2");
+    await expect(page.getByRole("treeitem", { name: "Rectangle 1, rectangle" })).toBeHidden();
+    await expect(page.getByRole("treeitem", { name: "Rectangle 2, rectangle" })).toBeVisible();
+    await search.clear();
+
+    const rectangle1 = page.getByRole("treeitem", { name: "Rectangle 1, rectangle" });
+    const rectangle2 = page.getByRole("treeitem", { name: "Rectangle 2, rectangle" });
+    await rectangle2.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(rectangle1).toBeFocused();
+    const initialOrder = await getLayerOrder(page);
+    await page.keyboard.press("Control+ArrowUp");
+    await expect.poll(() => getLayerOrder(page)).toEqual([...initialOrder].reverse());
+  });
+
+  test("collapsing sidebars restores their preferred widths", async ({ editorPage: page }) => {
+    await drawRectangle(page, { xFrac: 0.35, yFrac: 0.35, wFrac: 0.12, hFrac: 0.12 });
+    const revision = await getRevisionNumber(page);
+    const layers = page.locator('[data-panel="layers"]');
+    const inspector = page.locator('[data-panel="inspector"]');
+    const preferredLayersWidth = await layers.evaluate(
+      (element) => element.getBoundingClientRect().width,
+    );
+    const preferredInspectorWidth = await inspector.evaluate(
+      (element) => element.getBoundingClientRect().width,
+    );
+
+    await page.getByRole("button", { name: "Collapse Layers panel" }).click();
+    await page.getByRole("button", { name: "Collapse Inspector panel" }).click();
+    await expect(layers).toHaveCSS("width", "34px");
+    await expect(inspector).toHaveCSS("width", "34px");
+
+    await drawRectangle(page, { xFrac: 0.55, yFrac: 0.35, wFrac: 0.12, hFrac: 0.12 });
+    expect(await getRevisionNumber(page)).toBe(revision + 1);
+
+    await page.getByRole("button", { name: "Expand Layers panel" }).click();
+    await page.getByRole("button", { name: "Expand Inspector panel" }).click();
+    expect(await layers.evaluate((element) => element.getBoundingClientRect().width)).toBe(
+      preferredLayersWidth,
+    );
+    expect(await inspector.evaluate((element) => element.getBoundingClientRect().width)).toBe(
+      preferredInspectorWidth,
+    );
+    expect(await getRevisionNumber(page)).toBe(revision + 1);
+    await expect(page.getByRole("button", { name: "Undo" })).toBeEnabled();
+  });
+
+  test("renderer reattachment preserves document, selection, and undo state", async ({
+    editorPage: page,
+  }) => {
+    const drawn = await drawRectangle(page, {
+      xFrac: 0.35,
+      yFrac: 0.35,
+      wFrac: 0.2,
+      hFrac: 0.18,
+    });
+    const revision = await getRevisionNumber(page);
+    const originalPixel = await sampleCanvasPixelAtClient(page, drawn.centerX, drawn.centerY);
+
+    await page.getByRole("button", { name: /vello_cpu/ }).click();
+    await page.waitForTimeout(1000);
+    await expect
+      .poll(async () => {
+        const gpu = await page.getByRole("button", { name: "vello_gpu" }).count();
+        const cpu = await page.getByRole("button", { name: /vello_cpu/ }).count();
+        return gpu + cpu;
+      })
+      .toBe(1);
+
+    expect(await getRevisionNumber(page)).toBe(revision);
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+    await expect(page.getByRole("button", { name: "Undo" })).toBeEnabled();
+    const recoveredPixel = await sampleCanvasPixelAtClient(page, drawn.centerX, drawn.centerY);
+    expect(recoveredPixel).toEqual(originalPixel);
+  });
+
+  test("canvas gestures cancel on lost pointer capture and window blur", async ({
+    editorPage: page,
+  }) => {
+    const revision = await getRevisionNumber(page);
+    const box = await getCanvasBox(page);
+    const canvas = page.locator('canvas[aria-label="Editor canvas"]');
+    await page.getByRole("button", { name: "Rectangle Tool" }).click();
+
+    await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.3);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5, { steps: 4 });
+    await canvas.dispatchEvent("lostpointercapture", { pointerId: 1 });
+    await page.mouse.up();
+    expect(await getRevisionNumber(page)).toBe(revision);
+    await expect(page.getByRole("button", { name: "Rectangle 1", exact: true })).toBeHidden();
+
+    await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.3);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5, { steps: 4 });
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await page.mouse.up();
+    expect(await getRevisionNumber(page)).toBe(revision);
+    await expect(page.getByRole("button", { name: "Rectangle 1", exact: true })).toBeHidden();
+  });
+
+  test("CPU fallback control retries GPU after automatic initialization failure", async ({
+    editorPage: page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "gpu", { configurable: true, value: undefined });
+    });
+    await page.goto("/?renderer=auto");
+
+    const rendererButton = page.getByRole("button", { name: /vello_cpu/ });
+    await expect(rendererButton).toBeVisible({ timeout: 20_000 });
+    await rendererButton.hover();
+    const tooltip = page.getByRole("tooltip");
+    await expect(tooltip).toContainText("Using CPU fallback");
+    await expect(tooltip).not.toContainText("Forced CPU fallback");
+
+    await rendererButton.click();
+    await expect(rendererButton).toBeVisible({ timeout: 20_000 });
+    await page.mouse.move(0, 0);
+    await rendererButton.hover();
+    await expect(tooltip).toContainText("Using CPU fallback");
+    await expect(tooltip).not.toContainText("Forced CPU fallback");
+  });
+
   test("draw, select through Layers, undo, and redo stay in sync", async ({ editorPage: page }) => {
     const { centerX, centerY } = await drawRectangle(page, {
       xFrac: 0.35,
@@ -420,6 +636,136 @@ test.describe("Vekta Studio core UI workflows", () => {
         );
       })
       .toBe(true);
+  });
+
+  test("layer drops released just outside a row resolve to the nearest insertion slot", async ({
+    editorPage: page,
+  }) => {
+    await drawRectangle(page, {
+      xFrac: 0.38,
+      yFrac: 0.36,
+      wFrac: 0.16,
+      hFrac: 0.18,
+    });
+    await drawFrame(page, {
+      xFrac: 0.32,
+      yFrac: 0.3,
+      wFrac: 0.28,
+      hFrac: 0.3,
+    });
+
+    const rectRow = page.locator('[data-layer-name="Rectangle 1"]');
+    const frameRow = page.locator('[data-layer-name="Frame 1"]');
+    const dropArea = page.getByTestId("layers-drop-area");
+    const frameBox = await frameRow.boundingBox();
+    const dropAreaBox = await dropArea.boundingBox();
+    expect(frameBox).not.toBeNull();
+    expect(dropAreaBox).not.toBeNull();
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Frame 1", "Rectangle 1"]);
+
+    const revisionBefore = await getRevisionNumber(page);
+    await rectRow.dragTo(dropArea, {
+      targetPosition: {
+        x: Math.round((dropAreaBox?.width ?? 0) / 2),
+        y: Math.round((frameBox?.y ?? 0) - (dropAreaBox?.y ?? 0) - 1),
+      },
+    });
+
+    await expect.poll(() => getLayerOrder(page)).toEqual(["Rectangle 1", "Frame 1"]);
+    expect(await getRevisionNumber(page)).toBe(revisionBefore + 1);
+  });
+
+  test("multi-selection reparenting preserves both world positions in one revision", async ({
+    editorPage: page,
+  }) => {
+    await drawFrame(page, {
+      xFrac: 0.28,
+      yFrac: 0.28,
+      wFrac: 0.42,
+      hFrac: 0.3,
+    });
+    const first = await drawRectangle(page, {
+      xFrac: 0.34,
+      yFrac: 0.36,
+      wFrac: 0.1,
+      hFrac: 0.12,
+    });
+    const second = await drawRectangle(page, {
+      xFrac: 0.5,
+      yFrac: 0.36,
+      wFrac: 0.1,
+      hFrac: 0.12,
+    });
+
+    const rectangle1 = page.locator('[data-layer-name="Rectangle 1"]');
+    const rectangle2 = page.locator('[data-layer-name="Rectangle 2"]');
+    const frame = page.locator('[data-layer-name="Frame 1"]');
+    await rectangle2.locator("[data-layer-label]").click();
+    await rectangle1.locator("[data-layer-label]").click({ modifiers: ["Shift"] });
+    await expect(rectangle1).toHaveAttribute("aria-selected", "true");
+    await expect(rectangle2).toHaveAttribute("aria-selected", "true");
+
+    const revisionBefore = await getRevisionNumber(page);
+    const firstBefore = await sampleCanvasPixelAtClient(page, first.centerX, first.centerY);
+    const secondBefore = await sampleCanvasPixelAtClient(page, second.centerX, second.centerY);
+    const frameBox = await frame.boundingBox();
+    expect(frameBox).not.toBeNull();
+    await rectangle1.dragTo(frame, {
+      targetPosition: {
+        x: Math.round((frameBox?.width ?? 0) / 2),
+        y: Math.round((frameBox?.height ?? 0) / 2),
+      },
+    });
+
+    await expect(rectangle1).toHaveAttribute("aria-level", "2");
+    await expect(rectangle2).toHaveAttribute("aria-level", "2");
+    await expect.poll(() => getRevisionNumber(page)).toBe(revisionBefore + 1);
+    const firstAfter = await sampleCanvasPixelAtClient(page, first.centerX, first.centerY);
+    const secondAfter = await sampleCanvasPixelAtClient(page, second.centerX, second.centerY);
+    expect(firstAfter).toEqual(firstBefore);
+    expect(secondAfter).toEqual(secondBefore);
+  });
+
+  test("locked layers and descendant-cycle drops do not mutate the document", async ({
+    editorPage: page,
+  }) => {
+    await drawFrame(page, {
+      xFrac: 0.3,
+      yFrac: 0.3,
+      wFrac: 0.35,
+      hFrac: 0.35,
+    });
+    await drawRectangle(page, {
+      xFrac: 0.38,
+      yFrac: 0.38,
+      wFrac: 0.1,
+      hFrac: 0.1,
+    });
+
+    const frame = page.locator('[data-layer-name="Frame 1"]');
+    const rectangle = page.locator('[data-layer-name="Rectangle 1"]');
+    const frameBox = await frame.boundingBox();
+    expect(frameBox).not.toBeNull();
+    await rectangle.dragTo(frame, {
+      targetPosition: {
+        x: Math.round((frameBox?.width ?? 0) / 2),
+        y: Math.round((frameBox?.height ?? 0) / 2),
+      },
+    });
+    await expect(rectangle).toHaveAttribute("aria-level", "2");
+
+    const revisionBeforeCycleDrop = await getRevisionNumber(page);
+    await frame.dragTo(rectangle, { targetPosition: { x: 8, y: 2 } });
+    await expect(frame).toHaveAttribute("aria-level", "1");
+    await expect(rectangle).toHaveAttribute("aria-level", "2");
+    expect(await getRevisionNumber(page)).toBe(revisionBeforeCycleDrop);
+
+    await rectangle.locator("button[aria-label='Lock Rectangle 1']").click();
+    await expect(rectangle).toHaveAttribute("draggable", "false");
+    const revisionBeforeLockedDrop = await getRevisionNumber(page);
+    await rectangle.dragTo(frame);
+    await expect.poll(() => getRevisionNumber(page)).toBe(revisionBeforeLockedDrop);
+    await expect(rectangle).toHaveAttribute("aria-level", "2");
   });
 
   test("resizable Layers and Inspector panels persist locally, preserve >=320px canvas, double-click reset, keep undo untouched, and keep canvas coordinates under pointer", async ({

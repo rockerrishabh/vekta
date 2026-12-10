@@ -30,11 +30,13 @@ interface EditorCanvasProps {
   guidesVisible: boolean;
   spacePressed: boolean;
   canvasHandleRef: RefObject<EditorCanvasHandle | null>;
+  gpuRecoverySignal: number;
+  gpuManualRetrySignal: number;
   onBackendChange: (backend: ActiveBackend, fallbackReason: string | null) => void;
   onToolSync: (tool: CanvasTool) => void;
   onToggleGuides: () => void;
   onViewStateSync: () => void;
-  onTransactionCommitted: () => void;
+  onTransactionCommitted: (operationError?: string) => void;
 }
 
 interface PointerDownPayload {
@@ -58,6 +60,8 @@ export function EditorCanvas({
   guidesVisible,
   spacePressed,
   canvasHandleRef,
+  gpuRecoverySignal,
+  gpuManualRetrySignal,
   onBackendChange,
   onToolSync,
   onToggleGuides,
@@ -70,6 +74,7 @@ export function EditorCanvas({
   const leftRulerRef = useRef<HTMLCanvasElement | null>(null);
 
   const cursorCssRef = useRef<{ x: number; y: number } | null>(null);
+  const activeGestureRef = useRef(false);
   const pageDimsRef = useRef({ width: pageWidth, height: pageHeight });
   useEffect(() => {
     pageDimsRef.current = { width: pageWidth, height: pageHeight };
@@ -93,13 +98,42 @@ export function EditorCanvas({
   const [gpuFallbackFlavor, setGpuFallbackFlavor] = useState<{
     pref: RendererPreference;
     forcedCpu: boolean;
-  }>({ pref: preference, forcedCpu: false });
+    reason: string | null;
+    manualRetrySignal: number;
+  }>({ pref: preference, forcedCpu: false, reason: null, manualRetrySignal: gpuManualRetrySignal });
+  const [gpuRecoveryNonce, setGpuRecoveryNonce] = useState(0);
+  const gpuRecoveryAttemptedRef = useRef(false);
+  const lastObservedDeviceLossRef = useRef<string | null>(null);
+  const previousGpuRecoverySignalRef = useRef(gpuRecoverySignal);
 
   // Derive canvas flavor cleanly without cascading setState-in-effect.
   const canvasFlavor: "gpu" | "cpu" =
-    preference === "cpu" || (gpuFallbackFlavor.pref === preference && gpuFallbackFlavor.forcedCpu)
+    preference === "cpu" ||
+    (gpuFallbackFlavor.pref === preference &&
+      gpuFallbackFlavor.manualRetrySignal === gpuManualRetrySignal &&
+      gpuFallbackFlavor.forcedCpu)
       ? "cpu"
       : "gpu";
+
+  const requestGpuRecovery = useCallback(
+    (reason: string) => {
+      if (canvasFlavor !== "gpu") return;
+      if (gpuRecoveryAttemptedRef.current) {
+        callbacksRef.current.onBackendChange("initializing", `GPU recovery failed: ${reason}`);
+        setGpuFallbackFlavor({
+          pref: preference,
+          forcedCpu: true,
+          reason: `GPU recovery failed: ${reason}`,
+          manualRetrySignal: gpuManualRetrySignal,
+        });
+        return;
+      }
+      gpuRecoveryAttemptedRef.current = true;
+      callbacksRef.current.onBackendChange("initializing", `Recovering GPU: ${reason}`);
+      setGpuRecoveryNonce((attempt) => attempt + 1);
+    },
+    [canvasFlavor, gpuManualRetrySignal, preference],
+  );
 
   const [cursorStyle, setCursorStyle] = useState<string>("default");
   const [zoomPercent, setZoomPercent] = useState<number>(100);
@@ -170,6 +204,23 @@ export function EditorCanvas({
     }
   }, [redrawRulers]);
 
+  const cancelActiveGesture = useCallback(() => {
+    if (!activeGestureRef.current) return;
+    activeGestureRef.current = false;
+    try {
+      engine.cancel_gesture();
+    } catch (err) {
+      callbacksRef.current.onTransactionCommitted(err instanceof Error ? err.message : String(err));
+    }
+    refreshCanvasCursor();
+    syncCameraAndRulers();
+  }, [engine, refreshCanvasCursor, syncCameraAndRulers]);
+
+  useEffect(() => {
+    window.addEventListener("blur", cancelActiveGesture);
+    return () => window.removeEventListener("blur", cancelActiveGesture);
+  }, [cancelActiveGesture]);
+
   useImperativeHandle(
     canvasHandleRef,
     () => ({
@@ -218,6 +269,42 @@ export function EditorCanvas({
   }, [redrawRulers, pageWidth, pageHeight]);
 
   useEffect(() => {
+    if (previousGpuRecoverySignalRef.current === gpuRecoverySignal) return;
+    previousGpuRecoverySignalRef.current = gpuRecoverySignal;
+    requestGpuRecovery(`render failed (${gpuRecoverySignal})`);
+  }, [gpuRecoverySignal, requestGpuRecovery]);
+
+  useEffect(() => {
+    gpuRecoveryAttemptedRef.current = false;
+    lastObservedDeviceLossRef.current = null;
+  }, [gpuManualRetrySignal, preference]);
+
+  useEffect(() => {
+    if (canvasFlavor !== "gpu") {
+      lastObservedDeviceLossRef.current = null;
+      return;
+    }
+    const timer = window.setInterval(() => {
+      let reason: string | null;
+      try {
+        reason = engine.gpu_device_lost_reason() ?? null;
+      } catch (err) {
+        requestGpuRecovery(err instanceof Error ? err.message : String(err));
+        return;
+      }
+      if (!reason) {
+        lastObservedDeviceLossRef.current = null;
+        return;
+      }
+      if (lastObservedDeviceLossRef.current !== reason) {
+        lastObservedDeviceLossRef.current = reason;
+        requestGpuRecovery(`device lost: ${reason}`);
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [canvasFlavor, engine, requestGpuRecovery]);
+
+  useEffect(() => {
     let cancelled = false;
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -258,7 +345,12 @@ export function EditorCanvas({
           if (cancelled) return;
           const reason = err instanceof Error ? err.message : String(err);
           callbacksRef.current.onBackendChange("cpu", reason);
-          setGpuFallbackFlavor({ pref: preference, forcedCpu: true });
+          setGpuFallbackFlavor({
+            pref: preference,
+            forcedCpu: true,
+            reason,
+            manualRetrySignal: gpuManualRetrySignal,
+          });
         }
       } else {
         try {
@@ -275,7 +367,11 @@ export function EditorCanvas({
           refreshCanvasCursor();
           callbacksRef.current.onBackendChange(
             "cpu",
-            preference === "cpu" ? "Forced CPU fallback" : null,
+            (gpuFallbackFlavor.pref === preference &&
+            gpuFallbackFlavor.forcedCpu &&
+            gpuFallbackFlavor.manualRetrySignal === gpuManualRetrySignal
+              ? gpuFallbackFlavor.reason
+              : null) ?? (preference === "cpu" ? "Forced CPU fallback" : null),
           );
         } catch (err) {
           if (cancelled) return;
@@ -290,7 +386,19 @@ export function EditorCanvas({
       cancelled = true;
       engine.detach_backend();
     };
-  }, [canvasFlavor, engine, preference, refreshCanvasCursor, syncCameraAndRulers]);
+  }, [
+    canvasFlavor,
+    engine,
+    gpuRecoveryNonce,
+    gpuManualRetrySignal,
+    gpuFallbackFlavor.reason,
+    gpuFallbackFlavor.pref,
+    gpuFallbackFlavor.forcedCpu,
+    gpuFallbackFlavor.manualRetrySignal,
+    preference,
+    refreshCanvasCursor,
+    syncCameraAndRulers,
+  ]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -310,12 +418,14 @@ export function EditorCanvas({
         syncCameraAndRulers();
       } catch (err) {
         console.error("Canvas resize render error:", err);
+        const reason = err instanceof Error ? err.message : String(err);
+        if (reason.includes("GPU_RECOVERY_REQUIRED:")) requestGpuRecovery(reason);
       }
     });
 
     observer.observe(container);
     return () => observer.disconnect();
-  }, [engine, canvasFlavor, syncCameraAndRulers]);
+  }, [engine, canvasFlavor, requestGpuRecovery, syncCameraAndRulers]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -371,11 +481,20 @@ export function EditorCanvas({
     if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
-    engine.start_ruler_guide(axis, x, y);
+    activeGestureRef.current = true;
+    try {
+      engine.start_ruler_guide(axis, x, y);
+    } catch (err) {
+      cancelActiveGesture();
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      callbacksRef.current.onTransactionCommitted(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleRulerPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    if (!activeGestureRef.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
     cursorCssRef.current = { x, y };
     engine.move_ruler_guide(x, y);
@@ -383,10 +502,25 @@ export function EditorCanvas({
   };
 
   const handleRulerPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    if (!activeGestureRef.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    activeGestureRef.current = false;
     e.currentTarget.releasePointerCapture(e.pointerId);
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
-    const committed = engine.finish_ruler_guide(x, y);
+    let committed: boolean;
+    try {
+      committed = engine.finish_ruler_guide(x, y);
+    } catch (err) {
+      try {
+        engine.cancel_gesture();
+      } catch (cancelError) {
+        callbacksRef.current.onTransactionCommitted(
+          cancelError instanceof Error ? cancelError.message : String(cancelError),
+        );
+      }
+      callbacksRef.current.onTransactionCommitted(err instanceof Error ? err.message : String(err));
+      syncCameraAndRulers();
+      return;
+    }
     syncCameraAndRulers();
     if (committed) {
       callbacksRef.current.onViewStateSync();
@@ -395,11 +529,10 @@ export function EditorCanvas({
   };
 
   const handleRulerPointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    cancelActiveGesture();
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    engine.cancel_gesture();
-    syncCameraAndRulers();
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -413,16 +546,27 @@ export function EditorCanvas({
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
     engine.set_space_pan(spacePressed);
-    const raw = engine.pointer_down_ex(
-      x,
-      y,
-      e.button,
-      e.shiftKey,
-      e.ctrlKey || e.metaKey,
-      e.altKey,
-      Math.max(1, e.detail),
-    );
-    const res = JSON.parse(raw) as PointerDownPayload;
+    activeGestureRef.current = true;
+    let res: PointerDownPayload;
+    try {
+      const raw = engine.pointer_down_ex(
+        x,
+        y,
+        e.button,
+        e.shiftKey,
+        e.ctrlKey || e.metaKey,
+        e.altKey,
+        Math.max(1, e.detail),
+      );
+      res = JSON.parse(raw) as PointerDownPayload;
+    } catch (err) {
+      cancelActiveGesture();
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      callbacksRef.current.onTransactionCommitted(err instanceof Error ? err.message : String(err));
+      return;
+    }
     refreshCanvasCursor();
     syncCameraAndRulers();
     if (res.selection_changed) {
@@ -440,12 +584,22 @@ export function EditorCanvas({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activeGestureRef.current) return;
+    activeGestureRef.current = false;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
-    const raw = engine.pointer_up_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
+    let raw: string;
+    try {
+      raw = engine.pointer_up_ex(x, y, e.shiftKey, e.ctrlKey || e.metaKey, e.altKey);
+    } catch (err) {
+      callbacksRef.current.onTransactionCommitted(err instanceof Error ? err.message : String(err));
+      refreshCanvasCursor();
+      syncCameraAndRulers();
+      return;
+    }
     const res = JSON.parse(raw) as PointerUpPayload;
     callbacksRef.current.onToolSync(res.active_tool);
     refreshCanvasCursor();
@@ -459,12 +613,10 @@ export function EditorCanvas({
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    cancelActiveGesture();
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    engine.cancel_gesture();
-    refreshCanvasCursor();
-    syncCameraAndRulers();
   };
 
   const handlePointerLeave = () => {
@@ -487,6 +639,7 @@ export function EditorCanvas({
         onPointerMove={handleRulerPointerMove}
         onPointerUp={handleRulerPointerUp}
         onPointerCancel={handleRulerPointerCancel}
+        onLostPointerCapture={cancelActiveGesture}
         className="block h-5 w-full select-none cursor-ns-resize touch-none"
       />
 
@@ -498,6 +651,7 @@ export function EditorCanvas({
         onPointerMove={handleRulerPointerMove}
         onPointerUp={handleRulerPointerUp}
         onPointerCancel={handleRulerPointerCancel}
+        onLostPointerCapture={cancelActiveGesture}
         className="block h-full w-5 select-none cursor-ew-resize touch-none"
       />
 
@@ -517,6 +671,7 @@ export function EditorCanvas({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
+          onLostPointerCapture={cancelActiveGesture}
           onPointerLeave={handlePointerLeave}
         />
 

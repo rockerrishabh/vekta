@@ -1,0 +1,26 @@
+[package]
+name = "vekta-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+serde_json = "=1.0.157"
+
+[dependencies.vekta-core]
+path = "../crates/vekta-core"
+
+# Use independent workspace for fuzzers
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "document_parsers"
+path = "fuzz_targets/document_parsers.rs"
+test = false
+doc = false
+bench = false

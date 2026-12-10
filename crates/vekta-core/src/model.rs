@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use kurbo::{Affine, Point, Rect};
 use peniko::Color;
@@ -13,6 +13,9 @@ use crate::math::{
 
 /// Current schema version for serialized `Document` payloads.
 pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
+pub const MAX_DOCUMENT_NODES: usize = 100_000;
+pub const MAX_HIERARCHY_DEPTH: usize = 256;
+pub const MAX_DOCUMENT_GUIDES: usize = 100_000;
 
 fn default_true() -> bool {
     true
@@ -473,9 +476,264 @@ pub struct Document {
     pub nodes: BTreeMap<NodeId, Node>,
 }
 
+fn validate_dimensions(id: NodeId, width: f64, height: f64) -> Result<(), CoreError> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(CoreError::InvalidGeometry {
+            node_id: id,
+            reason: "width and height must be finite and positive".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_geometry(
+    id: NodeId,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    rotation_deg: f64,
+) -> Result<(), CoreError> {
+    validate_dimensions(id, width, height)?;
+    if !x.is_finite() || !y.is_finite() || !rotation_deg.is_finite() {
+        return Err(CoreError::InvalidGeometry {
+            node_id: id,
+            reason: "position and rotation must be finite".to_string(),
+        });
+    }
+    Ok(())
+}
+
 impl Document {
     pub const DEFAULT_PAGE_WIDTH: f64 = 1440.0;
     pub const DEFAULT_PAGE_HEIGHT: f64 = 900.0;
+
+    /// Validates scene-graph ownership, references, geometry, and resource bounds.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let invalid = |message: String| CoreError::InvalidDocument(message);
+        if self.schema_version == 0 {
+            return Err(invalid("schema_version must be at least 1".to_string()));
+        }
+        if self.schema_version > CURRENT_DOCUMENT_SCHEMA_VERSION {
+            return Err(CoreError::UnsupportedNewerFormat {
+                found: self.schema_version,
+                max_supported: CURRENT_DOCUMENT_SCHEMA_VERSION,
+            });
+        }
+        if self.id.0.is_nil() {
+            return Err(invalid("document id must not be nil".to_string()));
+        }
+        if self.pages.is_empty() {
+            return Err(invalid(
+                "document must contain at least one page".to_string(),
+            ));
+        }
+        if self.pages.len() > MAX_DOCUMENT_NODES || self.nodes.len() > MAX_DOCUMENT_NODES {
+            return Err(invalid(format!(
+                "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
+            )));
+        }
+
+        let page_ids: HashSet<NodeId> = self.pages.iter().copied().collect();
+        if page_ids.len() != self.pages.len() {
+            return Err(invalid("page list contains duplicate ids".to_string()));
+        }
+        let mut owners = HashMap::new();
+        let mut all_ids: HashSet<NodeId> = HashSet::with_capacity(self.nodes.len());
+        let mut guide_count = 0usize;
+
+        for (&key, node) in &self.nodes {
+            if key.0.is_nil() {
+                return Err(invalid("node id must not be nil".to_string()));
+            }
+            if key != node.id() {
+                return Err(invalid(format!(
+                    "node map key {key} does not match contained node id {}",
+                    node.id()
+                )));
+            }
+            all_ids.insert(key);
+
+            match node {
+                Node::Page(page) => {
+                    validate_dimensions(page.id, page.width, page.height)?;
+                    if !page_ids.contains(&page.id) {
+                        return Err(invalid(format!(
+                            "page node {} is missing from the page list",
+                            page.id
+                        )));
+                    }
+                    guide_count = guide_count.saturating_add(page.guides.len());
+                    if guide_count > MAX_DOCUMENT_GUIDES {
+                        return Err(invalid(format!(
+                            "document exceeds the maximum of {MAX_DOCUMENT_GUIDES} guides"
+                        )));
+                    }
+                    for guide in &page.guides {
+                        if guide.id.0.is_nil() {
+                            return Err(invalid("guide id must not be nil".to_string()));
+                        }
+                        if !guide.position.is_finite() {
+                            return Err(invalid(format!(
+                                "guide {} has a non-finite position",
+                                guide.id
+                            )));
+                        }
+                    }
+                }
+                Node::Frame(frame) => {
+                    validate_geometry(
+                        frame.id,
+                        frame.x,
+                        frame.y,
+                        frame.width,
+                        frame.height,
+                        frame.rotation_deg,
+                    )?;
+                }
+                Node::Group(group) => {
+                    validate_geometry(
+                        group.id,
+                        group.x,
+                        group.y,
+                        group.width,
+                        group.height,
+                        group.rotation_deg,
+                    )?;
+                }
+                Node::Rect(rect) => {
+                    validate_geometry(
+                        rect.id,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        rect.rotation_deg,
+                    )?;
+                }
+            }
+
+            if let Some(children) = node.children() {
+                let mut local_children = HashSet::with_capacity(children.len());
+                for &child_id in children {
+                    if !local_children.insert(child_id) {
+                        return Err(invalid(format!(
+                            "container {key} lists child {child_id} more than once"
+                        )));
+                    }
+                    let Some(child) = self.nodes.get(&child_id) else {
+                        return Err(invalid(format!(
+                            "container {key} references missing child {child_id}"
+                        )));
+                    };
+                    if matches!(child, Node::Page(_)) {
+                        return Err(invalid(format!(
+                            "page {child_id} cannot be owned by container {key}"
+                        )));
+                    }
+                    if let Some(previous_parent) = owners.insert(child_id, key) {
+                        return Err(invalid(format!(
+                            "node {child_id} is owned by both {previous_parent} and {key}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        for &page_id in &self.pages {
+            if !matches!(self.nodes.get(&page_id), Some(Node::Page(_))) {
+                return Err(invalid(format!(
+                    "page list references missing or non-page node {page_id}"
+                )));
+            }
+            if owners.contains_key(&page_id) {
+                return Err(invalid(format!("page {page_id} has a parent container")));
+            }
+        }
+        for (&node_id, node) in &self.nodes {
+            if matches!(node, Node::Page(_)) {
+                if !page_ids.contains(&node_id) {
+                    return Err(invalid(format!(
+                        "page node {node_id} is missing from the page list"
+                    )));
+                }
+            } else if !owners.contains_key(&node_id) {
+                return Err(invalid(format!("node {node_id} has no parent container")));
+            }
+        }
+        for &page_id in self.nodes.keys() {
+            if let Some(Node::Page(page)) = self.nodes.get(&page_id) {
+                for guide in &page.guides {
+                    if !all_ids.insert(guide.id) {
+                        return Err(invalid(format!(
+                            "guide id {} duplicates another document id",
+                            guide.id
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(active_page) = self.legacy_active_page
+            && !matches!(self.nodes.get(&active_page), Some(Node::Page(_)))
+        {
+            return Err(invalid(format!(
+                "legacy active_page references missing or non-page node {active_page}"
+            )));
+        }
+
+        let mut colors = HashMap::with_capacity(self.nodes.len());
+        for &start in self.nodes.keys() {
+            let mut path = Vec::new();
+            let mut current = start;
+            loop {
+                match colors.get(&current) {
+                    Some(1) => {
+                        return Err(invalid(format!(
+                            "scene graph contains a cycle through node {current}"
+                        )));
+                    }
+                    Some(2) => break,
+                    _ => {}
+                }
+                colors.insert(current, 1);
+                path.push(current);
+                let Some(&parent_id) = owners.get(&current) else {
+                    break;
+                };
+                current = parent_id;
+            }
+            for node_id in path {
+                colors.insert(node_id, 2);
+            }
+        }
+
+        let mut reachable = HashSet::with_capacity(self.nodes.len());
+        let mut pending: Vec<(NodeId, usize)> =
+            self.pages.iter().copied().map(|id| (id, 0)).collect();
+        while let Some((node_id, depth)) = pending.pop() {
+            if depth > MAX_HIERARCHY_DEPTH {
+                return Err(invalid(format!(
+                    "scene hierarchy exceeds the maximum depth of {MAX_HIERARCHY_DEPTH}"
+                )));
+            }
+            if !reachable.insert(node_id) {
+                return Err(invalid(format!(
+                    "scene graph reaches node {node_id} more than once"
+                )));
+            }
+            if let Some(children) = self.nodes.get(&node_id).and_then(Node::children) {
+                pending.extend(children.iter().copied().map(|id| (id, depth + 1)));
+            }
+        }
+        if reachable.len() != self.nodes.len() {
+            return Err(invalid(format!(
+                "scene contains {} unreachable nodes",
+                self.nodes.len() - reachable.len()
+            )));
+        }
+
+        Ok(())
+    }
 
     /// Creates a new blank document with one default 1440x900 white `Page 1`.
     #[must_use]

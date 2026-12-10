@@ -1,14 +1,12 @@
 import {
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cpu,
-  FilePlus2,
-  FolderOpen,
   Frame,
   Gpu,
   MousePointer2,
   Redo2,
-  Save,
-  SaveAll,
   Square,
   Undo2,
 } from "lucide-react";
@@ -61,6 +59,7 @@ import {
   pickOpenVektaPath,
   pickSaveVektaPath,
   recoveryAppendRecordsNative,
+  recoveryActivateSessionNative,
   recoveryCheckPendingNative,
   recoveryCompactCheckpointNative,
   recoveryInitSnapshotNative,
@@ -71,6 +70,139 @@ import {
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
 type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
+type PendingFileConflict = {
+  path: string;
+  expectedFingerprint: string | null;
+  currentFingerprint: string | null;
+};
+type SaveRetryOptions = {
+  targetPath?: string;
+  expectedFingerprint?: string | null;
+  overwriteConfirmed?: boolean;
+  overwriteFingerprint?: string | null;
+};
+
+type EditorAction =
+  | "new"
+  | "open"
+  | "save"
+  | "save-as"
+  | "undo"
+  | "redo"
+  | "copy"
+  | "paste"
+  | "duplicate"
+  | "delete"
+  | "group"
+  | "ungroup"
+  | "zoom-in"
+  | "zoom-out"
+  | "zoom-100"
+  | "zoom-selection"
+  | "fit-page"
+  | "toggle-guides"
+  | "tool-select"
+  | "tool-rectangle"
+  | "tool-frame";
+
+type EditorMenuItem = {
+  label: string;
+  action: EditorAction;
+  shortcut?: string;
+  disabled?: boolean;
+};
+
+function EditorMenu({
+  label,
+  items,
+  onAction,
+}: {
+  label: string;
+  items: EditorMenuItem[];
+  onAction: (action: EditorAction) => void;
+}) {
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (
+        detailsRef.current?.open &&
+        event.target instanceof Node &&
+        !detailsRef.current.contains(event.target)
+      ) {
+        detailsRef.current.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, []);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDetailsElement>) => {
+    const details = detailsRef.current;
+    if (!details) return;
+    const menuItems = Array.from(
+      details.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    const currentIndex = menuItems.indexOf(event.target as HTMLButtonElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      details.open = false;
+      details.querySelector("summary")?.focus();
+    } else if (event.target === details.querySelector("summary") && event.key === "ArrowDown") {
+      event.preventDefault();
+      details.open = true;
+      menuItems[0]?.focus();
+    } else if (event.key === "ArrowDown" && currentIndex >= 0) {
+      event.preventDefault();
+      menuItems[(currentIndex + 1) % menuItems.length]?.focus();
+    } else if (event.key === "ArrowUp" && currentIndex >= 0) {
+      event.preventDefault();
+      menuItems[(currentIndex - 1 + menuItems.length) % menuItems.length]?.focus();
+    } else if (event.key === "Home" && currentIndex >= 0) {
+      event.preventDefault();
+      menuItems[0]?.focus();
+    } else if (event.key === "End" && currentIndex >= 0) {
+      event.preventDefault();
+      menuItems.at(-1)?.focus();
+    }
+  };
+
+  return (
+    <details ref={detailsRef} className="relative" onKeyDown={handleKeyDown}>
+      <summary
+        aria-haspopup="menu"
+        className="list-none rounded px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer"
+      >
+        {label}
+      </summary>
+      <div
+        role="menu"
+        aria-label={`${label} menu`}
+        className="absolute left-0 top-full z-50 mt-1 min-w-48 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+      >
+        {items.map((item) => (
+          <button
+            key={item.action}
+            type="button"
+            role="menuitem"
+            disabled={item.disabled}
+            onClick={() => {
+              if (detailsRef.current) detailsRef.current.open = false;
+              detailsRef.current?.querySelector("summary")?.focus();
+              onAction(item.action);
+            }}
+            className="flex w-full items-center justify-between gap-5 rounded px-2 py-1.5 text-left text-xs hover:bg-accent disabled:opacity-45 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <span>{item.label}</span>
+            {item.shortcut && (
+              <span className="text-[10px] text-muted-foreground">{item.shortcut}</span>
+            )}
+          </button>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 const RECOVERY_COMPACTION_TX_INTERVAL = 25;
 const FILE_AUTOSAVE_IDLE_MS = 5000;
@@ -84,22 +216,33 @@ function resolveInitialRendererPreference(): RendererPreference {
 export function EditorShell() {
   const [engine, setEngine] = useState<VektaWasmEngine | null>(null);
   const [view, setView] = useState<EditorViewState | null>(null);
+  const [nativeSessionReady, setNativeSessionReady] = useState(() => !isTauriRuntime());
   const [tool, setTool] = useState<CanvasTool>("select");
   const [renderPref, setRenderPref] = useState<RendererPreference>(
     resolveInitialRendererPreference,
   );
+  const [gpuRecoverySignal, setGpuRecoverySignal] = useState(0);
+  const [gpuManualRetrySignal, setGpuManualRetrySignal] = useState(0);
   const [activeBackend, setActiveBackend] = useState<ActiveBackend>("initializing");
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
   const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
+  const [currentFileFingerprint, setCurrentFileFingerprint] = useState<string | null>(null);
   const [createdAtUnixMs, setCreatedAtUnixMs] = useState<number | null>(null);
   const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [dirtyGuardIntent, setDirtyGuardIntent] = useState<PendingIntent | null>(null);
+  const [pendingFileConflict, setPendingFileConflict] = useState<PendingFileConflict | null>(null);
+  const [confirmConflictReload, setConfirmConflictReload] = useState(false);
   const [pendingRecovery, setPendingRecovery] = useState<PendingRecoveryPayload | null>(null);
   const [spacePressed, setSpacePressed] = useState<boolean>(false);
+  const [layersCollapsed, setLayersCollapsed] = useState(false);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const [contextMenuPosition, setContextMenuPosition] = useState<{ x: number; y: number } | null>(
+    null,
+  );
   const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(false);
   const [preferredLayersWidth, setPreferredLayersWidth] = useState<number>(() =>
     readStoredPanelWidth(
@@ -132,14 +275,42 @@ export function EditorShell() {
   const autosaveEnabledRef = useRef(false);
   const createdAtUnixMsRef = useRef<number | null>(null);
   const saveLockRef = useRef<Promise<boolean>>(Promise.resolve(false));
+  const lifecycleLockRef = useRef<Promise<void>>(Promise.resolve());
   const engineRef = useRef<VektaWasmEngine | null>(null);
+  const sessionGenerationRef = useRef("");
   const currentFilePathRef = useRef<string | null>(null);
+  const currentFileFingerprintRef = useRef<string | null>(null);
+  const lastSaveConflictRef = useRef(false);
+
+  useEffect(() => {
+    if (!contextMenuPosition) return;
+    document
+      .querySelector<HTMLButtonElement>(
+        "[data-editor-context-menu] [role='menuitem']:not(:disabled)",
+      )
+      ?.focus();
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        !document.querySelector("[data-editor-context-menu]")?.contains(event.target)
+      ) {
+        setContextMenuPosition(null);
+      }
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, [contextMenuPosition]);
+  const conflictIntentRef = useRef<PendingIntent | null>(null);
   const commitInspectorRef = useRef<(() => void) | null>(null);
   const canvasHandleRef = useRef<EditorCanvasHandle | null>(null);
 
   useEffect(() => {
     currentFilePathRef.current = currentFilePath;
   }, [currentFilePath]);
+
+  useEffect(() => {
+    currentFileFingerprintRef.current = currentFileFingerprint;
+  }, [currentFileFingerprint]);
 
   useEffect(() => {
     createdAtUnixMsRef.current = createdAtUnixMs;
@@ -191,6 +362,15 @@ export function EditorShell() {
     return run;
   }, []);
 
+  const enqueueLifecycle = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = lifecycleLockRef.current.then(task, task);
+    lifecycleLockRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }, []);
+
   const syncViewFromEngine = useCallback((eng: VektaWasmEngine) => {
     const parsed = JSON.parse(eng.view_state_json()) as EditorViewState;
     setView(parsed);
@@ -207,6 +387,7 @@ export function EditorShell() {
 
     recoveryCompactionRunningRef.current = true;
     const prevCount = txSinceCheckpointRef.current;
+    const generation = sessionGenerationRef.current;
     try {
       const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
       const ckptRev = currentView.revision;
@@ -216,11 +397,14 @@ export function EditorShell() {
         createdAt !== null ? BigInt(createdAt) : null,
       );
       txSinceCheckpointRef.current = 0;
-      await recoveryCompactCheckpointNative(ckptRev, snapshotJson);
+      await recoveryCompactCheckpointNative(generation, ckptRev, snapshotJson);
+      if (sessionGenerationRef.current !== generation || engineRef.current !== eng) return;
       setRecoveryError(null);
     } catch (err) {
-      txSinceCheckpointRef.current = Math.max(txSinceCheckpointRef.current, prevCount);
-      setRecoveryError(err instanceof Error ? err.message : String(err));
+      if (sessionGenerationRef.current === generation && engineRef.current === eng) {
+        txSinceCheckpointRef.current = Math.max(txSinceCheckpointRef.current, prevCount);
+        setRecoveryError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       recoveryCompactionRunningRef.current = false;
     }
@@ -234,6 +418,7 @@ export function EditorShell() {
       return;
     }
     recoveryQueueRunningRef.current = true;
+    let activeGeneration: string | null = null;
     try {
       do {
         recoveryFlushNeededRef.current = false;
@@ -242,36 +427,79 @@ export function EditorShell() {
         if (records.length === 0) break;
 
         const targetDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-        const ackedRevision = await recoveryAppendRecordsNative(targetDocId, recordsJson);
+        const generation = sessionGenerationRef.current;
+        activeGeneration = generation;
+        const ackedRevision = await recoveryAppendRecordsNative(
+          targetDocId,
+          generation,
+          recordsJson,
+        );
+        if (
+          engineRef.current !== eng ||
+          sessionGenerationRef.current !== generation ||
+          (JSON.parse(eng.view_state_json()) as EditorViewState).document_id !== targetDocId
+        ) {
+          continue;
+        }
         eng.ack_journal_revision(targetDocId, BigInt(ackedRevision));
         setRecoveryPendingCount(eng.pending_journal_count());
         setRecoveryError(null);
       } while (recoveryFlushNeededRef.current);
       await maybeCompactRecovery();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setRecoveryError(msg);
-      setRecoveryPendingCount(eng.pending_journal_count());
+      if (engineRef.current === eng && sessionGenerationRef.current === activeGeneration) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setRecoveryError(msg);
+        setRecoveryPendingCount(eng.pending_journal_count());
+      }
     } finally {
       recoveryQueueRunningRef.current = false;
     }
   }, [maybeCompactRecovery]);
 
   const initNativeRecoverySnapshot = useCallback(
-    async (eng: VektaWasmEngine, filePath: string | null, createdAt: number | null) => {
+    async (
+      eng: VektaWasmEngine,
+      filePath: string | null,
+      createdAt: number | null,
+      generation: string,
+    ) => {
       if (!isTauriRuntime()) return;
       try {
         const snapshotJson = eng.export_snapshot_json(
           filePath,
           createdAt !== null ? BigInt(createdAt) : null,
         );
-        await recoveryInitSnapshotNative(snapshotJson);
+        await recoveryInitSnapshotNative(snapshotJson, generation);
         setRecoveryError(null);
       } catch (err) {
         setRecoveryError(err instanceof Error ? err.message : String(err));
+        throw err;
       }
     },
     [],
+  );
+
+  const activateNativeRecoverySession = useCallback(
+    async (
+      eng: VektaWasmEngine,
+      filePath: string | null,
+      createdAt: number | null,
+      resetRecovery = false,
+    ) => {
+      if (!isTauriRuntime()) return;
+      const sessionView = JSON.parse(eng.view_state_json()) as EditorViewState;
+      const generation = crypto.randomUUID();
+      await recoveryActivateSessionNative(
+        sessionView.document_id,
+        generation,
+        filePath,
+        resetRecovery,
+      );
+      sessionGenerationRef.current = generation;
+      await initNativeRecoverySnapshot(eng, filePath, createdAt, generation);
+    },
+    [initNativeRecoverySnapshot],
   );
 
   // Initialize WASM engine and check crash recovery on mount
@@ -293,7 +521,8 @@ export function EditorShell() {
         if (pending) {
           setPendingRecovery(pending);
         } else {
-          await initNativeRecoverySnapshot(eng, null, null);
+          await activateNativeRecoverySession(eng, null, null);
+          setNativeSessionReady(true);
         }
       } catch (err) {
         if (disposed) return;
@@ -307,7 +536,7 @@ export function EditorShell() {
     return () => {
       disposed = true;
     };
-  }, [initNativeRecoverySnapshot, syncViewFromEngine]);
+  }, [activateNativeRecoverySession, syncViewFromEngine]);
 
   // Keep native window title synced with filename + dirty marker
   useEffect(() => {
@@ -324,11 +553,17 @@ export function EditorShell() {
   }, [syncViewFromEngine]);
 
   const executeSerializedSave = useCallback(
-    async (forceSaveAs: boolean, isAutosave: boolean): Promise<boolean> => {
+    async (
+      forceSaveAs: boolean,
+      isAutosave: boolean,
+      retryOptions?: SaveRetryOptions,
+    ): Promise<boolean> => {
       return enqueueSave(async () => {
+        lastSaveConflictRef.current = false;
         const eng = engineRef.current;
         if (!eng) return false;
         const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+        const generationAtStart = sessionGenerationRef.current;
 
         if (isAutosave) {
           if (!autosaveEnabledRef.current || !currentFilePathRef.current || !currentView.dirty) {
@@ -342,10 +577,18 @@ export function EditorShell() {
 
         const isSameDocument = () =>
           engineRef.current === eng &&
+          sessionGenerationRef.current === generationAtStart &&
           (JSON.parse(eng.view_state_json()) as EditorViewState).document_id ===
             currentView.document_id;
 
-        let targetPath = forceSaveAs ? null : currentFilePathRef.current;
+        let targetPath =
+          retryOptions?.targetPath ?? (forceSaveAs ? null : currentFilePathRef.current);
+        let expectedFingerprint =
+          retryOptions && "expectedFingerprint" in retryOptions
+            ? (retryOptions.expectedFingerprint ?? null)
+            : forceSaveAs
+              ? null
+              : currentFileFingerprintRef.current;
         if (!targetPath) {
           if (isAutosave) {
             return false;
@@ -358,6 +601,7 @@ export function EditorShell() {
           if (!isSameDocument()) {
             return false;
           }
+          expectedFingerprint = null;
         }
 
         try {
@@ -372,18 +616,46 @@ export function EditorShell() {
             documentJson: docJson,
             snapshotJson: snapJson,
             existingCreatedAt: effectiveCreatedAt,
+            generation: generationAtStart,
+            expectedFingerprint,
+            overwriteConfirmed: retryOptions?.overwriteConfirmed ?? false,
+            overwriteFingerprint: retryOptions?.overwriteFingerprint ?? null,
           });
+          if (saved.status === "conflict") {
+            lastSaveConflictRef.current = true;
+            setPendingFileConflict({
+              path: targetPath,
+              expectedFingerprint,
+              currentFingerprint: saved.current_fingerprint,
+            });
+            setStatusError(
+              `Save was not written because "${targetPath}" changed outside Vekta. Choose Reload, Save As, or confirm Overwrite.`,
+            );
+            return false;
+          }
           if (!isSameDocument()) {
             return false;
           }
-          eng.mark_saved(BigInt(saved.saved_revision), saved.title);
-          eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved_revision));
-          txSinceCheckpointRef.current = 0;
-          createdAtUnixMsRef.current = saved.created_at_unix_ms;
-          setCurrentFilePath(saved.path);
-          setCreatedAtUnixMs(saved.created_at_unix_ms);
-          setStatusError(null);
-          setRecoveryError(null);
+          eng.mark_saved(BigInt(saved.saved.saved_revision), saved.saved.title);
+          if (saved.status === "saved") {
+            eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved.saved_revision));
+            txSinceCheckpointRef.current = 0;
+            setRecoveryError(null);
+            setStatusError(null);
+          } else {
+            setRecoveryError(saved.warning);
+            setStatusError(
+              `Saved "${saved.saved.path}" at revision ${saved.saved.saved_revision}, but recovery checkpointing failed: ${saved.warning}`,
+            );
+          }
+          createdAtUnixMsRef.current = saved.saved.created_at_unix_ms;
+          currentFilePathRef.current = saved.saved.path;
+          currentFileFingerprintRef.current = saved.fingerprint;
+          setCurrentFilePath(saved.saved.path);
+          setCurrentFileFingerprint(saved.fingerprint);
+          setCreatedAtUnixMs(saved.saved.created_at_unix_ms);
+          setPendingFileConflict(null);
+          setConfirmConflictReload(false);
           syncViewFromEngine(eng);
           return true;
         } catch (err) {
@@ -407,9 +679,9 @@ export function EditorShell() {
     }
     autosaveTimerRef.current = window.setTimeout(() => {
       autosaveTimerRef.current = null;
-      void executeSerializedSave(false, true);
+      void enqueueLifecycle(() => executeSerializedSave(false, true));
     }, FILE_AUTOSAVE_IDLE_MS);
-  }, [cancelPendingAutosave, executeSerializedSave]);
+  }, [cancelPendingAutosave, enqueueLifecycle, executeSerializedSave]);
 
   useEffect(() => {
     if (autosaveEnabled && currentFilePath && view?.dirty) {
@@ -429,16 +701,45 @@ export function EditorShell() {
     view?.revision,
   ]);
 
-  const handleTransactionCommitted = useCallback(() => {
-    const nextView = refreshViewState();
-    lastCommittedAtMsRef.current = Date.now();
-    if (nextView && nextView.revision !== lastRevisionTrackedRef.current) {
-      lastRevisionTrackedRef.current = nextView.revision;
-      txSinceCheckpointRef.current += 1;
-    }
-    scheduleAutosaveIfEligible();
-    void flushRecoveryQueue();
-  }, [flushRecoveryQueue, refreshViewState, scheduleAutosaveIfEligible]);
+  const handleTransactionCommitted = useCallback(
+    (operationError?: string) => {
+      const eng = engineRef.current;
+      const outcomeJson = eng?.take_mutation_outcome_json();
+      const outcome = outcomeJson
+        ? (JSON.parse(outcomeJson) as {
+            view: { revision: number };
+            render_error: string | null;
+          })
+        : null;
+      if (!outcome) {
+        if (operationError?.includes("GPU_RECOVERY_REQUIRED:")) {
+          setGpuRecoverySignal((signal) => signal + 1);
+        }
+        if (operationError) setStatusError(operationError);
+        return false;
+      }
+
+      const nextView = refreshViewState();
+      lastCommittedAtMsRef.current = Date.now();
+      if (nextView && nextView.revision !== lastRevisionTrackedRef.current) {
+        lastRevisionTrackedRef.current = nextView.revision;
+        txSinceCheckpointRef.current += 1;
+      }
+      scheduleAutosaveIfEligible();
+      void flushRecoveryQueue();
+      const renderError = outcome.render_error ?? operationError;
+      if (renderError?.includes("GPU_RECOVERY_REQUIRED:")) {
+        setGpuRecoverySignal((signal) => signal + 1);
+      }
+      setStatusError(
+        renderError
+          ? `Edit committed at revision ${outcome.view.revision}, but rendering failed: ${renderError}`
+          : null,
+      );
+      return true;
+    },
+    [flushRecoveryQueue, refreshViewState, scheduleAutosaveIfEligible],
+  );
 
   const runCommands = useCallback(
     (label: string, commands: EditorCommand[]) => {
@@ -457,7 +758,7 @@ export function EditorShell() {
         setStatusError(null);
         handleTransactionCommitted();
       } catch (err) {
-        setStatusError(err instanceof Error ? err.message : String(err));
+        handleTransactionCommitted(err instanceof Error ? err.message : String(err));
       }
     },
     [handleTransactionCommitted],
@@ -468,10 +769,12 @@ export function EditorShell() {
     if (!eng) return;
     try {
       eng.undo();
-      setStatusError(null);
       handleTransactionCommitted();
-    } catch {
-      // Nothing to undo
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.toLowerCase().includes("nothing to undo")) {
+        handleTransactionCommitted(message);
+      }
     }
   }, [handleTransactionCommitted]);
 
@@ -480,10 +783,12 @@ export function EditorShell() {
     if (!eng) return;
     try {
       eng.redo();
-      setStatusError(null);
       handleTransactionCommitted();
-    } catch {
-      // Nothing to redo
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.toLowerCase().includes("nothing to redo")) {
+        handleTransactionCommitted(message);
+      }
     }
   }, [handleTransactionCommitted]);
 
@@ -492,13 +797,47 @@ export function EditorShell() {
     engineRef.current?.set_tool(next);
   }, []);
 
+  const handleToggleGuides = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+    eng.set_guides_visible(!currentView.guides_visible);
+    refreshViewState();
+  }, [refreshViewState]);
+
+  const handleGroupSelection = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    try {
+      if (eng.group_selection()) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, [handleTransactionCommitted]);
+
+  const handleUngroupSelection = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    try {
+      if (eng.ungroup_selection()) {
+        setStatusError(null);
+        handleTransactionCommitted();
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, [handleTransactionCommitted]);
+
   const performSave = useCallback(
     async (forceSaveAs: boolean): Promise<boolean> => {
       cancelPendingAutosave();
       commitInspectorRef.current?.();
-      return executeSerializedSave(forceSaveAs, false);
+      return enqueueLifecycle(() => executeSerializedSave(forceSaveAs, false));
     },
-    [cancelPendingAutosave, executeSerializedSave],
+    [cancelPendingAutosave, enqueueLifecycle, executeSerializedSave],
   );
 
   const executeNewSession = useCallback(async () => {
@@ -506,17 +845,28 @@ export function EditorShell() {
     if (!eng) return;
     cancelPendingAutosave();
     const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-    eng.new_untitled();
-    txSinceCheckpointRef.current = 0;
-    lastRevisionTrackedRef.current = 0;
-    createdAtUnixMsRef.current = null;
-    setCurrentFilePath(null);
-    setCreatedAtUnixMs(null);
-    setStatusError(null);
-    syncViewFromEngine(eng);
-    await recoveryRetireDocumentNative(prevDocId).catch(() => {});
-    await initNativeRecoverySnapshot(eng, null, null);
-  }, [cancelPendingAutosave, initNativeRecoverySnapshot, syncViewFromEngine]);
+    try {
+      if (isTauriRuntime()) {
+        await recoveryRetireDocumentNative(prevDocId, sessionGenerationRef.current);
+      }
+      setNativeSessionReady(false);
+      eng.new_untitled();
+      txSinceCheckpointRef.current = 0;
+      lastRevisionTrackedRef.current = 0;
+      createdAtUnixMsRef.current = null;
+      currentFilePathRef.current = null;
+      currentFileFingerprintRef.current = null;
+      setCurrentFilePath(null);
+      setCurrentFileFingerprint(null);
+      setCreatedAtUnixMs(null);
+      setStatusError(null);
+      await activateNativeRecoverySession(eng, null, null);
+      setNativeSessionReady(true);
+      syncViewFromEngine(eng);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  }, [activateNativeRecoverySession, cancelPendingAutosave, syncViewFromEngine]);
 
   const executeOpenSession = useCallback(async () => {
     const eng = engineRef.current;
@@ -533,50 +883,175 @@ export function EditorShell() {
       const loaded = await openVektaDocumentNative(chosenPath);
       cancelPendingAutosave();
       const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-      const loadedDoc = JSON.parse(loaded.document_json) as { id?: string; revision?: number };
+      const loadedDoc = JSON.parse(loaded.document_json) as {
+        id?: string;
+        revision?: number;
+      };
+      if (isTauriRuntime() && loadedDoc.id !== prevDocId) {
+        await recoveryRetireDocumentNative(prevDocId, sessionGenerationRef.current);
+      }
+      setNativeSessionReady(false);
       eng.load_document_json(loaded.document_json, true);
+      const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
       txSinceCheckpointRef.current = 0;
       lastRevisionTrackedRef.current = loadedDoc.revision ?? 0;
       createdAtUnixMsRef.current = loaded.created_at_unix_ms;
+      currentFilePathRef.current = loaded.path;
+      currentFileFingerprintRef.current = loaded.file_fingerprint;
       setCurrentFilePath(loaded.path);
+      setCurrentFileFingerprint(loaded.file_fingerprint);
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
+      await activateNativeRecoverySession(
+        eng,
+        loaded.path,
+        loaded.created_at_unix_ms,
+        loadedView.document_id === prevDocId,
+      );
+      setNativeSessionReady(true);
       syncViewFromEngine(eng);
-      if (loadedDoc.id !== prevDocId) {
-        await recoveryRetireDocumentNative(prevDocId).catch(() => {});
-      }
-      await initNativeRecoverySnapshot(eng, loaded.path, loaded.created_at_unix_ms);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));
     }
-  }, [cancelPendingAutosave, initNativeRecoverySnapshot, syncViewFromEngine]);
+  }, [activateNativeRecoverySession, cancelPendingAutosave, syncViewFromEngine]);
 
   const executeCloseApp = useCallback(async () => {
-    const eng = engineRef.current;
-    if (eng) {
-      const docId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-      await recoveryRetireDocumentNative(docId).catch(() => {});
+    try {
+      const eng = engineRef.current;
+      if (eng && isTauriRuntime()) {
+        const docId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+        await recoveryRetireDocumentNative(docId, sessionGenerationRef.current);
+      }
+      await confirmCloseWindowNative();
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
     }
-    await confirmCloseWindowNative();
   }, []);
+
+  const resumeConflictIntent = useCallback(async () => {
+    const intent = conflictIntentRef.current;
+    conflictIntentRef.current = null;
+    if (!intent) return;
+    if (intent.kind === "new") await executeNewSession();
+    if (intent.kind === "open") await executeOpenSession();
+    if (intent.kind === "close") await executeCloseApp();
+  }, [executeCloseApp, executeNewSession, executeOpenSession]);
+
+  const overwriteFileConflict = useCallback(async () => {
+    await enqueueLifecycle(async () => {
+      const conflict = pendingFileConflict;
+      if (!conflict) return;
+      const saved = await executeSerializedSave(false, false, {
+        targetPath: conflict.path,
+        expectedFingerprint: conflict.expectedFingerprint,
+        overwriteConfirmed: true,
+        overwriteFingerprint: conflict.currentFingerprint,
+      });
+      if (saved) await resumeConflictIntent();
+    });
+  }, [enqueueLifecycle, executeSerializedSave, pendingFileConflict, resumeConflictIntent]);
+
+  const saveFileConflictAs = useCallback(async () => {
+    await enqueueLifecycle(async () => {
+      const saved = await executeSerializedSave(true, false);
+      if (saved) await resumeConflictIntent();
+    });
+  }, [enqueueLifecycle, executeSerializedSave, resumeConflictIntent]);
+
+  const reloadFileConflict = useCallback(
+    async (discardUnsavedEdits = false) => {
+      await enqueueLifecycle(async () => {
+        const conflict = pendingFileConflict;
+        const eng = engineRef.current;
+        if (!conflict || !eng || !conflict.currentFingerprint) return;
+        const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+        if (currentView.dirty && !discardUnsavedEdits) {
+          setConfirmConflictReload(true);
+          return;
+        }
+
+        try {
+          const loaded = await openVektaDocumentNative(conflict.path);
+          if (loaded.file_fingerprint !== conflict.currentFingerprint) {
+            setPendingFileConflict({
+              ...conflict,
+              currentFingerprint: loaded.file_fingerprint,
+            });
+            setStatusError(
+              "The file changed again while reloading. Review the new version before continuing.",
+            );
+            setConfirmConflictReload(false);
+            return;
+          }
+          const previousDocumentId = currentView.document_id;
+          const loadedDocument = JSON.parse(loaded.document_json) as {
+            id?: string;
+            revision?: number;
+          };
+          if (isTauriRuntime() && loadedDocument.id !== previousDocumentId) {
+            await recoveryRetireDocumentNative(previousDocumentId, sessionGenerationRef.current);
+          }
+          setNativeSessionReady(false);
+          eng.load_document_json(loaded.document_json, true);
+          const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
+          txSinceCheckpointRef.current = 0;
+          lastRevisionTrackedRef.current = loadedDocument.revision ?? 0;
+          createdAtUnixMsRef.current = loaded.created_at_unix_ms;
+          currentFilePathRef.current = loaded.path;
+          currentFileFingerprintRef.current = loaded.file_fingerprint;
+          setCurrentFilePath(loaded.path);
+          setCurrentFileFingerprint(loaded.file_fingerprint);
+          setCreatedAtUnixMs(loaded.created_at_unix_ms);
+          await activateNativeRecoverySession(
+            eng,
+            loaded.path,
+            loaded.created_at_unix_ms,
+            loadedView.document_id === previousDocumentId,
+          );
+          setNativeSessionReady(true);
+          setPendingFileConflict(null);
+          setConfirmConflictReload(false);
+          setStatusError(null);
+          syncViewFromEngine(eng);
+          await resumeConflictIntent();
+        } catch (err) {
+          setStatusError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    },
+    [
+      enqueueLifecycle,
+      activateNativeRecoverySession,
+      pendingFileConflict,
+      resumeConflictIntent,
+      syncViewFromEngine,
+    ],
+  );
 
   const runIntentWithDirtyCheck = useCallback(
     async (intent: PendingIntent) => {
-      cancelPendingAutosave();
-      commitInspectorRef.current?.();
-      await saveLockRef.current.catch(() => false);
-      const eng = engineRef.current;
-      if (!eng) return;
-      const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
-      if (currentView.dirty) {
-        setDirtyGuardIntent(intent);
-        return;
-      }
-      if (intent.kind === "new") await executeNewSession();
-      if (intent.kind === "open") await executeOpenSession();
-      if (intent.kind === "close") await executeCloseApp();
+      await enqueueLifecycle(async () => {
+        cancelPendingAutosave();
+        commitInspectorRef.current?.();
+        const eng = engineRef.current;
+        if (!eng) return;
+        const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+        if (currentView.dirty) {
+          setDirtyGuardIntent(intent);
+          return;
+        }
+        if (intent.kind === "new") await executeNewSession();
+        if (intent.kind === "open") await executeOpenSession();
+        if (intent.kind === "close") await executeCloseApp();
+      });
     },
-    [cancelPendingAutosave, executeCloseApp, executeNewSession, executeOpenSession],
+    [
+      cancelPendingAutosave,
+      enqueueLifecycle,
+      executeCloseApp,
+      executeNewSession,
+      executeOpenSession,
+    ],
   );
 
   const handleCopySelection = useCallback(async () => {
@@ -606,11 +1081,10 @@ export function EditorShell() {
     try {
       const pasted = eng.paste_clipboard_json(clipboardText ?? null);
       if (pasted) {
-        setStatusError(null);
         handleTransactionCommitted();
       }
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : String(err));
+      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
     }
   }, [handleTransactionCommitted]);
 
@@ -619,13 +1093,109 @@ export function EditorShell() {
     if (!eng) return;
     try {
       if (eng.duplicate_selection()) {
-        setStatusError(null);
         handleTransactionCommitted();
       }
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : String(err));
+      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
     }
   }, [handleTransactionCommitted]);
+
+  const runEditorAction = useCallback(
+    (action: EditorAction) => {
+      switch (action) {
+        case "new":
+          void runIntentWithDirtyCheck({ kind: "new" });
+          break;
+        case "open":
+          void runIntentWithDirtyCheck({ kind: "open" });
+          break;
+        case "save":
+          void performSave(false);
+          break;
+        case "save-as":
+          void performSave(true);
+          break;
+        case "undo":
+          handleUndo();
+          break;
+        case "redo":
+          handleRedo();
+          break;
+        case "copy":
+          void handleCopySelection();
+          break;
+        case "paste":
+          void handlePasteClipboard();
+          break;
+        case "duplicate":
+          handleDuplicateSelection();
+          break;
+        case "delete": {
+          const eng = engineRef.current;
+          if (!eng) break;
+          const currentView = JSON.parse(eng.view_state_json()) as EditorViewState;
+          if (currentView.selection.length > 0) {
+            runCommands("Delete Selection", [
+              { type: "delete_nodes", node_ids: currentView.selection },
+            ]);
+          }
+          break;
+        }
+        case "group":
+          handleGroupSelection();
+          break;
+        case "ungroup":
+          handleUngroupSelection();
+          break;
+        case "zoom-in":
+          engineRef.current?.zoom_step(1);
+          canvasHandleRef.current?.syncCamera();
+          break;
+        case "zoom-out":
+          engineRef.current?.zoom_step(-1);
+          canvasHandleRef.current?.syncCamera();
+          break;
+        case "zoom-100":
+          engineRef.current?.zoom_100();
+          canvasHandleRef.current?.syncCamera();
+          break;
+        case "zoom-selection":
+          engineRef.current?.zoom_selection();
+          canvasHandleRef.current?.syncCamera();
+          break;
+        case "fit-page":
+          engineRef.current?.fit_active_page();
+          canvasHandleRef.current?.syncCamera();
+          break;
+        case "toggle-guides":
+          handleToggleGuides();
+          break;
+        case "tool-select":
+          handleSelectTool("select");
+          break;
+        case "tool-rectangle":
+          handleSelectTool("rectangle");
+          break;
+        case "tool-frame":
+          handleSelectTool("frame");
+          break;
+      }
+    },
+    [
+      handleCopySelection,
+      handleDuplicateSelection,
+      handleGroupSelection,
+      handlePasteClipboard,
+      handleRedo,
+      handleSelectTool,
+      handleToggleGuides,
+      handleUndo,
+      handleUngroupSelection,
+      performSave,
+      runCommands,
+      runIntentWithDirtyCheck,
+    ],
+  );
 
   // Listen to native close button
   useEffect(() => {
@@ -643,6 +1213,18 @@ export function EditorShell() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        !nativeSessionReady ||
+        dirtyGuardIntent !== null ||
+        pendingFileConflict !== null ||
+        confirmConflictReload ||
+        pendingRecovery !== null ||
+        document.querySelector('details[open] [role="menu"]') ||
+        document.querySelector("[data-editor-context-menu]") ||
+        document.querySelector('[role="dialog"]')
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isEditingInput =
         target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable;
@@ -650,17 +1232,17 @@ export function EditorShell() {
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void performSave(e.shiftKey);
+        runEditorAction(e.shiftKey ? "save-as" : "save");
         return;
       }
       if (mod && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        void runIntentWithDirtyCheck({ kind: "open" });
+        runEditorAction("open");
         return;
       }
       if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        void runIntentWithDirtyCheck({ kind: "new" });
+        runEditorAction("new");
         return;
       }
 
@@ -677,8 +1259,7 @@ export function EditorShell() {
 
       if (mod && (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd")) {
         e.preventDefault();
-        engineRef.current?.zoom_step(1);
-        canvasHandleRef.current?.syncCamera();
+        runEditorAction("zoom-in");
         return;
       }
       if (
@@ -686,8 +1267,7 @@ export function EditorShell() {
         (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract")
       ) {
         e.preventDefault();
-        engineRef.current?.zoom_step(-1);
-        canvasHandleRef.current?.syncCamera();
+        runEditorAction("zoom-out");
         return;
       }
       if (
@@ -695,81 +1275,63 @@ export function EditorShell() {
         (!mod && !e.altKey && e.shiftKey && e.code === "Digit1")
       ) {
         e.preventDefault();
-        engineRef.current?.fit_active_page();
-        canvasHandleRef.current?.syncCamera();
+        runEditorAction("fit-page");
         return;
       }
       if (!mod && !e.altKey && e.shiftKey && e.code === "Digit2") {
         e.preventDefault();
-        engineRef.current?.zoom_selection();
-        canvasHandleRef.current?.syncCamera();
+        runEditorAction("zoom-selection");
         return;
       }
       if (mod && !e.shiftKey && (e.code === "Digit1" || e.code === "Numpad1" || e.key === "1")) {
         e.preventDefault();
-        engineRef.current?.zoom_100();
-        canvasHandleRef.current?.syncCamera();
+        runEditorAction("zoom-100");
         return;
       }
       if (mod && (e.code === "Semicolon" || e.key === ";")) {
         e.preventDefault();
-        const eng = engineRef.current;
-        if (eng) {
-          const cur = JSON.parse(eng.view_state_json()) as EditorViewState;
-          eng.set_guides_visible(!cur.guides_visible);
-          refreshViewState();
-        }
+        runEditorAction("toggle-guides");
         return;
       }
       if (mod && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        const eng = engineRef.current;
-        if (!eng) return;
-        try {
-          const changed = e.shiftKey ? eng.ungroup_selection() : eng.group_selection();
-          if (changed) {
-            setStatusError(null);
-            handleTransactionCommitted();
-          }
-        } catch (err) {
-          setStatusError(err instanceof Error ? err.message : String(err));
-        }
+        runEditorAction(e.shiftKey ? "ungroup" : "group");
         return;
       }
 
       if (mod && !e.shiftKey && e.key.toLowerCase() === "c") {
         e.preventDefault();
-        void handleCopySelection();
+        runEditorAction("copy");
         return;
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "v") {
         e.preventDefault();
-        void handlePasteClipboard();
+        runEditorAction("paste");
         return;
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "d") {
         e.preventDefault();
-        handleDuplicateSelection();
+        runEditorAction("duplicate");
         return;
       }
 
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
-        handleUndo();
+        runEditorAction("undo");
         return;
       }
       if (mod && ((e.key.toLowerCase() === "z" && e.shiftKey) || e.key.toLowerCase() === "y")) {
         e.preventDefault();
-        handleRedo();
+        runEditorAction("redo");
         return;
       }
 
       if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "v") {
-        handleSelectTool("select");
+        runEditorAction("tool-select");
       } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
-        handleSelectTool("rectangle");
+        runEditorAction("tool-rectangle");
       } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
-        handleSelectTool("frame");
+        runEditorAction("tool-frame");
       } else if (e.key === "Escape") {
         const canceled = engineRef.current?.cancel_gesture() ?? false;
         if (!canceled) {
@@ -783,7 +1345,7 @@ export function EditorShell() {
         }
       } else if ((e.key === "Delete" || e.key === "Backspace") && view?.selection.length) {
         e.preventDefault();
-        runCommands("Delete Selection", [{ type: "delete_nodes", node_ids: view.selection }]);
+        runEditorAction("delete");
       }
     };
 
@@ -809,39 +1371,43 @@ export function EditorShell() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [
-    handleCopySelection,
-    handleDuplicateSelection,
-    handlePasteClipboard,
-    handleRedo,
-    handleSelectTool,
-    handleTransactionCommitted,
-    handleUndo,
-    performSave,
+    confirmConflictReload,
+    dirtyGuardIntent,
+    nativeSessionReady,
+    pendingFileConflict,
+    pendingRecovery,
     refreshViewState,
-    runCommands,
-    runIntentWithDirtyCheck,
+    runEditorAction,
     view?.selection,
   ]);
 
   const handleDirtyGuardAction = async (choice: "save" | "discard" | "cancel") => {
-    const intent = dirtyGuardIntent;
-    if (!intent) return;
-    if (choice === "cancel") {
-      setDirtyGuardIntent(null);
-      return;
-    }
-    if (choice === "save") {
-      const saved = await performSave(false);
-      if (!saved) {
-        // Canceled or failed save leaves current document & history intact.
+    await enqueueLifecycle(async () => {
+      const intent = dirtyGuardIntent;
+      if (!intent) return;
+      if (choice === "cancel") {
         setDirtyGuardIntent(null);
         return;
       }
-    }
-    setDirtyGuardIntent(null);
-    if (intent.kind === "new") await executeNewSession();
-    if (intent.kind === "open") await executeOpenSession();
-    if (intent.kind === "close") await executeCloseApp();
+      if (choice === "save") {
+        conflictIntentRef.current = intent;
+        const saved = await executeSerializedSave(false, false);
+        if (!saved) {
+          if (lastSaveConflictRef.current) {
+            setDirtyGuardIntent(null);
+            return;
+          }
+          conflictIntentRef.current = null;
+          setDirtyGuardIntent(null);
+          return;
+        }
+      }
+      conflictIntentRef.current = null;
+      setDirtyGuardIntent(null);
+      if (intent.kind === "new") await executeNewSession();
+      if (intent.kind === "open") await executeOpenSession();
+      if (intent.kind === "close") await executeCloseApp();
+    });
   };
 
   const handleRecoverSession = async (recover: boolean) => {
@@ -855,27 +1421,71 @@ export function EditorShell() {
         const parsedBundle = JSON.parse(bundle.bundle_json) as {
           snapshot?: { created_at_unix_ms?: number | null };
         };
+        const recoveredPath = bundle.file_path;
+        const recoveredCreatedAt = parsedBundle.snapshot?.created_at_unix_ms ?? null;
+        currentFilePathRef.current = recoveredPath;
         setCurrentFilePath(bundle.file_path);
-        setCreatedAtUnixMs(parsedBundle.snapshot?.created_at_unix_ms ?? null);
-        setPendingRecovery(null);
+        createdAtUnixMsRef.current = recoveredCreatedAt;
+        setCreatedAtUnixMs(recoveredCreatedAt);
         const recoveredView = syncViewFromEngine(eng);
         txSinceCheckpointRef.current = 0;
         lastRevisionTrackedRef.current = recoveredView.revision;
-        createdAtUnixMsRef.current = parsedBundle.snapshot?.created_at_unix_ms ?? null;
+        await activateNativeRecoverySession(eng, recoveredPath, recoveredCreatedAt, true);
+        setPendingRecovery(null);
+        setNativeSessionReady(true);
       } catch (err) {
         setStatusError(err instanceof Error ? err.message : String(err));
-        setPendingRecovery(null);
       }
     } else {
-      await recoveryRetireDocumentNative(bundle.document_id).catch(() => {});
-      setPendingRecovery(null);
-      txSinceCheckpointRef.current = 0;
-      await initNativeRecoverySnapshot(eng, null, null);
+      try {
+        const discardGeneration = crypto.randomUUID();
+        await recoveryActivateSessionNative(
+          bundle.document_id,
+          discardGeneration,
+          bundle.file_path,
+        );
+        sessionGenerationRef.current = discardGeneration;
+        await recoveryRetireDocumentNative(bundle.document_id, discardGeneration);
+        setPendingRecovery(null);
+        txSinceCheckpointRef.current = 0;
+        await activateNativeRecoverySession(eng, null, null);
+        setNativeSessionReady(true);
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const retryNativeSessionSetup = async () => {
+    setStatusError(null);
+    try {
+      const pending = await recoveryCheckPendingNative();
+      if (pending) {
+        setPendingRecovery(pending);
+        return;
+      }
+      const eng = engineRef.current;
+      if (!eng) throw new Error("Editor engine is not initialized");
+      await activateNativeRecoverySession(
+        eng,
+        currentFilePathRef.current,
+        createdAtUnixMsRef.current,
+      );
+      setNativeSessionReady(true);
+      setRecoveryError(null);
+      syncViewFromEngine(eng);
+      setStatusError(null);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const toggleRendererBackend = () => {
-    setRenderPref((prev) => (prev === "cpu" ? "gpu" : "cpu"));
+    const nextPreference = activeBackend === "cpu" ? "gpu" : "cpu";
+    setActiveBackend("initializing");
+    setFallbackReason(null);
+    setRenderPref(nextPreference);
+    setGpuManualRetrySignal((signal) => signal + 1);
   };
 
   if (!engine || !view) {
@@ -886,10 +1496,39 @@ export function EditorShell() {
     );
   }
 
-  const handleToggleGuides = () => {
-    engine.set_guides_visible(!view.guides_visible);
-    refreshViewState();
-  };
+  if (!nativeSessionReady) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-zinc-950 p-6 text-center text-sm text-zinc-300">
+        {pendingRecovery ? (
+          <>
+            <h1 className="text-lg font-semibold text-white">Recover unsaved work?</h1>
+            <p className="max-w-lg text-zinc-400">
+              Vekta found an unretired recovery journal
+              {pendingRecovery.file_path
+                ? ` for ${pendingRecovery.file_path}`
+                : " for an untitled document"}
+              . Restore your uncommitted changes or discard them?
+            </p>
+            <div className="flex gap-3">
+              <Button onClick={() => void handleRecoverSession(true)}>Recover</Button>
+              <Button variant="outline" onClick={() => void handleRecoverSession(false)}>
+                Discard recovery
+              </Button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p>{statusError ?? "Preparing the native recovery session..."}</p>
+            {statusError && (
+              <Button variant="outline" onClick={() => void retryNativeSessionSetup()}>
+                Retry
+              </Button>
+            )}
+          </>
+        )}
+      </div>
+    );
+  }
 
   const handleAlign = (option: string) => {
     if (engine.align_selection(option)) {
@@ -900,28 +1539,6 @@ export function EditorShell() {
   const handleDistribute = (axis: string) => {
     if (engine.distribute_selection(axis)) {
       handleTransactionCommitted();
-    }
-  };
-
-  const handleGroupSelection = () => {
-    try {
-      if (engine.group_selection()) {
-        setStatusError(null);
-        handleTransactionCommitted();
-      }
-    } catch (err) {
-      setStatusError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleUngroupSelection = () => {
-    try {
-      if (engine.ungroup_selection()) {
-        setStatusError(null);
-        handleTransactionCommitted();
-      }
-    } catch (err) {
-      setStatusError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -976,6 +1593,95 @@ export function EditorShell() {
     }
   };
 
+  const editorMenus: { label: string; items: EditorMenuItem[] }[] = [
+    {
+      label: "File",
+      items: [
+        { label: "New", action: "new", shortcut: "Ctrl+N" },
+        { label: "Open…", action: "open", shortcut: "Ctrl+O" },
+        { label: "Save", action: "save", shortcut: "Ctrl+S" },
+        { label: "Save As…", action: "save-as", shortcut: "Ctrl+Shift+S" },
+      ],
+    },
+    {
+      label: "Edit",
+      items: [
+        { label: "Undo", action: "undo", shortcut: "Ctrl+Z", disabled: !view.can_undo },
+        { label: "Redo", action: "redo", shortcut: "Ctrl+Shift+Z", disabled: !view.can_redo },
+        { label: "Copy", action: "copy", shortcut: "Ctrl+C", disabled: !view.selection.length },
+        { label: "Paste", action: "paste", shortcut: "Ctrl+V" },
+        {
+          label: "Duplicate",
+          action: "duplicate",
+          shortcut: "Ctrl+D",
+          disabled: !view.selection.length,
+        },
+        {
+          label: "Delete",
+          action: "delete",
+          shortcut: "Delete",
+          disabled: !view.selection.length,
+        },
+        {
+          label: "Group",
+          action: "group",
+          shortcut: "Ctrl+G",
+          disabled: view.selection.length < 2,
+        },
+        {
+          label: "Ungroup",
+          action: "ungroup",
+          shortcut: "Ctrl+Shift+G",
+          disabled: !view.selection.length,
+        },
+      ],
+    },
+    {
+      label: "View",
+      items: [
+        { label: "Zoom In", action: "zoom-in", shortcut: "Ctrl++" },
+        { label: "Zoom Out", action: "zoom-out", shortcut: "Ctrl+-" },
+        { label: "Zoom to 100%", action: "zoom-100", shortcut: "Ctrl+1" },
+        {
+          label: "Zoom to Selection",
+          action: "zoom-selection",
+          shortcut: "Shift+2",
+          disabled: !view.selection.length,
+        },
+        { label: "Fit Page", action: "fit-page", shortcut: "Ctrl+0" },
+        {
+          label: view.guides_visible ? "Hide Guides" : "Show Guides",
+          action: "toggle-guides",
+          shortcut: "Ctrl+;",
+        },
+      ],
+    },
+    {
+      label: "Object",
+      items: [
+        {
+          label: "Group",
+          action: "group",
+          shortcut: "Ctrl+G",
+          disabled: view.selection.length < 2,
+        },
+        {
+          label: "Ungroup",
+          action: "ungroup",
+          shortcut: "Ctrl+Shift+G",
+          disabled: !view.selection.length,
+        },
+        {
+          label: "Duplicate",
+          action: "duplicate",
+          shortcut: "Ctrl+D",
+          disabled: !view.selection.length,
+        },
+        { label: "Delete", action: "delete", shortcut: "Delete", disabled: !view.selection.length },
+      ],
+    },
+  ];
+
   return (
     <TooltipProvider delayDuration={300}>
       <div className="flex h-screen w-screen flex-col bg-background text-foreground">
@@ -989,30 +1695,16 @@ export function EditorShell() {
 
             <div className="h-4 w-px bg-border" />
 
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => void runIntentWithDirtyCheck({ kind: "new" })}
-            >
-              <FilePlus2 />
-              New
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => void runIntentWithDirtyCheck({ kind: "open" })}
-            >
-              <FolderOpen />
-              Open
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => void performSave(false)}>
-              <Save />
-              Save
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => void performSave(true)}>
-              <SaveAll />
-              Save As
-            </Button>
+            <nav aria-label="Editor commands" className="flex items-center gap-1">
+              {editorMenus.map((menu) => (
+                <EditorMenu
+                  key={menu.label}
+                  label={menu.label}
+                  items={menu.items}
+                  onAction={runEditorAction}
+                />
+              ))}
+            </nav>
 
             <div className="h-4 w-px bg-border" />
 
@@ -1182,105 +1874,132 @@ export function EditorShell() {
           {/* Left Structure & Layers Sidebar */}
           <aside
             data-panel="layers"
-            style={{ width: layersWidth }}
+            style={{ width: layersCollapsed ? 34 : layersWidth }}
             className="flex shrink-0 flex-col bg-card"
           >
-            <PageBar
-              pages={view.pages}
-              activePageId={view.active_page_id}
-              onSwitchPage={(pageId) => {
-                try {
-                  engine.switch_page(pageId);
-                  setStatusError(null);
-                  refreshViewState();
-                } catch (err) {
-                  setStatusError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-              onCreatePage={() => {
-                try {
-                  engine.create_page(null);
-                  setStatusError(null);
-                  handleTransactionCommitted();
-                } catch (err) {
-                  setStatusError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-              onRenamePage={(pageId, name) => {
-                runCommands("Rename Page", [{ type: "rename_node", node_id: pageId, name }]);
-              }}
-              onDeletePage={(pageId) => {
-                try {
-                  engine.delete_page(pageId);
-                  setStatusError(null);
-                  handleTransactionCommitted();
-                } catch (err) {
-                  setStatusError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-              onReorderPage={(pageId, newIndex) => {
-                try {
-                  engine.reorder_page(pageId, newIndex);
-                  setStatusError(null);
-                  handleTransactionCommitted();
-                } catch (err) {
-                  setStatusError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-            />
+            {layersCollapsed ? (
+              <button
+                type="button"
+                aria-label="Expand Layers panel"
+                title="Expand Layers panel"
+                onClick={() => setLayersCollapsed(false)}
+                className="flex h-8 items-center justify-center border-b border-border text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <ChevronRight aria-hidden="true" className="size-4" />
+              </button>
+            ) : (
+              <>
+                <PageBar
+                  pages={view.pages}
+                  activePageId={view.active_page_id}
+                  onSwitchPage={(pageId) => {
+                    try {
+                      engine.switch_page(pageId);
+                      setStatusError(null);
+                      refreshViewState();
+                    } catch (err) {
+                      setStatusError(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onCreatePage={() => {
+                    try {
+                      engine.create_page(null);
+                      handleTransactionCommitted();
+                    } catch (err) {
+                      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onRenamePage={(pageId, name) => {
+                    runCommands("Rename Page", [{ type: "rename_node", node_id: pageId, name }]);
+                  }}
+                  onDeletePage={(pageId) => {
+                    try {
+                      engine.delete_page(pageId);
+                      handleTransactionCommitted();
+                    } catch (err) {
+                      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onReorderPage={(pageId, newIndex) => {
+                    try {
+                      engine.reorder_page(pageId, newIndex);
+                      handleTransactionCommitted();
+                    } catch (err) {
+                      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                />
 
-            <LayersPanel
-              activePageId={view.active_page_id}
-              pageName={view.page_name}
-              editingScopeId={view.editing_scope_id}
-              layers={view.layers}
-              selection={view.selection}
-              onSelectLayer={(layerId, shiftKey) => {
-                engine.toggle_select_node(layerId, shiftKey);
-                refreshViewState();
-              }}
-              onEnterScope={(containerId) => {
-                engine.enter_scope(containerId);
-                refreshViewState();
-              }}
-              onRenameLayer={(layerId, name) => {
-                runCommands("Rename Layer", [{ type: "rename_node", node_id: layerId, name }]);
-              }}
-              onToggleVisibility={(layerId, visible) => {
-                runCommands(visible ? "Show Layer" : "Hide Layer", [
-                  { type: "set_visibility", node_id: layerId, visible },
-                ]);
-              }}
-              onToggleLocked={(layerId, locked) => {
-                runCommands(locked ? "Lock Layer" : "Unlock Layer", [
-                  { type: "set_locked", node_id: layerId, locked },
-                ]);
-              }}
-              onReparent={(nodeIds, newParentId, index) => {
-                try {
-                  engine.reparent_nodes(JSON.stringify(nodeIds), newParentId, index ?? undefined);
-                  setStatusError(null);
-                  handleTransactionCommitted();
-                } catch (err) {
-                  setStatusError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-            />
+                <LayersPanel
+                  activePageId={view.active_page_id}
+                  pageName={view.page_name}
+                  editingScopeId={view.editing_scope_id}
+                  layers={view.layers}
+                  selection={view.selection}
+                  onSelectLayer={(layerId, shiftKey) => {
+                    engine.toggle_select_node(layerId, shiftKey);
+                    refreshViewState();
+                  }}
+                  onEnterScope={(containerId) => {
+                    engine.enter_scope(containerId);
+                    refreshViewState();
+                  }}
+                  onRenameLayer={(layerId, name) => {
+                    runCommands("Rename Layer", [{ type: "rename_node", node_id: layerId, name }]);
+                  }}
+                  onToggleVisibility={(layerId, visible) => {
+                    runCommands(visible ? "Show Layer" : "Hide Layer", [
+                      { type: "set_visibility", node_id: layerId, visible },
+                    ]);
+                  }}
+                  onToggleLocked={(layerId, locked) => {
+                    runCommands(locked ? "Lock Layer" : "Unlock Layer", [
+                      { type: "set_locked", node_id: layerId, locked },
+                    ]);
+                  }}
+                  onReparent={(nodeIds, newParentId, index) => {
+                    try {
+                      engine.reparent_nodes(
+                        JSON.stringify(nodeIds),
+                        newParentId,
+                        index ?? undefined,
+                      );
+                      handleTransactionCommitted();
+                    } catch (err) {
+                      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onCollapse={() => setLayersCollapsed(true)}
+                />
+              </>
+            )}
           </aside>
 
-          <PanelResizeHandle
-            side="layers"
-            label="Resize Layers panel"
-            currentWidth={layersWidth}
-            minWidth={MIN_LAYERS_WIDTH}
-            maxWidth={maxLayersForDrag}
-            defaultWidth={DEFAULT_LAYERS_WIDTH}
-            onWidthChange={updateLayersWidth}
-            onResetWidth={() => updateLayersWidth(DEFAULT_LAYERS_WIDTH)}
-          />
+          {!layersCollapsed && (
+            <PanelResizeHandle
+              side="layers"
+              label="Resize Layers panel"
+              currentWidth={layersWidth}
+              minWidth={MIN_LAYERS_WIDTH}
+              maxWidth={maxLayersForDrag}
+              defaultWidth={DEFAULT_LAYERS_WIDTH}
+              onWidthChange={updateLayersWidth}
+              onResetWidth={() => updateLayersWidth(DEFAULT_LAYERS_WIDTH)}
+            />
+          )}
 
           {/* Center Interactive WASM Canvas */}
-          <main data-panel="canvas" className="relative min-w-0 flex-1">
+          <main
+            data-panel="canvas"
+            className="relative min-w-0 flex-1"
+            onContextMenu={(event) => {
+              event.preventDefault();
+              setContextMenuPosition({
+                x: Math.min(event.clientX, window.innerWidth - 180),
+                y: Math.min(event.clientY, window.innerHeight - 150),
+              });
+            }}
+          >
             <EditorCanvas
               engine={engine}
               preference={renderPref}
@@ -1290,83 +2009,217 @@ export function EditorShell() {
               guidesVisible={view.guides_visible}
               spacePressed={spacePressed}
               canvasHandleRef={canvasHandleRef}
+              gpuRecoverySignal={gpuRecoverySignal}
+              gpuManualRetrySignal={gpuManualRetrySignal}
               onBackendChange={(backend, reason) => {
                 setActiveBackend(backend);
                 setFallbackReason(reason);
+                if (backend !== "initializing") {
+                  setStatusError((current) =>
+                    current?.includes("GPU_RECOVERY_REQUIRED:") ? null : current,
+                  );
+                }
               }}
               onToolSync={setTool}
               onToggleGuides={handleToggleGuides}
               onViewStateSync={refreshViewState}
               onTransactionCommitted={handleTransactionCommitted}
             />
+            {contextMenuPosition && (
+              <div
+                role="menu"
+                aria-label="Object context menu"
+                data-editor-context-menu
+                className="fixed z-50 min-w-44 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                style={{ left: contextMenuPosition.x, top: contextMenuPosition.y }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setContextMenuPosition(null);
+                  }
+                }}
+              >
+                {(
+                  [
+                    { label: "Duplicate", action: "duplicate" },
+                    { label: "Group", action: "group" },
+                    { label: "Ungroup", action: "ungroup" },
+                    { label: "Delete", action: "delete" },
+                  ] satisfies EditorMenuItem[]
+                ).map((item) => (
+                  <button
+                    key={item.action}
+                    type="button"
+                    role="menuitem"
+                    disabled={
+                      !view.selection.length ||
+                      (item.action === "group" && view.selection.length < 2)
+                    }
+                    className="flex w-full rounded px-2 py-1.5 text-left text-xs hover:bg-accent disabled:pointer-events-none disabled:opacity-45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    onClick={() => {
+                      setContextMenuPosition(null);
+                      runEditorAction(item.action);
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </main>
 
           {/* Right Inspector Panel */}
-          <PanelResizeHandle
-            side="inspector"
-            label="Resize Inspector panel"
-            currentWidth={inspectorWidth}
-            minWidth={MIN_INSPECTOR_WIDTH}
-            maxWidth={maxInspectorForDrag}
-            defaultWidth={DEFAULT_INSPECTOR_WIDTH}
-            onWidthChange={updateInspectorWidth}
-            onResetWidth={() => updateInspectorWidth(DEFAULT_INSPECTOR_WIDTH)}
-          />
+          {inspectorCollapsed ? (
+            <aside
+              data-panel="inspector"
+              style={{ width: 34 }}
+              className="flex shrink-0 flex-col bg-card"
+            >
+              <button
+                type="button"
+                aria-label="Expand Inspector panel"
+                title="Expand Inspector panel"
+                onClick={() => setInspectorCollapsed(false)}
+                className="flex h-8 items-center justify-center border-b border-border text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <ChevronLeft aria-hidden="true" className="size-4" />
+              </button>
+            </aside>
+          ) : (
+            <>
+              <PanelResizeHandle
+                side="inspector"
+                label="Resize Inspector panel"
+                currentWidth={inspectorWidth}
+                minWidth={MIN_INSPECTOR_WIDTH}
+                maxWidth={maxInspectorForDrag}
+                defaultWidth={DEFAULT_INSPECTOR_WIDTH}
+                onWidthChange={updateInspectorWidth}
+                onResetWidth={() => updateInspectorWidth(DEFAULT_INSPECTOR_WIDTH)}
+              />
 
-          <InspectorPanel
-            view={view}
-            width={inspectorWidth}
-            commitPendingRef={commitInspectorRef}
-            onTransformNode={handleInspectorTransform}
-            onPreviewTransformNode={handlePreviewInspectorTransform}
-            onSetFill={(nodeIds, fill) => {
-              runCommands("Change Fill", [{ type: "set_fill", node_ids: nodeIds, fill }]);
-            }}
-            onPreviewSetFill={(nodeIds, fill) => {
-              handlePreviewInspectorCommands([{ type: "set_fill", node_ids: nodeIds, fill }]);
-            }}
-            onClearFill={(nodeIds) => {
-              runCommands("Clear Fill", [{ type: "clear_fill", node_ids: nodeIds }]);
-            }}
-            onPreviewClearFill={(nodeIds) => {
-              handlePreviewInspectorCommands([{ type: "clear_fill", node_ids: nodeIds }]);
-            }}
-            onSetFrameClip={(nodeId, clipContent) => {
-              runCommands("Toggle Clip Content", [
-                { type: "set_frame_clip", node_id: nodeId, clip_content: clipContent },
-              ]);
-            }}
-            onRenameNode={(nodeId, name) => {
-              if (!name.trim()) return;
-              runCommands("Rename Layer", [
-                { type: "rename_node", node_id: nodeId, name: name.trim() },
-              ]);
-            }}
-            onResizePage={(pageId, width, height) => {
-              runCommands("Resize Page", [{ type: "resize_page", page_id: pageId, width, height }]);
-            }}
-            onPreviewResizePage={(pageId, width, height) => {
-              handlePreviewInspectorCommands([
-                { type: "resize_page", page_id: pageId, width, height },
-              ]);
-            }}
-            onClearPreview={handleClearInspectorPreview}
-            onDeleteNodes={(nodeIds) => {
-              runCommands("Delete Selection", [{ type: "delete_nodes", node_ids: nodeIds }]);
-            }}
-            onDeleteGuide={(pageId, guideId) => {
-              runCommands("Delete Guide", [
-                { type: "delete_guide", page_id: pageId, guide_id: guideId },
-              ]);
-            }}
-            onToggleGuides={handleToggleGuides}
-            onAlign={handleAlign}
-            onDistribute={handleDistribute}
-            onGroup={handleGroupSelection}
-            onUngroup={handleUngroupSelection}
-          />
+              <InspectorPanel
+                view={view}
+                width={inspectorWidth}
+                commitPendingRef={commitInspectorRef}
+                onTransformNode={handleInspectorTransform}
+                onPreviewTransformNode={handlePreviewInspectorTransform}
+                onSetFill={(nodeIds, fill) => {
+                  runCommands("Change Fill", [{ type: "set_fill", node_ids: nodeIds, fill }]);
+                }}
+                onPreviewSetFill={(nodeIds, fill) => {
+                  handlePreviewInspectorCommands([{ type: "set_fill", node_ids: nodeIds, fill }]);
+                }}
+                onClearFill={(nodeIds) => {
+                  runCommands("Clear Fill", [{ type: "clear_fill", node_ids: nodeIds }]);
+                }}
+                onPreviewClearFill={(nodeIds) => {
+                  handlePreviewInspectorCommands([{ type: "clear_fill", node_ids: nodeIds }]);
+                }}
+                onSetFrameClip={(nodeId, clipContent) => {
+                  runCommands("Toggle Clip Content", [
+                    { type: "set_frame_clip", node_id: nodeId, clip_content: clipContent },
+                  ]);
+                }}
+                onRenameNode={(nodeId, name) => {
+                  if (!name.trim()) return;
+                  runCommands("Rename Layer", [
+                    { type: "rename_node", node_id: nodeId, name: name.trim() },
+                  ]);
+                }}
+                onResizePage={(pageId, width, height) => {
+                  runCommands("Resize Page", [
+                    { type: "resize_page", page_id: pageId, width, height },
+                  ]);
+                }}
+                onPreviewResizePage={(pageId, width, height) => {
+                  handlePreviewInspectorCommands([
+                    { type: "resize_page", page_id: pageId, width, height },
+                  ]);
+                }}
+                onClearPreview={handleClearInspectorPreview}
+                onDeleteNodes={(nodeIds) => {
+                  runCommands("Delete Selection", [{ type: "delete_nodes", node_ids: nodeIds }]);
+                }}
+                onDeleteGuide={(pageId, guideId) => {
+                  runCommands("Delete Guide", [
+                    { type: "delete_guide", page_id: pageId, guide_id: guideId },
+                  ]);
+                }}
+                onToggleGuides={handleToggleGuides}
+                onAlign={handleAlign}
+                onDistribute={handleDistribute}
+                onGroup={handleGroupSelection}
+                onUngroup={handleUngroupSelection}
+                onCollapse={() => {
+                  commitInspectorRef.current?.();
+                  setInspectorCollapsed(true);
+                }}
+              />
+            </>
+          )}
         </div>
       </div>
+
+      {/* External File Conflict Dialog */}
+      <Dialog open={pendingFileConflict !== null} onOpenChange={() => {}}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>File changed outside Vekta</DialogTitle>
+            <DialogDescription>
+              No data was written to &ldquo;{pendingFileConflict?.path}&rdquo;. Reload the current
+              file, save your edits to another file, or overwrite the exact version Vekta observed.
+              Overwrite will be rejected and ask again if the file changes again.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setPendingFileConflict(null);
+                setConfirmConflictReload(false);
+                conflictIntentRef.current = null;
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={!pendingFileConflict?.currentFingerprint}
+              onClick={() => void reloadFileConflict()}
+            >
+              Reload
+            </Button>
+            <Button variant="secondary" onClick={() => void saveFileConflictAs()}>
+              Save As
+            </Button>
+            <Button variant="destructive" onClick={() => void overwriteFileConflict()}>
+              Overwrite
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={confirmConflictReload} onOpenChange={() => {}}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Discard unsaved edits and reload?</DialogTitle>
+            <DialogDescription>
+              Reloading replaces the open document with the external file and discards its unsaved
+              edits. This cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setConfirmConflictReload(false)}>
+              Keep my edits
+            </Button>
+            <Button variant="destructive" onClick={() => void reloadFileConflict(true)}>
+              Discard edits and reload
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Dirty Document Guard Dialog */}
       <Dialog

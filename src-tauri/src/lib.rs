@@ -9,11 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
-use vekta_core::{Document, DocumentId, RecoveryRecord, RecoverySnapshot};
+use vekta_core::{
+    Document, DocumentId, MAX_RECOVERY_BUNDLE_BYTES, MAX_RECOVERY_JOURNAL_BYTES,
+    MAX_RECOVERY_SNAPSHOT_BYTES, MAX_SCENE_BYTES, RecoveryRecord, RecoverySnapshot,
+};
 
 use crate::storage::{
-    LoadedVektaFile, PendingRecoveryBundle, RecoveryStore, SavedVektaFile, ensure_vekta_extension,
-    open_vekta_file, save_vekta_file_with_assets,
+    FencedSaveResult, LoadedVektaFile, PendingRecoveryBundle, RecoveryStore, SavedVektaFile,
+    ensure_vekta_extension, fingerprint_file, open_vekta_file, save_vekta_file_with_assets_fenced,
 };
 
 type DocAssets = BTreeMap<String, (String, Vec<u8>)>;
@@ -45,6 +48,41 @@ pub struct OpenDocumentPayload {
     pub document_json: String,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+    pub file_fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SaveOutcome {
+    Conflict {
+        current_fingerprint: Option<String>,
+    },
+    Saved {
+        saved: SavedVektaFile,
+        fingerprint: String,
+    },
+    SavedWithRecoveryWarning {
+        saved: SavedVektaFile,
+        fingerprint: String,
+        warning: String,
+    },
+}
+
+fn require_active_generation(
+    store: &RecoveryStore,
+    document_id: DocumentId,
+    generation: &str,
+) -> Result<(), String> {
+    if store
+        .is_active_generation(document_id, generation)
+        .map_err(|error| error.to_string())?
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "stale session generation for document {document_id}; recovery operation was not applied"
+        ))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +226,8 @@ async fn pick_save_vekta_path(
 }
 
 #[tauri::command]
+// Flat argument list is the Tauri IPC boundary with the frontend bridge.
+#[allow(clippy::too_many_arguments)]
 fn save_vekta_document(
     app: tauri::AppHandle,
     state: State<'_, AppRuntimeState>,
@@ -195,17 +235,37 @@ fn save_vekta_document(
     document_json: String,
     snapshot_json: String,
     existing_created_at: Option<u64>,
-) -> Result<SavedVektaFile, String> {
+    generation: String,
+    expected_fingerprint: Option<String>,
+    overwrite_confirmed: bool,
+    overwrite_fingerprint: Option<String>,
+) -> Result<SaveOutcome, String> {
     let authorized = verify_authorized_path(&state, Path::new(&path))?;
 
+    if document_json.len() > MAX_SCENE_BYTES as usize {
+        return Err(format!(
+            "document JSON exceeds the maximum size of {MAX_SCENE_BYTES} bytes"
+        ));
+    }
+    if snapshot_json.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+        return Err(format!(
+            "recovery snapshot exceeds the maximum size of {MAX_RECOVERY_SNAPSHOT_BYTES} bytes"
+        ));
+    }
     let document: Document =
         serde_json::from_str(&document_json).map_err(|e| format!("invalid document JSON: {e}"))?;
+    document.validate().map_err(|e| e.to_string())?;
     let mut snapshot: RecoverySnapshot =
         serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    snapshot.validate().map_err(|e| e.to_string())?;
+    if snapshot.document != document {
+        return Err("recovery snapshot does not match the document being saved".to_string());
+    }
     let doc_id = document.id;
 
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    require_active_generation(&store, doc_id, &generation)?;
     let cached_assets = {
         let map = state.doc_assets.lock().map_err(|e| e.to_string())?;
         map.get(&doc_id).cloned()
@@ -217,14 +277,26 @@ fn save_vekta_document(
             .map_err(|e| format!("failed to load embedded assets for save: {e}"))?,
     };
 
-    let saved = save_vekta_file_with_assets(
+    let result = save_vekta_file_with_assets_fenced(
         &authorized,
         document,
         env!("CARGO_PKG_VERSION"),
         existing_created_at,
         assets,
+        expected_fingerprint.as_deref(),
+        overwrite_confirmed.then_some(overwrite_fingerprint.as_deref()),
     )
     .map_err(|e| e.to_string())?;
+    let (saved, fingerprint) = match result {
+        FencedSaveResult::Conflict {
+            current_fingerprint,
+        } => {
+            return Ok(SaveOutcome::Conflict {
+                current_fingerprint,
+            });
+        }
+        FencedSaveResult::Saved { saved, fingerprint } => (saved, fingerprint),
+    };
 
     // Re-authorize canonical path after creation on disk.
     let _ = authorize_path(&state, Path::new(&saved.path));
@@ -234,11 +306,20 @@ fn save_vekta_document(
     snapshot.document.title = saved.title.clone();
     snapshot.saved_undo_depth = Some(snapshot.undo_stack.len());
 
-    let _ = store
-        .checkpoint_after_save(saved.saved_revision, &snapshot)
-        .map_err(|e| e.to_string())?;
+    let checkpoint_error = store
+        .checkpoint_after_save(&generation, saved.saved_revision, &snapshot)
+        .err()
+        .map(|error| error.to_string());
 
-    Ok(saved)
+    if let Some(warning) = checkpoint_error {
+        Ok(SaveOutcome::SavedWithRecoveryWarning {
+            saved,
+            fingerprint,
+            warning,
+        })
+    } else {
+        Ok(SaveOutcome::Saved { saved, fingerprint })
+    }
 }
 
 #[tauri::command]
@@ -248,6 +329,9 @@ fn open_vekta_document(
     path: String,
 ) -> Result<OpenDocumentPayload, String> {
     let authorized = verify_authorized_path(&state, Path::new(&path))?;
+    let initial_fingerprint = fingerprint_file(&authorized)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "document disappeared before it could be opened".to_string())?;
 
     let LoadedVektaFile {
         path,
@@ -257,6 +341,12 @@ fn open_vekta_document(
         updated_at_unix_ms,
         assets,
     } = open_vekta_file(&authorized).map_err(|e| e.to_string())?;
+    let final_fingerprint = fingerprint_file(&authorized)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "document disappeared while it was being opened".to_string())?;
+    if final_fingerprint != initial_fingerprint {
+        return Err("document changed while it was being opened; retry Open".to_string());
+    }
 
     {
         let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
@@ -276,6 +366,7 @@ fn open_vekta_document(
         document_json,
         created_at_unix_ms,
         updated_at_unix_ms,
+        file_fingerprint: final_fingerprint,
     })
 }
 
@@ -283,17 +374,42 @@ fn open_vekta_document(
 fn recovery_init_snapshot(
     app: tauri::AppHandle,
     state: State<'_, AppRuntimeState>,
+    generation: String,
     snapshot_json: String,
 ) -> Result<(), String> {
-    let mut snapshot: RecoverySnapshot =
-        serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
-    if let Some(ref fp) = snapshot.file_path {
-        let verified = verify_authorized_path(&state, Path::new(fp))?;
-        snapshot.file_path = Some(verified.to_string_lossy().into_owned());
+    if snapshot_json.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+        return Err(format!(
+            "recovery snapshot exceeds the maximum size of {MAX_RECOVERY_SNAPSHOT_BYTES} bytes"
+        ));
     }
+    let snapshot: RecoverySnapshot =
+        serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    snapshot.validate().map_err(|e| e.to_string())?;
+    let document_id = snapshot.document_id;
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
-    store.write_snapshot(&snapshot).map_err(|e| e.to_string())
+    require_active_generation(&store, document_id, &generation)?;
+    store
+        .write_snapshot(&snapshot, &generation)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn recovery_activate_session(
+    app: tauri::AppHandle,
+    state: State<'_, AppRuntimeState>,
+    document_id: String,
+    generation: String,
+    file_path: Option<String>,
+    reset_recovery: bool,
+) -> Result<(), String> {
+    let doc_id: DocumentId = serde_json::from_str(&format!("\"{document_id}\""))
+        .map_err(|e| format!("invalid document_id: {e}"))?;
+    let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
+    let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    store
+        .activate_session(doc_id, &generation, file_path, reset_recovery)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -301,16 +417,23 @@ fn recovery_append_records(
     app: tauri::AppHandle,
     state: State<'_, AppRuntimeState>,
     document_id: String,
+    generation: String,
     records_json: String,
 ) -> Result<u64, String> {
+    if records_json.len() > MAX_RECOVERY_JOURNAL_BYTES {
+        return Err(format!(
+            "recovery records exceed the maximum size of {MAX_RECOVERY_JOURNAL_BYTES} bytes"
+        ));
+    }
     let doc_id: DocumentId = serde_json::from_str(&format!("\"{document_id}\""))
         .map_err(|e| format!("invalid document_id: {e}"))?;
     let records: Vec<RecoveryRecord> =
         serde_json::from_str(&records_json).map_err(|e| format!("invalid records JSON: {e}"))?;
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    require_active_generation(&store, doc_id, &generation)?;
     store
-        .append_records(doc_id, &records)
+        .append_records(doc_id, &generation, &records)
         .map_err(|e| e.to_string())
 }
 
@@ -318,19 +441,24 @@ fn recovery_append_records(
 fn recovery_compact_checkpoint(
     app: tauri::AppHandle,
     state: State<'_, AppRuntimeState>,
+    generation: String,
     checkpoint_revision: u64,
     snapshot_json: String,
 ) -> Result<bool, String> {
-    let mut snapshot: RecoverySnapshot =
-        serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
-    if let Some(ref fp) = snapshot.file_path {
-        let verified = verify_authorized_path(&state, Path::new(fp))?;
-        snapshot.file_path = Some(verified.to_string_lossy().into_owned());
+    if snapshot_json.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+        return Err(format!(
+            "recovery snapshot exceeds the maximum size of {MAX_RECOVERY_SNAPSHOT_BYTES} bytes"
+        ));
     }
+    let snapshot: RecoverySnapshot =
+        serde_json::from_str(&snapshot_json).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    snapshot.validate().map_err(|e| e.to_string())?;
+    let document_id = snapshot.document_id;
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    require_active_generation(&store, document_id, &generation)?;
     store
-        .compact_recovery(checkpoint_revision, &snapshot)
+        .compact_recovery(&generation, checkpoint_revision, &snapshot)
         .map_err(|e| e.to_string())
 }
 
@@ -339,15 +467,19 @@ fn recovery_retire_document(
     app: tauri::AppHandle,
     state: State<'_, AppRuntimeState>,
     document_id: String,
+    generation: String,
 ) -> Result<(), String> {
     let doc_id: DocumentId = serde_json::from_str(&format!("\"{document_id}\""))
         .map_err(|e| format!("invalid document_id: {e}"))?;
     let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
     let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    require_active_generation(&store, doc_id, &generation)?;
     if let Ok(mut map) = state.doc_assets.lock() {
         map.remove(&doc_id);
     }
-    store.retire_document(doc_id).map_err(|e| e.to_string())
+    store
+        .retire_document(doc_id, &generation)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -390,6 +522,11 @@ fn recovery_check_pending(
         journal_text: &journal_text,
     })
     .map_err(|e| e.to_string())?;
+    if bundle_json.len() > MAX_RECOVERY_BUNDLE_BYTES {
+        return Err(format!(
+            "recovery bundle exceeds the maximum size of {MAX_RECOVERY_BUNDLE_BYTES} bytes"
+        ));
+    }
 
     Ok(Some(PendingRecoveryPayload {
         document_id: document_id.to_string(),
@@ -418,6 +555,7 @@ pub fn run() {
             save_vekta_document,
             open_vekta_document,
             recovery_init_snapshot,
+            recovery_activate_session,
             recovery_append_records,
             recovery_compact_checkpoint,
             recovery_retire_document,
