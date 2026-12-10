@@ -18,11 +18,12 @@ pub use format::{
     AssetManifestEntry, HistoryEntry, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES,
     MAX_RECOVERY_BUNDLE_BYTES, MAX_RECOVERY_COMMANDS_PER_TRANSACTION, MAX_RECOVERY_COMMANDS_TOTAL,
     MAX_RECOVERY_HISTORY_ENTRIES, MAX_RECOVERY_INVERSE_ACTIONS, MAX_RECOVERY_JOURNAL_BYTES,
-    MAX_RECOVERY_RECORDS, MAX_RECOVERY_SNAPSHOT_BYTES, MAX_SCENE_BYTES, MAX_TOTAL_ARCHIVE_BYTES,
-    MIN_SUPPORTED_VEKTA_FORMAT_VERSION, ParsedRecoveryJournal, RecoveryRecord, RecoveryRecordKind,
-    RecoverySnapshot, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal,
-    parse_recovery_journal_bytes_checked, parse_recovery_journal_checked, read_vekta_archive,
-    sha256_hex, validate_recovery_records, write_vekta_archive, write_vekta_archive_json,
+    MAX_RECOVERY_RECORDS, MAX_RECOVERY_SNAPSHOT_BYTES, MAX_RECOVERY_WORK_UNITS, MAX_SCENE_BYTES,
+    MAX_TOTAL_ARCHIVE_BYTES, MIN_SUPPORTED_VEKTA_FORMAT_VERSION, ParsedRecoveryJournal,
+    RecoveryRecord, RecoveryRecordKind, RecoverySnapshot, RecoveryWorkMeter, VEKTA_FORMAT_VERSION,
+    VektaManifest, VektaPackage, parse_recovery_journal, parse_recovery_journal_bytes_checked,
+    parse_recovery_journal_checked, read_vekta_archive, sha256_hex, validate_recovery_records,
+    write_vekta_archive, write_vekta_archive_json,
 };
 pub use model::{
     CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis,

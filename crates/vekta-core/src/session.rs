@@ -10,20 +10,29 @@ use crate::error::CoreError;
 use crate::format::{
     HistoryEntry, MAX_RECOVERY_COMMANDS_PER_TRANSACTION, MAX_RECOVERY_COMMANDS_TOTAL,
     MAX_RECOVERY_HISTORY_ENTRIES, MAX_RECOVERY_INVERSE_ACTIONS, RecoveryRecord, RecoveryRecordKind,
-    RecoverySnapshot, validate_recovery_records,
+    RecoverySnapshot, RecoveryWorkMeter, doc_work_units, transaction_work_units,
+    validate_recovery_records, work_delta_units,
 };
 use crate::model::{Document, DocumentId, Guide, Node, NodeId, PageNode, RgbaColor, TransactionId};
-
-const MAX_RECOVERY_REPLAY_WORK: usize = 20_000_000;
 
 impl RecoverySnapshot {
     /// Validates snapshot metadata and proves its undo/redo entries apply to their historical states.
     pub fn validate(&self) -> Result<(), CoreError> {
+        let mut meter = RecoveryWorkMeter::new();
+        self.validate_with_meter(&mut meter)
+    }
+
+    /// Charges this validation against `meter` (shared with journal replay
+    /// when called from `EditorSession::from_recovery`, so one recovery
+    /// operation has one cumulative deterministic budget).
+    pub fn validate_with_meter(&self, meter: &mut RecoveryWorkMeter) -> Result<(), CoreError> {
         if self.document_id != self.document.id {
             return Err(CoreError::RecoveryError(
                 "recovery snapshot document_id does not match its document".to_string(),
             ));
         }
+        let snapshot_units = doc_work_units(&self.document);
+        meter.charge(snapshot_units)?;
         self.document.validate()?;
         if let Some(active_page) = self.active_page
             && !matches!(self.document.nodes.get(&active_page), Some(Node::Page(_)))
@@ -55,17 +64,6 @@ impl RecoverySnapshot {
             return Err(CoreError::RecoveryError(
                 "recovery snapshot saved_undo_depth exceeds its history length".to_string(),
             ));
-        }
-        let replay_work = self
-            .document
-            .nodes
-            .len()
-            .max(1)
-            .saturating_mul(total_entries.saturating_mul(2));
-        if replay_work > MAX_RECOVERY_REPLAY_WORK {
-            return Err(CoreError::RecoveryError(format!(
-                "recovery history exceeds the bounded replay work limit of {MAX_RECOVERY_REPLAY_WORK}"
-            )));
         }
         // Historical reconstruction below uses synthetic revisions: walking
         // undo history backwards from a snapshot at u64::MAX must not
@@ -107,10 +105,22 @@ impl RecoverySnapshot {
                     "recovery history exceeds the maximum of {MAX_RECOVERY_COMMANDS_TOTAL} commands"
                 )));
             }
+            // Replay reservation for this entry: inverse reconstruction
+            // (clone + validate) plus forward replay (clone + validate)
+            // at snapshot-document scale, plus command/payload/inverse
+            // processing. Charged here so oversized histories fail in the
+            // metadata loop, before any replay traversal runs; candidate
+            // growth beyond snapshot scale is topped up per step below.
+            let entry_units = snapshot_units
+                .saturating_mul(4)
+                .saturating_add(transaction_work_units(&entry.forward))
+                .saturating_add(entry.inverse.len() as u64);
+            meter.charge(entry_units)?;
         }
 
         let mut earliest = self.document.clone();
         for entry in self.undo_stack.iter().rev() {
+            meter.charge(work_delta_units(&earliest, snapshot_units))?;
             earliest.revision = 0;
             // apply_inverse_actions validates its candidate (PR3C), so no
             // separate per-step validate pass is needed here.
@@ -119,6 +129,7 @@ impl RecoverySnapshot {
 
         let mut replayed = earliest;
         for entry in &self.undo_stack {
+            meter.charge(work_delta_units(&replayed, snapshot_units))?;
             replayed.revision = 0;
             let mut forward = entry.forward.clone();
             forward.base_revision = replayed.revision;
@@ -139,6 +150,7 @@ impl RecoverySnapshot {
 
         let mut future = self.document.clone();
         for entry in self.redo_stack.iter().rev() {
+            meter.charge(work_delta_units(&future, snapshot_units))?;
             let before = future.clone();
             future.revision = 0;
             let mut forward = entry.forward.clone();
@@ -150,6 +162,7 @@ impl RecoverySnapshot {
                     entry.label
                 )));
             }
+            meter.charge(work_delta_units(&next, snapshot_units))?;
             let restored = apply_inverse_actions(&next, &entry.inverse)?;
             if !documents_match_ignoring_revision(&restored, &before) {
                 return Err(CoreError::RecoveryError(format!(
@@ -169,6 +182,18 @@ fn documents_match_ignoring_revision(left: &Document, right: &Document) -> bool 
     left.revision = 0;
     right.revision = 0;
     left == right
+}
+
+/// Admission charge for cloning a whole session as a replay candidate:
+/// the document pass plus every history entry's command/inverse volume.
+fn session_work_units(session: &EditorSession) -> u64 {
+    let mut units = doc_work_units(&session.document);
+    for entry in session.undo_stack.iter().chain(&session.redo_stack) {
+        units = units
+            .saturating_add(transaction_work_units(&entry.forward))
+            .saturating_add(entry.inverse.len() as u64);
+    }
+    units
 }
 
 /// Compact page metadata exposed to the UI page bar and view state.
@@ -318,7 +343,8 @@ impl EditorSession {
         snapshot: RecoverySnapshot,
         records: &[RecoveryRecord],
     ) -> Result<Self, CoreError> {
-        snapshot.validate()?;
+        let mut meter = RecoveryWorkMeter::new();
+        snapshot.validate_with_meter(&mut meter)?;
         let initial_page = snapshot
             .active_page
             .filter(|id| {
@@ -339,7 +365,11 @@ impl EditorSession {
             selection: Vec::new(),
             saved_undo_depth: snapshot.saved_undo_depth,
         };
-        session.replay_recovery_records(records)?;
+        // The freshly built session is disposable on error, so replay runs
+        // directly into it under the same cumulative meter (no candidate
+        // clone needed; a failure returns no session at all).
+        let initial_units = doc_work_units(&session.document);
+        session.replay_into(records, &mut meter, initial_units)?;
         session.ensure_valid_active_page();
         session.ensure_valid_editing_scope();
         Ok(session)
@@ -680,8 +710,35 @@ impl EditorSession {
         &mut self,
         records: &[RecoveryRecord],
     ) -> Result<usize, CoreError> {
+        let mut meter = RecoveryWorkMeter::new();
+        self.replay_recovery_records_with_meter(records, &mut meter)
+    }
+
+    /// Atomic replay under a caller-supplied cumulative meter: records are
+    /// applied to an isolated candidate clone of this session and only
+    /// committed back on complete success, so any failure (validation,
+    /// execution, budget) preserves this session's full observable state.
+    pub fn replay_recovery_records_with_meter(
+        &mut self,
+        records: &[RecoveryRecord],
+        meter: &mut RecoveryWorkMeter,
+    ) -> Result<usize, CoreError> {
+        meter.charge(session_work_units(self))?;
+        let initial_units = doc_work_units(&self.document);
+        let mut candidate = self.clone();
+        let replayed = candidate.replay_into(records, meter, initial_units)?;
+        *self = candidate;
+        Ok(replayed)
+    }
+
+    fn replay_into(
+        &mut self,
+        records: &[RecoveryRecord],
+        meter: &mut RecoveryWorkMeter,
+        initial_units: u64,
+    ) -> Result<usize, CoreError> {
         let validated =
-            validate_recovery_records(records, self.document.id, self.document.revision)?;
+            validate_recovery_records(records, self.document.id, self.document.revision, meter)?;
         let mut replayed = 0usize;
 
         for record in &validated {
@@ -694,6 +751,14 @@ impl EditorSession {
                     self.document.revision, record.base_revision
                 )));
             }
+            // Charge before applying: clone+validate reservation at the
+            // initial document scale, growth delta above it, and the
+            // session-finalization ancestor/selection work per commit.
+            let units = initial_units
+                .saturating_mul(2)
+                .saturating_add(work_delta_units(&self.document, initial_units))
+                .saturating_add(self.selection.len() as u64);
+            meter.charge(units)?;
             match &record.action {
                 RecoveryRecordKind::ApplyTransaction { transaction } => {
                     self.apply_transaction(transaction.clone())?;

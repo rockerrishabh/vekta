@@ -8,7 +8,7 @@ use zip::ZipArchive;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::command::{COMMAND_SCHEMA_VERSION, InverseAction, Transaction};
+use crate::command::{COMMAND_SCHEMA_VERSION, EditorCommand, InverseAction, Transaction};
 use crate::error::CoreError;
 use crate::model::{CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, NodeId, TransactionId};
 
@@ -415,13 +415,127 @@ fn is_lowercase_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Deterministic cumulative budget for recovery work, in abstract work
+/// units (roughly: node-visits/clones). Acceptance is hardware
+/// independent — identical recovery data is accepted or rejected
+/// identically on every machine; wall-clock time is never the criterion.
+/// Calibrated so the measured reference workloads (1k×1000, 10k×100,
+/// 100k×10 snapshot histories ≈8M units each) pass with ≈2× headroom,
+/// while the previously admitted 1k×10,000-entry shape (≈80M units,
+/// 6.4 s measured under the old formula) is now rejected predictably.
+pub const MAX_RECOVERY_WORK_UNITS: u64 = 16_000_000;
+
+const RECOVERY_WORK_PER_RECORD: u64 = 2;
+const RECOVERY_WORK_PER_COMMAND: u64 = 4;
+const RECOVERY_WORK_PER_SUBTREE_NODE: u64 = 2;
+/// Journal bytes are charged at 1 unit per this many bytes: serde
+/// parsing throughput is far higher per byte than a node clone/validate
+/// step, and the 64 MiB journal cap then bounds parse charging to
+/// ≈4M units, leaving the budget headroom for replay itself.
+const RECOVERY_WORK_BYTES_DIVISOR: u64 = 16;
+
+/// Fail-closed deterministic work counter for one recovery operation.
+/// A failed charge consumes nothing and returns
+/// `CoreError::RecoveryBudgetExhausted`; arithmetic overflow is an
+/// exhaustion error, never a wrap into acceptance.
+#[derive(Debug, Clone)]
+pub struct RecoveryWorkMeter {
+    limit: u64,
+    consumed: u64,
+}
+
+impl Default for RecoveryWorkMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecoveryWorkMeter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limit(MAX_RECOVERY_WORK_UNITS)
+    }
+
+    #[must_use]
+    pub fn with_limit(limit: u64) -> Self {
+        Self { limit, consumed: 0 }
+    }
+
+    #[must_use]
+    pub fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    #[must_use]
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    pub fn charge(&mut self, units: u64) -> Result<(), CoreError> {
+        match self.consumed.checked_add(units) {
+            Some(total) if total <= self.limit => {
+                self.consumed = total;
+                Ok(())
+            }
+            _ => Err(CoreError::RecoveryBudgetExhausted {
+                consumed: self.consumed,
+                limit: self.limit,
+            }),
+        }
+    }
+}
+
+/// Work units for one full document traversal/clone pass: every node,
+/// every child edge, every guide. Saturating: a crafted document with
+/// absurd edge counts saturates to u64::MAX and fails closed at charge
+/// time instead of wrapping.
+pub(crate) fn doc_work_units(doc: &Document) -> u64 {
+    let mut units = doc.nodes.len() as u64;
+    for node in doc.nodes.values() {
+        if let Some(children) = node.children() {
+            units = units.saturating_add(children.len() as u64);
+        }
+        if let crate::model::Node::Page(page) = node {
+            units = units.saturating_add(page.guides.len() as u64);
+        }
+    }
+    units
+}
+
+/// Work units for processing one transaction's commands during replay:
+/// a base charge per command plus per-node charges for embedded
+/// InsertSubtree payloads (the dominant payload-processing cost).
+pub(crate) fn transaction_work_units(tx: &Transaction) -> u64 {
+    let mut units = 0u64;
+    for command in &tx.commands {
+        units = units.saturating_add(RECOVERY_WORK_PER_COMMAND);
+        if let EditorCommand::InsertSubtree { nodes, .. } = command {
+            units = units.saturating_add(
+                (nodes.len() as u64).saturating_mul(RECOVERY_WORK_PER_SUBTREE_NODE),
+            );
+        }
+    }
+    units
+}
+
+/// Top-up charge when a replay candidate has grown beyond the baseline
+/// document size the reservation was computed from: candidate clone +
+/// validation above the reserved baseline (factor 2).
+pub(crate) fn work_delta_units(candidate: &Document, baseline_units: u64) -> u64 {
+    doc_work_units(candidate)
+        .saturating_sub(baseline_units)
+        .saturating_mul(2)
+}
+
 /// Validates recovery record metadata, duplicate identities, and revision chains.
 /// Exact duplicate records are idempotent; conflicting duplicates are rejected.
 pub fn validate_recovery_records(
     records: &[RecoveryRecord],
     document_id: DocumentId,
     snapshot_revision: u64,
+    meter: &mut RecoveryWorkMeter,
 ) -> Result<Vec<RecoveryRecord>, CoreError> {
+    meter.charge((records.len() as u64).saturating_mul(RECOVERY_WORK_PER_RECORD))?;
     if records.len() > MAX_RECOVERY_RECORDS {
         return Err(CoreError::RecoveryError(format!(
             "recovery journal exceeds the maximum of {MAX_RECOVERY_RECORDS} records"
@@ -483,6 +597,7 @@ pub fn validate_recovery_records(
                     "recovery journal exceeds the maximum of {MAX_RECOVERY_COMMANDS_TOTAL} commands"
                 )));
             }
+            meter.charge(transaction_work_units(transaction))?;
         }
         if let Some(previous) = by_id.insert(record.transaction_id, record.clone())
             && previous != *record
@@ -597,6 +712,9 @@ pub fn parse_recovery_journal_bytes_checked(
         )));
     }
 
+    let mut meter = RecoveryWorkMeter::new();
+    meter.charge(bytes.len() as u64 / RECOVERY_WORK_BYTES_DIVISOR)?;
+
     let mut raw_lines = bytes.split(|&b| b == b'\n').peekable();
     let mut records = Vec::new();
     let mut truncated_tail = false;
@@ -618,6 +736,7 @@ pub fn parse_recovery_journal_bytes_checked(
                     std::slice::from_ref(&rec),
                     rec.document_id,
                     rec.base_revision,
+                    &mut meter,
                 )?;
                 records.push(rec);
                 if records.len() > MAX_RECOVERY_RECORDS {

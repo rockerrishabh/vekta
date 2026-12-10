@@ -2494,8 +2494,13 @@ fn recovery_replay_ending_at_revision_max_and_wrapped_record_rejected() {
             transaction: wrapped_tx,
         },
     };
-    let err = vekta_core::validate_recovery_records(&[wrapped], document_id, u64::MAX - 2)
-        .expect_err("wrapped revision transition must be rejected");
+    let err = vekta_core::validate_recovery_records(
+        &[wrapped],
+        document_id,
+        u64::MAX - 2,
+        &mut vekta_core::RecoveryWorkMeter::new(),
+    )
+    .expect_err("wrapped revision transition must be rejected");
     assert!(matches!(err, CoreError::RecoveryError(_)), "got {err:?}");
 }
 
@@ -4000,4 +4005,293 @@ fn extreme_refit_producing_non_finite_geometry_rejected_atomically() {
         );
         pr3a_assert_session_unchanged(&session, &before, rev, depth, dirty);
     }
+}
+
+// ---------------------------------------------------------- PR4B recovery metering / atomicity
+
+#[test]
+fn recovery_work_meter_exact_limit_overflow_and_fail_closed() {
+    let mut meter = vekta_core::RecoveryWorkMeter::with_limit(10);
+    meter.charge(6).unwrap();
+    assert_eq!(meter.consumed(), 6);
+    meter.charge(4).unwrap();
+    assert_eq!(meter.consumed(), 10, "exactly at limit must succeed");
+    let err = meter.charge(1).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::RecoveryBudgetExhausted {
+            consumed: 10,
+            limit: 10
+        }
+    ));
+    assert_eq!(meter.consumed(), 10, "failed charge consumes nothing");
+
+    let mut fresh = vekta_core::RecoveryWorkMeter::with_limit(100);
+    assert!(matches!(
+        fresh.charge(u64::MAX),
+        Err(CoreError::RecoveryBudgetExhausted { .. })
+    ));
+    assert_eq!(fresh.consumed(), 0, "overflow must fail closed, never wrap");
+    fresh.charge(0).unwrap();
+}
+
+#[test]
+fn snapshot_validate_exact_budget_boundary_is_deterministic() {
+    // Fixture doc: page + 1 rect = 2 nodes, 1 edge, 0 guides => 3 units.
+    // Charges: initial validate 3; one rename entry reservation
+    // 4*3 + command work 4 + inverse 1 = 17. Total exactly 20.
+    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc, false);
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    let snapshot = session.to_recovery_snapshot(None, None);
+
+    let mut at_limit = vekta_core::RecoveryWorkMeter::with_limit(20);
+    snapshot.validate_with_meter(&mut at_limit).unwrap();
+    assert_eq!(at_limit.consumed(), 20);
+
+    // Determinism: identical data, identical outcome and consumption.
+    for _ in 0..2 {
+        let mut under = vekta_core::RecoveryWorkMeter::with_limit(19);
+        let err = snapshot.validate_with_meter(&mut under).unwrap_err();
+        assert!(matches!(err, CoreError::RecoveryBudgetExhausted { .. }));
+        assert_eq!(under.consumed(), 3, "entry charge fails before consuming");
+    }
+}
+
+#[test]
+fn snapshot_validate_default_budget_rejects_oversized_crafted_history() {
+    // 2,000-node document (units ~=3,999) with 3,000 cloned rename
+    // entries: reservation alone crosses the default 16M budget during
+    // the metadata loop, before any replay traversal.
+    let (mut doc, _ids) = pr3a_flat_doc(1_999);
+    let page_id = doc.pages[0];
+    let (doc0, _page0, temp_rect) = s02_doc_at_revision(0);
+    let mut temp = EditorSession::from_document(doc0, false);
+    temp.apply_transaction(s02_rename(&temp, temp_rect, "after"))
+        .unwrap();
+    let entry = temp
+        .to_recovery_snapshot(None, None)
+        .undo_stack
+        .into_iter()
+        .next()
+        .unwrap();
+
+    doc.revision = 3_000;
+    let mut snapshot = temp.to_recovery_snapshot(None, None);
+    snapshot.document_id = doc.id;
+    snapshot.document = doc;
+    snapshot.undo_stack = (0..3_000)
+        .map(|_| {
+            let mut e = entry.clone();
+            e.forward.transaction_id = TransactionId::new();
+            e
+        })
+        .collect();
+    snapshot.redo_stack = Vec::new();
+    snapshot.saved_undo_depth = None;
+    snapshot.active_page = Some(page_id);
+
+    let err = snapshot.validate().unwrap_err();
+    assert!(
+        matches!(err, CoreError::RecoveryBudgetExhausted { .. }),
+        "expected budget rejection, got {err:?}"
+    );
+}
+
+#[test]
+fn journal_replay_exact_budget_and_atomic_rejection() {
+    // Base session: 1 rect selected. Charges for one-record replay:
+    // candidate clone 3 (doc units; stacks empty) + record validation
+    // (2 per record + 4 per command = 6) + replay reservation
+    // 2*3 + selection 1 = 7. Total exactly 16.
+    let (doc, page_id, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    session.set_selection(vec![rect_id]);
+    let m = pr3a_apply(
+        &mut session,
+        "rename",
+        vec![EditorCommand::RenameNode {
+            node_id: rect_id,
+            name: "after".to_string(),
+        }],
+    )
+    .unwrap();
+    let record = m.recovery_record.clone();
+
+    let make_base = || {
+        let mut s = EditorSession::from_document(doc.clone(), false);
+        s.set_selection(vec![rect_id]);
+        s
+    };
+
+    let mut ok_session = make_base();
+    let mut meter = vekta_core::RecoveryWorkMeter::with_limit(16);
+    let replayed = ok_session
+        .replay_recovery_records_with_meter(std::slice::from_ref(&record), &mut meter)
+        .unwrap();
+    assert_eq!(replayed, 1);
+    assert_eq!(meter.consumed(), 16);
+    assert_eq!(ok_session.revision(), 1);
+
+    // One unit under: rejection must leave the base session untouched.
+    let mut rejected = make_base();
+    let before_doc = rejected.document().clone();
+    let before_view = rejected.view_state();
+    let mut short = vekta_core::RecoveryWorkMeter::with_limit(15);
+    let err = rejected
+        .replay_recovery_records_with_meter(std::slice::from_ref(&record), &mut short)
+        .unwrap_err();
+    assert!(matches!(err, CoreError::RecoveryBudgetExhausted { .. }));
+    assert_eq!(rejected.document(), &before_doc);
+    assert_eq!(rejected.revision(), 0);
+    assert_eq!(rejected.selection(), before_view.selection.as_slice());
+    assert_eq!(rejected.active_page(), page_id);
+    assert_eq!(rejected.undo_depth(), 0);
+    assert_eq!(rejected.is_dirty(), before_view.dirty);
+}
+
+#[test]
+fn replay_atomicity_invalid_final_record_and_failed_undo_record() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    session.set_selection(vec![rect_id]);
+    let m1 = pr3a_apply(
+        &mut session,
+        "rename",
+        vec![EditorCommand::RenameNode {
+            node_id: rect_id,
+            name: "mid".to_string(),
+        }],
+    )
+    .unwrap();
+    // Bad final record: renames a nonexistent node at base revision 1.
+    let mut bad_tx = Transaction::new(
+        1,
+        "bad",
+        vec![EditorCommand::RenameNode {
+            node_id: NodeId::new(),
+            name: "ghost".to_string(),
+        }],
+    );
+    bad_tx.transaction_id = TransactionId::new();
+    let bad_record = RecoveryRecord {
+        document_id: doc.id,
+        transaction_id: bad_tx.transaction_id,
+        base_revision: 1,
+        resulting_revision: 2,
+        action: RecoveryRecordKind::ApplyTransaction {
+            transaction: bad_tx,
+        },
+    };
+
+    let mut base = EditorSession::from_document(doc.clone(), false);
+    base.set_selection(vec![rect_id]);
+    let before_doc = base.document().clone();
+    let before_view = base.view_state();
+    let err = base
+        .replay_recovery_records(&[m1.recovery_record.clone(), bad_record])
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NodeNotFound(_)), "got {err:?}");
+    assert_eq!(base.document(), &before_doc);
+    assert_eq!(base.revision(), 0, "good prefix must not remain applied");
+    assert_eq!(base.undo_depth(), 0);
+    assert_eq!(base.selection(), before_view.selection.as_slice());
+    assert_eq!(
+        base.view_state().editing_scope_id,
+        before_view.editing_scope_id
+    );
+    assert_eq!(base.is_dirty(), before_view.dirty);
+
+    // Failed Undo record (empty undo stack) is likewise atomic.
+    let undo_record = RecoveryRecord {
+        document_id: doc.id,
+        transaction_id: TransactionId::new(),
+        base_revision: 0,
+        resulting_revision: 1,
+        action: RecoveryRecordKind::Undo,
+    };
+    let mut base2 = EditorSession::from_document(doc.clone(), false);
+    let err = base2
+        .replay_recovery_records(std::slice::from_ref(&undo_record))
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NothingToUndo), "got {err:?}");
+    assert_eq!(base2.document(), &before_doc);
+    assert_eq!(base2.revision(), 0);
+}
+
+#[test]
+fn journal_replay_growth_delta_is_charged() {
+    // Insert a 5,001-node subtree, then rename inside it. The second
+    // record's candidate (~10,005 units) far exceeds the initial
+    // document (3 units); delta charging must account for the growth.
+    let (doc, page_id, _rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    let root = NodeId::new();
+    let kids: Vec<NodeId> = (0..5_000).map(|_| NodeId::new()).collect();
+    let mut nodes = vec![pr3a_frame(root, kids.clone())];
+    for kid in &kids {
+        nodes.push(pr3a_rect(*kid, "k"));
+    }
+    let m1 = pr3a_apply(
+        &mut session,
+        "insert-big",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: page_id,
+            index: None,
+            root_id: root,
+            nodes,
+        }],
+    )
+    .unwrap();
+    let m2 = pr3a_apply(
+        &mut session,
+        "rename-kid",
+        vec![EditorCommand::RenameNode {
+            node_id: kids[0],
+            name: "renamed".to_string(),
+        }],
+    )
+    .unwrap();
+    let live = session.document().clone();
+
+    let mut base = EditorSession::from_document(doc, false);
+    let mut meter = vekta_core::RecoveryWorkMeter::new();
+    let replayed = base
+        .replay_recovery_records_with_meter(
+            &[m1.recovery_record.clone(), m2.recovery_record.clone()],
+            &mut meter,
+        )
+        .unwrap();
+    assert_eq!(replayed, 2);
+    assert_eq!(base.document(), &live);
+    assert!(
+        meter.consumed() >= 30_000,
+        "growth delta must be charged (consumed={})",
+        meter.consumed()
+    );
+}
+
+#[test]
+fn duplicate_heavy_records_charge_against_budget() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    let m = pr3a_apply(
+        &mut session,
+        "rename",
+        vec![EditorCommand::RenameNode {
+            node_id: rect_id,
+            name: "after".to_string(),
+        }],
+    )
+    .unwrap();
+    let duplicates: Vec<RecoveryRecord> = (0..100).map(|_| m.recovery_record.clone()).collect();
+    let mut meter = vekta_core::RecoveryWorkMeter::with_limit(100);
+    let err =
+        vekta_core::validate_recovery_records(&duplicates, doc.id, 0, &mut meter).unwrap_err();
+    assert!(
+        matches!(err, CoreError::RecoveryBudgetExhausted { .. }),
+        "100 duplicate records charge 200 units before dedup, got {err:?}"
+    );
 }

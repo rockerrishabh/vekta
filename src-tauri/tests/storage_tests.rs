@@ -1431,3 +1431,117 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
         other => panic!("expected rect, got {other:?}"),
     }
 }
+
+#[test]
+fn over_budget_recovery_rejection_preserves_planted_evidence_in_place() {
+    // Plant a snapshot whose history reservation exceeds the default
+    // recovery work budget (2000-node doc, 3000 cloned rename entries).
+    // Files are planted directly because write_snapshot validates on
+    // write; this simulates recovery data already on disk.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+
+    let mut doc = vekta_core::Document::new_default("planted-over-budget");
+    let page_id = doc.pages[0];
+    for _ in 0..1_999 {
+        let id = NodeId::new();
+        doc.nodes.insert(
+            id,
+            Node::Rect(vekta_core::RectNode {
+                id,
+                name: "r".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                rotation_deg: 0.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+                visible: true,
+                locked: false,
+            }),
+        );
+        if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+            page.children.push(id);
+        }
+    }
+    doc.revision = 3_000;
+
+    let mut temp = EditorSession::new_untitled();
+    let temp_page = temp.active_page();
+    let temp_rect = NodeId::new();
+    temp.apply_transaction(Transaction::new(
+        temp.revision(),
+        "create",
+        vec![EditorCommand::CreateRectangle {
+            id: temp_rect,
+            page_id: temp_page,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            fill: RgbaColor::DEFAULT_RECT_FILL,
+        }],
+    ))
+    .unwrap();
+    let mut rename = Transaction::new(
+        temp.revision(),
+        "rename",
+        vec![EditorCommand::RenameNode {
+            node_id: temp_rect,
+            name: "after".to_string(),
+        }],
+    );
+    rename.transaction_id = vekta_core::TransactionId::new();
+    temp.apply_transaction(rename).unwrap();
+    let entry = temp
+        .to_recovery_snapshot(None, None)
+        .undo_stack
+        .into_iter()
+        .last()
+        .unwrap();
+
+    let mut snapshot = temp.to_recovery_snapshot(None, None);
+    snapshot.document_id = doc.id;
+    snapshot.document = doc;
+    snapshot.undo_stack = (0..3_000)
+        .map(|_| {
+            let mut e = entry.clone();
+            e.forward.transaction_id = vekta_core::TransactionId::new();
+            e
+        })
+        .collect();
+    snapshot.redo_stack = Vec::new();
+    snapshot.saved_undo_depth = None;
+    snapshot.active_page = Some(page_id);
+
+    store
+        .activate_session(snapshot.document_id, "planted-gen", None, false)
+        .unwrap();
+    let doc_dir = root.join(snapshot.document_id.to_string());
+    fs::create_dir_all(&doc_dir).unwrap();
+    let planted_snapshot = serde_json::to_vec(&snapshot).unwrap();
+    let planted_journal: Vec<u8> = Vec::new();
+    fs::write(doc_dir.join("snapshot.json"), &planted_snapshot).unwrap();
+    fs::write(doc_dir.join("journal.jsonl"), &planted_journal).unwrap();
+
+    let err = store.check_pending_recovery().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StorageError::Core(CoreError::RecoveryBudgetExhausted { .. })
+        ),
+        "expected typed budget exhaustion, got {err:?}"
+    );
+    // Budget exhaustion is not corruption: evidence stays in place,
+    // byte-identical, and is not quarantined away.
+    assert_eq!(
+        fs::read(doc_dir.join("snapshot.json")).unwrap(),
+        planted_snapshot
+    );
+    assert_eq!(
+        fs::read(doc_dir.join("journal.jsonl")).unwrap(),
+        planted_journal
+    );
+}

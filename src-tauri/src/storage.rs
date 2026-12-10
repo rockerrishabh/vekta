@@ -13,8 +13,8 @@ use thiserror::Error;
 use vekta_core::{
     AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_RECOVERY_JOURNAL_BYTES,
     MAX_RECOVERY_SNAPSHOT_BYTES, MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot,
-    TransactionId, VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive,
-    sha256_hex, validate_recovery_records, write_vekta_archive,
+    RecoveryWorkMeter, TransactionId, VektaPackage, parse_recovery_journal_bytes_checked,
+    read_vekta_archive, sha256_hex, validate_recovery_records, write_vekta_archive,
 };
 
 #[derive(Debug, Error)]
@@ -547,7 +547,12 @@ impl RecoveryStore {
                 truncated_tail: false,
             }
         };
-        let existing = validate_recovery_records(&parsed.records, doc_id, base_rev)?;
+        let existing = validate_recovery_records(
+            &parsed.records,
+            doc_id,
+            base_rev,
+            &mut RecoveryWorkMeter::new(),
+        )?;
 
         // If a prior crash left an incomplete trailing line or missing newline, sanitize the journal
         // atomically before appending so future writes never turn it into a corrupt middle line.
@@ -584,7 +589,12 @@ impl RecoveryStore {
             }
         }
         let all_records: Vec<RecoveryRecord> = records_by_id.into_values().collect();
-        let validated = validate_recovery_records(&all_records, doc_id, base_rev)?;
+        let validated = validate_recovery_records(
+            &all_records,
+            doc_id,
+            base_rev,
+            &mut RecoveryWorkMeter::new(),
+        )?;
         let existing_ids: HashSet<TransactionId> = existing
             .iter()
             .map(|record| record.transaction_id)
@@ -625,7 +635,12 @@ impl RecoveryStore {
         )?;
         let records = parse_recovery_journal_bytes_checked(&bytes)?.records;
         if let Some(snapshot) = self.disk_snapshot(doc_id)? {
-            validate_recovery_records(&records, doc_id, snapshot.document.revision)?;
+            validate_recovery_records(
+                &records,
+                doc_id,
+                snapshot.document.revision,
+                &mut RecoveryWorkMeter::new(),
+            )?;
         }
         let mut retained_lines = String::new();
         for rec in records {
@@ -920,9 +935,18 @@ impl RecoveryStore {
                     Ok(Some(bundle)) => return Ok(Some(bundle)),
                     Ok(None) => {}
                     Err(error) => {
+                        // Budget exhaustion is not corruption: preserve the
+                        // evidence in place (deterministically re-reported on
+                        // every attempt) instead of quarantining it away.
+                        let over_budget = matches!(
+                            error,
+                            StorageError::Core(CoreError::RecoveryBudgetExhausted { .. })
+                        );
                         first_corrupt_error = Some(error);
-                        self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
-                        self.quarantine_corrupt_path(&active_path);
+                        if !over_budget {
+                            self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
+                            self.quarantine_corrupt_path(&active_path);
+                        }
                     }
                 },
                 Err(error) => {
@@ -944,10 +968,16 @@ impl RecoveryStore {
                         Ok(Some(bundle)) => return Ok(Some(bundle)),
                         Ok(None) => {}
                         Err(error) => {
+                            let over_budget = matches!(
+                                error,
+                                StorageError::Core(CoreError::RecoveryBudgetExhausted { .. })
+                            );
                             if first_corrupt_error.is_none() {
                                 first_corrupt_error = Some(error);
                             }
-                            self.quarantine_corrupt_path(&entry.path());
+                            if !over_budget {
+                                self.quarantine_corrupt_path(&entry.path());
+                            }
                         }
                     }
                 }

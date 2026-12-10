@@ -25,6 +25,13 @@ pub enum CoreError {
     )]
     RevisionExhausted(u64),
 
+    #[error(
+        "recovery work budget exhausted: consumed {consumed} of {limit} deterministic \
+         work units (the recovery data may be valid but exceeds the supported \
+         replay budget; original files are preserved)"
+    )]
+    RecoveryBudgetExhausted { consumed: u64, limit: u64 },
+
     #[error("node {0} not found")]
     NodeNotFound(NodeId),
 
