@@ -270,3 +270,61 @@ Classification retained: provisional Tier A pending that demonstration.
   memory measurements.
 - NOT REPRODUCED in tested shapes: S05 page-level grouping variants,
   S06 without origin shift, S09 "hang" shapes tested.
+
+## PR 2 — Checked revision arithmetic and atomic undo/redo (S02 remediation)
+
+- Branch: `fix/s02-revision-history-atomicity`, base `7491fa9`
+  (code baseline `3b36bf3` + evidence commits). Implementation commit:
+  `7d3ff9e`. Diff: 4 files, +315/−15 (production: `command.rs` 14 lines
+  changed, `error.rs` +6, `session.rs` 41 lines changed; remainder is
+  regression tests).
+- Root cause: the only two revision increments in the workspace
+  (`command.rs` apply/inverse paths) were unchecked `+= 1` — debug
+  panicked on overflow, release wrapped to 0 and committed corrupt
+  revision chains; and `EditorSession::undo/redo` popped history
+  entries before applying, so any failure (including the new
+  exhaustion error path) permanently consumed history.
+- Selected policy (verified against load/save/snapshot/journal code):
+  a document at `u64::MAX` remains validatable, loadable, and
+  saveable (no revision bound in `Document::validate` or the archive
+  writer), but every operation that must produce a new revision
+  returns typed `CoreError::RevisionExhausted(u64::MAX)` before
+  cloning or mutating state. No wrapping, saturating, or reset.
+- History atomicity: undo/redo now peek-clone the entry, apply to a
+  candidate, and transfer stacks only on success — mirroring the
+  forward `apply_transaction` path, which already applied before
+  pushing history. Rejection preserves document contents/revision,
+  both stacks and their order, selection, active page, editing scope,
+  saved checkpoint/dirty state, and emits no recovery record.
+- Recovery compatibility: journal replay was already safe for valid
+  records (`format.rs` checked `base+1 == resulting`; replay only
+  ever steps to `resulting ≤ MAX`). Snapshot *validation*
+  reconstruction was the hazard: it walked history backwards from the
+  live revision and required `MAX + steps` headroom. Reconstruction
+  now uses synthetic revisions (comparisons already ignored revision
+  values), and the headroom rejection was removed; the validation
+  ownership map remains independently reconstructed from child lists.
+  No schema changes (`check-schemas` passes); wrapped journal records
+  (`MAX → 0`) remain rejected.
+- Regression coverage (8 tests in `core_tests.rs`): forward rejection
+  at MAX with full state equality; MAX−1→MAX success then rejection;
+  failed undo preserves entry/checkpoint/selection/page; failed redo
+  at MAX (crafted snapshot fixture) preserves redo entry; MAX
+  document validates and archive round-trips; snapshot validation +
+  recovery with nonempty history at MAX; journal replay ending
+  exactly at MAX plus wrapped-record rejection; rejected mutation
+  preserves dirty state and emits no recovery record.
+- Verification (executed): S02 tests pass in debug and release
+  (36/36 `core_tests` both profiles); `cargo test --workspace
+  --locked` all suites pass; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean; `cargo fmt --all -- --check` clean;
+  `xtask check-schemas` and `check-versions` pass;
+  `cargo check -p vekta-wasm --target wasm32-unknown-unknown
+  --locked` passes. Nothing skipped.
+- Remaining limitations: PR 3C validation is deliberately not in this
+  PR, so non-revision apply failures still rely on candidate-clone
+  atomicity (state preserved, but invalid candidates can still commit
+  — S03/S04/S05c class); complete replay atomicity and degraded
+  recovery remain PR 4B/4C scope. A MAX-revision document has no
+  in-place edit escape hatch; Save-As-to-new-identity recovery is a
+  PR 4C design item, not implemented here.
