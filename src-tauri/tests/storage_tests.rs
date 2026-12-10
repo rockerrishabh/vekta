@@ -1545,3 +1545,292 @@ fn over_budget_recovery_rejection_preserves_planted_evidence_in_place() {
         planted_journal
     );
 }
+
+// ---------------------------------------------------------- S14 asset crash consistency
+
+fn s14_assets() -> BTreeMap<String, (String, Vec<u8>)> {
+    BTreeMap::from([
+        (
+            sha256_hex(&[1, 2, 3]),
+            ("image/png".to_string(), vec![1, 2, 3]),
+        ),
+        (
+            sha256_hex(&[9, 9, 9, 9]),
+            ("image/png".to_string(), vec![9, 9, 9, 9]),
+        ),
+    ])
+}
+
+fn s14_store() -> (
+    TempDir,
+    RecoveryStore,
+    std::path::PathBuf,
+    vekta_core::DocumentId,
+) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let doc_id = vekta_core::DocumentId::new();
+    store
+        .activate_session(doc_id, "s14-gen", None, false)
+        .unwrap();
+    (dir, store, root, doc_id)
+}
+
+fn s14_write_generation(dir: &std::path::Path, assets: &BTreeMap<String, (String, Vec<u8>)>) {
+    fs::create_dir_all(dir).unwrap();
+    let mut index = BTreeMap::new();
+    for (digest, (mime, bytes)) in assets {
+        fs::write(dir.join(digest), bytes).unwrap();
+        index.insert(
+            digest.clone(),
+            vekta_core::AssetManifestEntry {
+                sha256: digest.clone(),
+                mime_type: mime.clone(),
+                byte_len: bytes.len() as u64,
+            },
+        );
+    }
+    fs::write(dir.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+}
+
+fn s14_read_index(dir: &std::path::Path) -> BTreeMap<String, vekta_core::AssetManifestEntry> {
+    serde_json::from_slice(&fs::read(dir.join("index.json")).unwrap()).unwrap()
+}
+
+fn s14_write_index(
+    dir: &std::path::Path,
+    index: &BTreeMap<String, vekta_core::AssetManifestEntry>,
+) {
+    fs::write(dir.join("index.json"), serde_json::to_vec(index).unwrap()).unwrap();
+}
+
+#[test]
+fn s14_missing_current_valid_backup_recovers_previous_assets() {
+    // Primary crash window: current renamed aside, crash before the
+    // staging rename lands. Previously this silently loaded empty.
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let doc_dir = root.join(doc_id.to_string());
+    fs::rename(doc_dir.join("assets"), doc_dir.join("assets.backup-123")).unwrap();
+
+    let loaded = store.load_staged_assets(doc_id).unwrap();
+    assert_eq!(loaded, assets);
+}
+
+#[test]
+fn s14_invalid_current_valid_backup_recovers_previous_assets() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let doc_dir = root.join(doc_id.to_string());
+    fs::rename(doc_dir.join("assets"), doc_dir.join("assets.backup-123")).unwrap();
+    fs::create_dir_all(doc_dir.join("assets")).unwrap();
+    fs::write(doc_dir.join("assets/junk.txt"), b"junk").unwrap();
+
+    let loaded = store.load_staged_assets(doc_id).unwrap();
+    assert_eq!(loaded, assets);
+}
+
+#[test]
+fn s14_corrupt_backup_valid_staging_is_adopted() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let old_assets = s14_assets();
+    store.stage_assets(doc_id, &old_assets).unwrap();
+    let doc_dir = root.join(doc_id.to_string());
+
+    let new_assets: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::from([(
+        sha256_hex(b"new-payload"),
+        ("image/png".to_string(), b"new-payload".to_vec()),
+    )]);
+    let staging = doc_dir.join("assets.staging-999");
+    s14_write_generation(&staging, &new_assets);
+
+    // Crash sequence: current moved aside (now the backup), then the
+    // backup is damaged; the completed staging set is the only valid one.
+    fs::rename(doc_dir.join("assets"), doc_dir.join("assets.backup-999")).unwrap();
+    let victim = old_assets.keys().next().unwrap().clone();
+    fs::remove_file(doc_dir.join("assets.backup-999").join(victim)).unwrap();
+
+    let loaded = store.load_staged_assets(doc_id).unwrap();
+    assert_eq!(loaded, new_assets);
+    assert!(
+        doc_dir.join("assets/index.json").exists(),
+        "adopted staging must be activated as current"
+    );
+}
+
+#[test]
+fn s14_corrupt_backup_and_missing_current_is_explicit_error_not_empty() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let doc_dir = root.join(doc_id.to_string());
+    fs::rename(doc_dir.join("assets"), doc_dir.join("assets.backup-123")).unwrap();
+    let victim = assets.keys().next().unwrap().clone();
+    fs::remove_file(doc_dir.join("assets.backup-123").join(victim)).unwrap();
+
+    let loaded = store.load_staged_assets(doc_id);
+    assert!(
+        loaded.is_err(),
+        "expected explicit failure when expected assets are unrecoverable, got {loaded:?}"
+    );
+}
+
+#[test]
+fn s14_traversal_and_noncanonical_digests_rejected_before_payload_read() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let assets_dir = root.join(doc_id.to_string()).join("assets");
+
+    // Traversal key with the outside file ABSENT: a payload read would
+    // fail with Io NotFound instead; the digest error proves rejection
+    // happened before any filesystem access for the payload.
+    let mut index = s14_read_index(&assets_dir);
+    index.insert(
+        "../../outside.bin".to_string(),
+        vekta_core::AssetManifestEntry {
+            sha256: "../../outside.bin".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            byte_len: 15,
+        },
+    );
+    s14_write_index(&assets_dir, &index);
+    let err = store.load_staged_assets(doc_id).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("invalid recovery asset digest")),
+        "expected digest-key rejection, got {err:?}"
+    );
+
+    // Uppercase (non-canonical) digest is likewise rejected up front.
+    let mut index = s14_read_index(&assets_dir);
+    index.remove("../../outside.bin");
+    let upper = index.keys().next().unwrap().clone().to_uppercase();
+    let entry = index.values().next().unwrap().clone();
+    index.clear();
+    index.insert(
+        upper.clone(),
+        vekta_core::AssetManifestEntry {
+            sha256: upper,
+            ..entry
+        },
+    );
+    s14_write_index(&assets_dir, &index);
+    let err = store.load_staged_assets(doc_id).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("invalid recovery asset digest")),
+        "expected non-canonical digest rejection, got {err:?}"
+    );
+}
+
+#[test]
+fn s14_oversized_index_and_aggregate_rejected_before_payload_read() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let assets_dir = root.join(doc_id.to_string()).join("assets");
+
+    // Oversized index (>16 MiB): bounded read rejects before parsing.
+    let mut huge = fs::read_to_string(assets_dir.join("index.json")).unwrap();
+    huge.push_str(&" ".repeat(16 * 1024 * 1024));
+    fs::write(assets_dir.join("index.json"), &huge).unwrap();
+    let err = store.load_staged_assets(doc_id).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("recovery asset index")),
+        "expected index size rejection, got {err:?}"
+    );
+
+    // Aggregate over budget with payloads absent: rejection must come
+    // from the aggregate check, not a payload-read failure.
+    let (d1, d2) = (sha256_hex(b"a"), sha256_hex(b"b"));
+    let index: BTreeMap<String, vekta_core::AssetManifestEntry> = BTreeMap::from([
+        (
+            d1.clone(),
+            vekta_core::AssetManifestEntry {
+                sha256: d1,
+                mime_type: "application/octet-stream".to_string(),
+                byte_len: 100_000_000,
+            },
+        ),
+        (
+            d2.clone(),
+            vekta_core::AssetManifestEntry {
+                sha256: d2,
+                mime_type: "application/octet-stream".to_string(),
+                byte_len: 100_000_000,
+            },
+        ),
+    ]);
+    s14_write_index(&assets_dir, &index);
+    let err = store.load_staged_assets(doc_id).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("aggregate")),
+        "expected aggregate rejection before payload reads, got {err:?}"
+    );
+}
+
+#[test]
+fn s14_missing_required_asset_and_incomplete_staging() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let doc_dir = root.join(doc_id.to_string());
+
+    // Incomplete staging (payloads only, no index) never shadows a
+    // valid current directory.
+    let staging = doc_dir.join("assets.staging-555");
+    s14_write_generation(&staging, &assets);
+    fs::remove_file(staging.join("index.json")).unwrap();
+    assert_eq!(store.load_staged_assets(doc_id).unwrap(), assets);
+
+    // Missing required payload in the current set: explicit error.
+    let victim = assets.keys().next().unwrap().clone();
+    fs::remove_file(doc_dir.join("assets").join(&victim)).unwrap();
+    assert!(store.load_staged_assets(doc_id).is_err());
+}
+
+#[test]
+fn s14_symlink_asset_entry_rejected() {
+    let (_dir, store, root, doc_id) = s14_store();
+    let assets = s14_assets();
+    store.stage_assets(doc_id, &assets).unwrap();
+    let assets_dir = root.join(doc_id.to_string()).join("assets");
+    let victim_digest = assets.keys().next().unwrap().clone();
+    let victim_bytes = assets[&victim_digest].1.clone();
+    let outside = root.join(doc_id.to_string()).join("outside-payload.bin");
+    fs::write(&outside, &victim_bytes).unwrap();
+    fs::remove_file(assets_dir.join(&victim_digest)).unwrap();
+
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, assets_dir.join(&victim_digest));
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&outside, assets_dir.join(&victim_digest));
+    #[cfg(not(any(unix, windows)))]
+    let linked = Ok::<(), std::io::Error>(());
+    if linked.is_err() {
+        // Symlink creation unavailable in this environment; recorded as
+        // NOT RUN rather than passing vacuously on the assertion below.
+        eprintln!("s14 symlink creation unavailable; symlink rejection NOT RUN");
+        return;
+    }
+
+    let err = store.load_staged_assets(doc_id).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("not a regular file")),
+        "expected symlink rejection, got {err:?}"
+    );
+}
+
+#[test]
+fn s14_retired_document_assets_load_legitimately_empty() {
+    let (_dir, store, _root, doc_id) = s14_store();
+    store.stage_assets(doc_id, &s14_assets()).unwrap();
+    store.retire_document(doc_id, "s14-gen").unwrap();
+    let loaded = store.load_staged_assets(doc_id).unwrap();
+    assert!(
+        loaded.is_empty(),
+        "retired generations have no expected assets"
+    );
+}

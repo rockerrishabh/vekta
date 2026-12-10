@@ -11,11 +11,17 @@ use std::cell::Cell;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use vekta_core::{
-    AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_RECOVERY_JOURNAL_BYTES,
-    MAX_RECOVERY_SNAPSHOT_BYTES, MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot,
-    RecoveryWorkMeter, TransactionId, VektaPackage, parse_recovery_journal_bytes_checked,
-    read_vekta_archive, sha256_hex, validate_recovery_records, write_vekta_archive,
+    AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_ASSET_BYTES,
+    MAX_RECOVERY_BUNDLE_BYTES, MAX_RECOVERY_JOURNAL_BYTES, MAX_RECOVERY_SNAPSHOT_BYTES,
+    MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot, RecoveryWorkMeter, TransactionId,
+    VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive, sha256_hex,
+    validate_recovery_records, write_vekta_archive,
 };
+
+/// Bound for the staged-asset index file itself. At ~150 bytes per entry
+/// this admits far more assets than any realistic document embeds while
+/// keeping index parsing memory-bounded independently of payload sizes.
+const MAX_RECOVERY_ASSET_INDEX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -115,6 +121,113 @@ fn read_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, S
         ))));
     }
     Ok(bytes)
+}
+
+fn asset_aggregate_error() -> StorageError {
+    StorageError::Core(CoreError::RecoveryError(format!(
+        "recovery assets exceed the maximum aggregate size of {MAX_RECOVERY_BUNDLE_BYTES} bytes"
+    )))
+}
+
+/// Accepts only the canonical digest representation the writer produces:
+/// exactly 64 lowercase hex characters (a SHA-256 hex digest). Keys are
+/// validated before any filesystem path is constructed from them.
+fn validate_asset_digest_key(digest: &str) -> Result<(), StorageError> {
+    let canonical = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !canonical {
+        return Err(StorageError::Core(CoreError::RecoveryError(format!(
+            "invalid recovery asset digest key: {digest:?}"
+        ))));
+    }
+    Ok(())
+}
+
+/// Lists generation directories (`assets.staging-<ts>` / `assets.backup-<ts>`)
+/// newest first. Unparseable suffixes sort last (by name).
+fn list_asset_generation_dirs(doc_dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut generations: Vec<(u64, String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(doc_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(suffix) = name.strip_prefix(prefix) {
+                let ts = suffix.parse::<u64>().unwrap_or(0);
+                generations.push((ts, name, path));
+            }
+        }
+    }
+    generations.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    generations.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// Loads and fully validates one asset generation directory: bounded
+/// index read, digest-key validation before any payload path is built,
+/// per-asset and aggregate byte bounds, regular-file requirement
+/// (symlinks/junctions rejected), manifest size/digest verification.
+fn load_assets_from_dir(dir: &Path) -> Result<BTreeMap<String, (String, Vec<u8>)>, StorageError> {
+    let index_bytes = read_bounded(
+        &dir.join("index.json"),
+        MAX_RECOVERY_ASSET_INDEX_BYTES,
+        "recovery asset index",
+    )?;
+    let index: BTreeMap<String, AssetManifestEntry> = serde_json::from_slice(&index_bytes)?;
+
+    let mut total_bytes: u64 = 0;
+    for (digest, entry) in &index {
+        validate_asset_digest_key(digest)?;
+        if entry.sha256 != *digest {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery asset index entry {digest} declares mismatched sha256"
+            ))));
+        }
+        if entry.byte_len > MAX_ASSET_BYTES {
+            return Err(aggregate_or_oversized(digest));
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.byte_len)
+            .ok_or_else(asset_aggregate_error)?;
+        if total_bytes > MAX_RECOVERY_BUNDLE_BYTES as u64 {
+            return Err(asset_aggregate_error());
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (digest, entry) in &index {
+        let path = dir.join(digest);
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery asset {digest} is not a regular file"
+            ))));
+        }
+        let bytes = read_bounded(&path, MAX_ASSET_BYTES as usize, "recovery asset payload")?;
+        if bytes.len() as u64 != entry.byte_len {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery asset {digest} size does not match index manifest"
+            ))));
+        }
+        if sha256_hex(&bytes) != *digest {
+            return Err(StorageError::Core(CoreError::AssetIntegrityMismatch {
+                sha256: digest.clone(),
+            }));
+        }
+        out.insert(digest.clone(), (entry.mime_type.clone(), bytes));
+    }
+    Ok(out)
+}
+
+fn aggregate_or_oversized(digest: &str) -> StorageError {
+    StorageError::Core(CoreError::RecoveryError(format!(
+        "recovery asset {digest} exceeds the maximum asset size of {MAX_ASSET_BYTES} bytes"
+    )))
 }
 
 /// Validates that a user document path uses the `.vekta` extension.
@@ -753,9 +866,20 @@ impl RecoveryStore {
     ) -> Result<(), StorageError> {
         let dir = self.assets_dir(doc_id);
         if assets.is_empty() {
+            // Swap-aside-then-delete (same state machine as the non-empty
+            // path): an interruption leaves either the previous valid set
+            // (backup) or the completed empty set — never a torn directory.
             if dir.exists() {
-                fs::remove_dir_all(&dir)?;
+                let backup_dir = self
+                    .doc_dir(doc_id)
+                    .join(format!("assets.backup-{}", now_unix_ms()));
+                if backup_dir.exists() {
+                    fs::remove_dir_all(&backup_dir)?;
+                }
+                fs::rename(&dir, &backup_dir)?;
+                fs::remove_dir_all(&backup_dir)?;
             }
+            self.cleanup_stale_asset_dirs(doc_id);
             return Ok(());
         }
 
@@ -809,33 +933,93 @@ impl RecoveryStore {
         if backup_dir.exists() {
             let _ = fs::remove_dir_all(&backup_dir);
         }
+        self.cleanup_stale_asset_dirs(doc_id);
         Ok(())
     }
 
-    /// Loads staged embedded assets from `<recovery>/<doc_id>/assets/` if present.
+    /// Removes superseded staging/backup generations after a new asset set
+    /// has been activated. Best-effort: failures are logged, never fatal,
+    /// and never touch the activated `assets/` directory.
+    fn cleanup_stale_asset_dirs(&self, doc_id: DocumentId) {
+        let doc_dir = self.doc_dir(doc_id);
+        for prefix in ["assets.staging-", "assets.backup-"] {
+            for stale in list_asset_generation_dirs(&doc_dir, prefix) {
+                if let Err(err) = fs::remove_dir_all(&stale) {
+                    eprintln!(
+                        "vekta recovery: failed to clean stale asset generation '{}': {err}",
+                        stale.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Loads staged embedded assets, resolving crash-interrupted staging
+    /// states deterministically:
+    /// 1. `assets/` itself, fully validated;
+    /// 2. otherwise the newest valid `assets.backup-*` (previous activated set);
+    /// 3. otherwise the newest valid `assets.staging-*`, adopted by rename
+    ///    (a fully written but never-activated set);
+    /// 4. otherwise an explicit error if any generation exists (assets were
+    ///    expected but none is recoverable — never a silent empty result);
+    /// 5. otherwise (nothing was ever staged) an empty map.
+    ///
+    /// Directory renames are atomic on the same Windows volume; they do
+    /// not by themselves guarantee power-loss durability of file contents.
     pub fn load_staged_assets(
         &self,
         doc_id: DocumentId,
     ) -> Result<BTreeMap<String, (String, Vec<u8>)>, StorageError> {
+        let doc_dir = self.doc_dir(doc_id);
         let dir = self.assets_dir(doc_id);
-        if !dir.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let index_path = dir.join("index.json");
-        let index: BTreeMap<String, AssetManifestEntry> =
-            serde_json::from_slice(&fs::read(&index_path)?)?;
-        let mut out = BTreeMap::new();
-        for (digest, entry) in index {
-            let bytes = fs::read(dir.join(&digest))?;
-            let actual = sha256_hex(&bytes);
-            if actual != digest {
-                return Err(StorageError::Core(CoreError::AssetIntegrityMismatch {
-                    sha256: digest,
-                }));
+        let backups = list_asset_generation_dirs(&doc_dir, "assets.backup-");
+        let stagings = list_asset_generation_dirs(&doc_dir, "assets.staging-");
+
+        match load_assets_from_dir(&dir) {
+            Ok(map) => Ok(map),
+            Err(current_err) => {
+                for candidate in &backups {
+                    if let Ok(map) = load_assets_from_dir(candidate) {
+                        eprintln!(
+                            "vekta recovery: recovered staged assets from backup {}",
+                            candidate.display()
+                        );
+                        return Ok(map);
+                    }
+                }
+                for candidate in &stagings {
+                    if let Ok(map) = load_assets_from_dir(candidate) {
+                        self.adopt_staged_assets(candidate, &dir, &doc_dir);
+                        eprintln!(
+                            "vekta recovery: adopted completed staged assets from {}",
+                            candidate.display()
+                        );
+                        return Ok(map);
+                    }
+                }
+                if dir.exists() || !backups.is_empty() || !stagings.is_empty() {
+                    return Err(current_err);
+                }
+                Ok(BTreeMap::new())
             }
-            out.insert(digest, (entry.mime_type, bytes));
         }
-        Ok(out)
+    }
+
+    fn adopt_staged_assets(&self, staging: &Path, dir: &Path, doc_dir: &Path) {
+        let adopt = |dir: &Path| -> Result<(), StorageError> {
+            if dir.exists() {
+                let backup = doc_dir.join(format!("assets.backup-{}", now_unix_ms()));
+                fs::rename(dir, &backup)?;
+            }
+            fs::rename(staging, dir)?;
+            Ok(())
+        };
+        if let Err(err) = adopt(dir) {
+            eprintln!(
+                "vekta recovery: failed to adopt staged assets '{}': {err}",
+                staging.display()
+            );
+        }
     }
 
     fn load_bundle_for_doc(
