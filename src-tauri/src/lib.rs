@@ -100,9 +100,30 @@ fn recovery_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(base.join("recovery"))
 }
 
+/// `fs::canonicalize` on Windows yields verbatim paths (`\\?\C:\…`,
+/// `\\?\UNC\server\share`). Strip the prefix so paths shown in dialogs and
+/// stored in snapshots/recovery records are ordinary display paths. Both
+/// authorization and verification normalize through here, so set
+/// comparisons stay consistent.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn normalize_user_path(path: &Path) -> Result<PathBuf, String> {
     if path.exists() {
-        return fs::canonicalize(path).map_err(|e| format!("invalid path: {e}"));
+        return fs::canonicalize(path)
+            .map(strip_verbatim_prefix)
+            .map_err(|e| format!("invalid path: {e}"));
     }
     let parent = path
         .parent()
@@ -112,7 +133,9 @@ fn normalize_user_path(path: &Path) -> Result<PathBuf, String> {
         .file_name()
         .ok_or_else(|| format!("invalid file path without file name: {}", path.display()))?;
     let canonical_parent = if parent.exists() {
-        fs::canonicalize(parent).map_err(|e| format!("invalid parent directory: {e}"))?
+        strip_verbatim_prefix(
+            fs::canonicalize(parent).map_err(|e| format!("invalid parent directory: {e}"))?,
+        )
     } else {
         parent.to_path_buf()
     };
@@ -574,4 +597,35 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_handles_windows_forms() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\doc.vekta")),
+                PathBuf::from(r"C:\Users\me\doc.vekta")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\doc.vekta")),
+                PathBuf::from(r"\\server\share\doc.vekta")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"C:\Users\me\doc.vekta")),
+                PathBuf::from(r"C:\Users\me\doc.vekta")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from("/tmp/doc.vekta")),
+                PathBuf::from("/tmp/doc.vekta")
+            );
+        }
+    }
 }

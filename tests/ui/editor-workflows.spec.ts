@@ -184,6 +184,72 @@ test.describe("Vekta Studio core UI workflows", () => {
     expect(recoveredPixel).toEqual(originalPixel);
   });
 
+  test("forced GPU device loss recovers without losing edit state", async ({
+    editorPage: page,
+  }) => {
+    // Requires the fault-injection WASM build (CI rebuilds it for this suite)
+    // and a working WebGPU adapter. Pixel sampling is unavailable on the
+    // WebGPU canvas, so this asserts DOM/engine state; pixel-level proof is
+    // in the native + real-Chrome qualification runs.
+    await page.goto("/?renderer=gpu");
+    await expect(page.getByRole("button", { name: /vello_(gpu|cpu)/ })).toBeVisible({
+      timeout: 20_000,
+    });
+    const gpuActive = (await page.getByRole("button", { name: "vello_gpu" }).count()) === 1;
+    test.skip(!gpuActive, "WebGPU unavailable here; startup CPU fallback covered elsewhere");
+
+    await drawRectangle(page, {
+      xFrac: 0.35,
+      yFrac: 0.35,
+      wFrac: 0.2,
+      hFrac: 0.18,
+    });
+    const revision = await getRevisionNumber(page);
+    await page.keyboard.press("Control+Equal");
+    await page.keyboard.press("Control+Equal");
+    await page.waitForTimeout(300);
+    const zoomBefore = await page
+      .locator("canvas")
+      .locator("..")
+      .getByText(/^\d+%$/)
+      .first()
+      .innerText();
+
+    await page.keyboard.press("Control+Alt+Shift+L");
+    await page.waitForTimeout(1500);
+    // Second forced loss: bounded recovery already used its one reattach
+    // attempt, so this must settle on the CPU fallback. (If the first
+    // reattach itself failed, we are already on CPU and this is a no-op.)
+    await page.keyboard.press("Control+Alt+Shift+L");
+
+    await expect(page.getByRole("button", { name: /vello_cpu/ })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    expect(await getRevisionNumber(page)).toBe(revision);
+    await expect(page.getByLabel("Layer name")).toHaveValue("Rectangle 1");
+    await expect(page.getByRole("button", { name: "Undo" })).toBeEnabled();
+    expect(
+      await page
+        .locator("canvas")
+        .locator("..")
+        .getByText(/^\d+%$/)
+        .first()
+        .innerText(),
+    ).toBe(zoomBefore);
+
+    // Editing still works after recovery, and Undo remains available.
+    await drawRectangle(page, {
+      xFrac: 0.55,
+      yFrac: 0.55,
+      wFrac: 0.15,
+      hFrac: 0.12,
+    });
+    expect(await getRevisionNumber(page)).toBe(revision + 1);
+    await page.keyboard.press("Control+z");
+    expect(await getRevisionNumber(page)).toBe(revision + 2);
+  });
+
   test("canvas gestures cancel on lost pointer capture and window blur", async ({
     editorPage: page,
   }) => {

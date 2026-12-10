@@ -13,4 +13,10 @@ Canvas and ruler gestures also cancel their active engine gesture if pointer cap
 - `pnpm exec playwright test tests/ui/editor-workflows.spec.ts` includes a backend reattachment workflow that checks rendered pixels, selection, revision, and Undo state.
 - The same browser suite dispatches lost-pointer-capture and window-blur events during a canvas drag and verifies that neither interrupted gesture commits.
 
-Forced WebGPU surface loss and device-loss testing on the qualified Windows/WebView2 build has not yet been performed. The M02.5 GPU recovery gate remains open until those failures are forced during editing and selection, camera, active page, undo history, and pending recovery records are verified.
+Forced mid-session device loss is now exercised via a feature-gated fault-injection hook (`force_device_loss`, present only in `fault-injection` builds, never in release binaries) that destroys the active WebGPU device so the real lost callback fires:
+
+- Real Chrome (via browse automation): draw + select + zoom, force loss → GPU reattached, revision/selection/zoom unchanged; force loss again → CPU fallback with the same state intact; drawing and Undo still work afterwards.
+- Native WebView2 debug build (OS automation, `?inject-device-loss=1` trigger): same sequence — first loss reattaches, second lands on `vello_cpu (Fallback)` with selection, transform, camera, and revision preserved; post-recovery editing works.
+- Playwright: `forced GPU device loss recovers without losing edit state` runs the same scenario in Chromium where WebGPU is available and skips otherwise (CI's headless Chromium exposes no `navigator.gpu`, so the skip is expected there; the qualified proof is the Chrome + native runs above).
+
+The fault-injection runs exposed and fixed a recovery dedupe flaw: after a successful reattachment, a second loss whose reason string was identical to the first was mistaken for the already-handled event and ignored. The dedupe now resets on successful GPU attach. See the addendum in `native-qualification-2026-12-10.md`.

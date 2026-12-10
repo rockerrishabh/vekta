@@ -242,6 +242,45 @@ export function EditorCanvas({
   }, [refreshCanvasCursor, tool]);
 
   useEffect(() => {
+    // Fault-injection trigger (M02.5 gate 7): only present when the WASM
+    // engine was built with the `fault-injection` feature; a no-op in
+    // release builds, where the method does not exist.
+    const onFaultInjectionKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey && e.altKey && e.shiftKey) || e.code !== "KeyL") return;
+      const inject = (engine as unknown as { force_device_loss?: () => boolean }).force_device_loss;
+      if (typeof inject === "function" && inject.call(engine)) {
+        e.preventDefault();
+      }
+    };
+    // Capture phase: app shortcut handlers stop propagation in the bubble
+    // phase, which would otherwise swallow this chord before it reaches
+    // a window bubble listener.
+    window.addEventListener("keydown", onFaultInjectionKey, true);
+    return () => window.removeEventListener("keydown", onFaultInjectionKey, true);
+  }, [engine]);
+
+  // Fault-injection via URL param (?inject-device-loss=1): deterministic
+  // trigger for shells where synthetic keyboard chords are unreliable.
+  // Fires twice, spaced past the 500ms loss poll + reattach, so the second
+  // loss exhausts bounded recovery and lands on the CPU fallback.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("inject-device-loss") !== "1") return;
+    const inject = (engine as unknown as { force_device_loss?: () => boolean }).force_device_loss;
+    if (typeof inject !== "function") return;
+    let cancelled = false;
+    const timers = [8000, 14000].map((ms) =>
+      window.setTimeout(() => {
+        if (!cancelled) inject.call(engine);
+      }, ms),
+    );
+    return () => {
+      cancelled = true;
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [engine]);
+
+  useEffect(() => {
     const onModifierChange = (e: KeyboardEvent) => {
       if (
         e.key === "Shift" ||
@@ -340,6 +379,10 @@ export function EditorCanvas({
           }
           syncCameraAndRulers();
           refreshCanvasCursor();
+          // A fresh device starts with no loss; clear the poll dedupe so a
+          // later loss with an identical reason string is not mistaken for
+          // the already-handled one.
+          lastObservedDeviceLossRef.current = null;
           callbacksRef.current.onBackendChange("gpu", null);
         } catch (err) {
           if (cancelled) return;

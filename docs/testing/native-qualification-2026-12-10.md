@@ -75,6 +75,9 @@ native automated evidence for gate 4 and live evidence for gates 6–7.
   `\\?\` extended-path prefix artifact (e.g. "\\?\C:\Users\…"). Paths are
   canonicalized to extended-length form somewhere in the native layer and
   shown verbatim. Display-only; decisions and fingerprints are unaffected.
+  **Fixed in alpha.6** by stripping the verbatim prefix at the native
+  path-normalization choke point; paths already stored by older builds may
+  still display the prefix until the document is next saved.
 
 ## Still required to close M02.5
 
@@ -86,3 +89,48 @@ native automated evidence for gate 4 and live evidence for gates 6–7.
    the accessibility gate).
 4. One passing external Windows tester report against the published
    alpha.5 installer (gate 12).
+
+## Addendum — same day, gate 7 remainder + installed alpha.5
+
+### Installed release binary (alpha.5)
+
+The machine's installed app was `0.2.0-alpha.4`
+(`%LOCALAPPDATA%\Vekta\vekta-desktop.exe`, SHA-256 `ed06f51a…`). The
+published alpha.5 installer (SHA-256 `8dfd5cfe…`, matching
+`SHA256SUMS.txt` and both attestations verified against commit `34694dc`)
+was installed silently over it; installed `FileVersion` then read
+`0.2.0-alpha.5`. The release binary was driven natively with isolated
+`APPDATA` (user's real recovery data untouched): draw rectangle + frame,
+gap-drag reorder (r3, stacking updated), and renderer toggle
+GPU→`vello_cpu (Fallback)`→GPU with selection/revision preserved. All
+passed on the exact shipped binary.
+
+### Forced mid-session GPU device loss (gate 7 remainder)
+
+A feature-gated fault-injection hook (`force_device_loss`, wasm feature
+`fault-injection`, absent from release builds) destroys the active WebGPU
+device so the shipped lost-callback recovery path runs. Triggered by
+Ctrl+Alt+Shift+L or `?inject-device-loss=1`.
+
+- **Real Chrome (browse automation, real GPU):** draw + select +
+  zoom to 125%. Loss #1 → reattached (`vello_gpu`), revision r1,
+  `Rectangle 1`, zoom unchanged. Loss #2 → `vello_cpu (Fallback)`, same
+  revision/layers/zoom. Post-recovery draw (r2) and Undo (r3) worked.
+- **Native WebView2 debug build (OS automation):** same sequence —
+  loss #1 reattached, loss #2 landed on CPU fallback with selection,
+  transform (X 155.1075 / Y 183.4215), camera (ruler 200–1200), and r1
+  unchanged; post-recovery draw + Undo worked.
+
+The runs exposed a recovery dedupe flaw (identical reason string from a
+second loss was ignored after reattach); fixed by resetting the dedupe
+on successful GPU attach. Playwright carries the same scenario
+(`forced GPU device loss recovers without losing edit state`) and skips
+where headless Chromium has no WebGPU (CI), as documented in
+`renderer-resilience.md`.
+
+## Still required to close M02.5
+
+1. Physical-human mouse layer-drag pass (gate 3).
+2. Human Narrator speech pass over the UIA-verified tree.
+3. One passing external Windows tester report against a published
+   installer (gate 12).

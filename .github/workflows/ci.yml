@@ -177,6 +177,14 @@ jobs:
       - name: Install Playwright Chromium
         run: pnpm exec playwright install chromium
 
+      # The device-loss test needs the fault-injection WASM feature; rebuild
+      # the engine and frontend with it for the UI suite only.
+      - name: Build fault-injection WASM engine for UI tests
+        run: pnpm run wasm:build:fault-injection
+
+      - name: Rebuild frontend with fault-injection engine
+        run: pnpm run build
+
       - name: UI Playwright tests
         run: pnpm run test:ui
 
