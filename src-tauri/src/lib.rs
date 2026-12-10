@@ -522,9 +522,13 @@ fn recovery_check_pending(
         return Ok(None);
     };
 
-    if let Some(ref fp) = file_path {
-        let _ = authorize_path(&state, Path::new(fp));
-    }
+    // S13: discovering/validating recovery data must not grant filesystem
+    // access. The snapshot's historical path is untrusted metadata: it is
+    // returned informationally (for display and snapshot rewriting) but is
+    // never inserted into the authorized-path set. Saving a recovered
+    // document requires a fresh native-dialog selection (pick_save flow),
+    // which is the only frontend-reachable authorization grant besides the
+    // open dialog and post-save re-authorization of an already-verified path.
     let staged = store
         .load_staged_assets(document_id)
         .map_err(|e| format!("failed to load staged recovery assets: {e}"))?;
@@ -602,6 +606,36 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_authorized_path_verifies_but_metadata_only_path_does_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("doc.vekta");
+        let state = AppRuntimeState::default();
+
+        // A path that only appears in (untrusted) recovery metadata has
+        // never been through a native dialog: verification must reject it.
+        let metadata_only = verify_authorized_path(&state, &target);
+        assert!(
+            matches!(metadata_only, Err(ref e) if e.contains("access denied")),
+            "unauthorized path must be rejected, got {metadata_only:?}"
+        );
+
+        // The native-dialog primitive grants authorization; verification
+        // then succeeds and yields the normalized path.
+        let normalized = authorize_path(&state, &target).expect("dialog authorization");
+        let verified = verify_authorized_path(&state, &target).expect("verified after dialog");
+        assert_eq!(verified, normalized);
+    }
+
+    #[test]
+    fn extension_restriction_applies_to_authorize_and_verify() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let txt = dir.path().join("doc.txt");
+        let state = AppRuntimeState::default();
+        assert!(authorize_path(&state, &txt).is_err());
+        assert!(verify_authorized_path(&state, &txt).is_err());
+    }
 
     #[test]
     fn strip_verbatim_prefix_handles_windows_forms() {

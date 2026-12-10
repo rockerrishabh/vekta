@@ -227,6 +227,10 @@ export function EditorShell() {
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
   const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
+  // Informational historical path from recovery metadata. Deliberately NOT
+  // an authorized save destination (S13): saving requires a fresh native
+  // dialog selection, which is the only path that grants authorization.
+  const [recoveredFilePath, setRecoveredFilePath] = useState<string | null>(null);
   const [currentFileFingerprint, setCurrentFileFingerprint] = useState<string | null>(null);
   const [createdAtUnixMs, setCreatedAtUnixMs] = useState<number | null>(null);
   const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
@@ -275,10 +279,14 @@ export function EditorShell() {
   const autosaveEnabledRef = useRef(false);
   const createdAtUnixMsRef = useRef<number | null>(null);
   const saveLockRef = useRef<Promise<boolean>>(Promise.resolve(false));
+  const executeSerializedSaveRef = useRef<
+    ((forceSaveAs: boolean, isAutosave: boolean) => Promise<boolean>) | null
+  >(null);
   const lifecycleLockRef = useRef<Promise<void>>(Promise.resolve());
   const engineRef = useRef<VektaWasmEngine | null>(null);
   const sessionGenerationRef = useRef("");
   const currentFilePathRef = useRef<string | null>(null);
+  const recoveredFilePathRef = useRef<string | null>(null);
   const currentFileFingerprintRef = useRef<string | null>(null);
   const lastSaveConflictRef = useRef(false);
 
@@ -307,6 +315,10 @@ export function EditorShell() {
   useEffect(() => {
     currentFilePathRef.current = currentFilePath;
   }, [currentFilePath]);
+
+  useEffect(() => {
+    recoveredFilePathRef.current = recoveredFilePath;
+  }, [recoveredFilePath]);
 
   useEffect(() => {
     currentFileFingerprintRef.current = currentFileFingerprint;
@@ -393,7 +405,7 @@ export function EditorShell() {
       const ckptRev = currentView.revision;
       const createdAt = createdAtUnixMsRef.current;
       const snapshotJson = eng.export_snapshot_json(
-        currentFilePathRef.current,
+        currentFilePathRef.current ?? recoveredFilePathRef.current,
         createdAt !== null ? BigInt(createdAt) : null,
       );
       txSinceCheckpointRef.current = 0;
@@ -652,6 +664,7 @@ export function EditorShell() {
           currentFilePathRef.current = saved.saved.path;
           currentFileFingerprintRef.current = saved.fingerprint;
           setCurrentFilePath(saved.saved.path);
+          setRecoveredFilePath(null);
           setCurrentFileFingerprint(saved.fingerprint);
           setCreatedAtUnixMs(saved.saved.created_at_unix_ms);
           setPendingFileConflict(null);
@@ -659,13 +672,33 @@ export function EditorShell() {
           syncViewFromEngine(eng);
           return true;
         } catch (err) {
-          setStatusError(err instanceof Error ? err.message : String(err));
+          const message = err instanceof Error ? err.message : String(err);
+          if (message.includes("access denied") && targetPath === recoveredFilePathRef.current) {
+            // S13: the historical recovered path is informational only and
+            // is not an authorized save destination. Drop it as a target;
+            // a manual save retries through the native dialog (which
+            // grants authorization), while autosave silently stops
+            // targeting it (edits remain safe in crash recovery).
+            currentFilePathRef.current = null;
+            setCurrentFilePath(null);
+            currentFileFingerprintRef.current = null;
+            setCurrentFileFingerprint(null);
+            if (!isAutosave) {
+              return executeSerializedSaveRef.current?.(false, false) ?? Promise.resolve(false);
+            }
+            return false;
+          }
+          setStatusError(message);
           return false;
         }
       });
     },
     [enqueueSave, syncViewFromEngine],
   );
+
+  useEffect(() => {
+    executeSerializedSaveRef.current = executeSerializedSave;
+  }, [executeSerializedSave]);
 
   const scheduleAutosaveIfEligible = useCallback(() => {
     cancelPendingAutosave();
@@ -858,6 +891,7 @@ export function EditorShell() {
       currentFileFingerprintRef.current = null;
       setCurrentFilePath(null);
       setCurrentFileFingerprint(null);
+      setRecoveredFilePath(null);
       setCreatedAtUnixMs(null);
       setStatusError(null);
       await activateNativeRecoverySession(eng, null, null);
@@ -900,6 +934,7 @@ export function EditorShell() {
       currentFileFingerprintRef.current = loaded.file_fingerprint;
       setCurrentFilePath(loaded.path);
       setCurrentFileFingerprint(loaded.file_fingerprint);
+      setRecoveredFilePath(null);
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
       await activateNativeRecoverySession(
@@ -1001,6 +1036,7 @@ export function EditorShell() {
           currentFileFingerprintRef.current = loaded.file_fingerprint;
           setCurrentFilePath(loaded.path);
           setCurrentFileFingerprint(loaded.file_fingerprint);
+          setRecoveredFilePath(null);
           setCreatedAtUnixMs(loaded.created_at_unix_ms);
           await activateNativeRecoverySession(
             eng,
@@ -1423,8 +1459,11 @@ export function EditorShell() {
         };
         const recoveredPath = bundle.file_path;
         const recoveredCreatedAt = parsedBundle.snapshot?.created_at_unix_ms ?? null;
-        currentFilePathRef.current = recoveredPath;
-        setCurrentFilePath(bundle.file_path);
+        // S13: the recovered path is informational metadata only. It must
+        // not become the save target or enable file autosave; the user
+        // picks (and thereby authorizes) a destination via the native
+        // dialog on first save. Crash-recovery journaling is unaffected.
+        setRecoveredFilePath(bundle.file_path);
         createdAtUnixMsRef.current = recoveredCreatedAt;
         setCreatedAtUnixMs(recoveredCreatedAt);
         const recoveredView = syncViewFromEngine(eng);
@@ -1446,6 +1485,7 @@ export function EditorShell() {
         );
         sessionGenerationRef.current = discardGeneration;
         await recoveryRetireDocumentNative(bundle.document_id, discardGeneration);
+        setRecoveredFilePath(null);
         setPendingRecovery(null);
         txSinceCheckpointRef.current = 0;
         await activateNativeRecoverySession(eng, null, null);
@@ -1468,7 +1508,7 @@ export function EditorShell() {
       if (!eng) throw new Error("Editor engine is not initialized");
       await activateNativeRecoverySession(
         eng,
-        currentFilePathRef.current,
+        currentFilePathRef.current ?? recoveredFilePathRef.current,
         createdAtUnixMsRef.current,
       );
       setNativeSessionReady(true);
