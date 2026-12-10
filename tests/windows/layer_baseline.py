@@ -38,11 +38,17 @@ def main():
         assert [r.get_attribute("data-layer-name") for r in rows()] == ["Frame 1", "Rectangle 1"]
         app.execute_script("""
             window.baselineTrace = [];
-            for (const type of ['pointerdown','dragstart','dragover','drop','dragend']) {
+            for (const type of ['pointerdown','pointermove','pointerup','pointercancel',
+                                'dragstart','dragover','drop','dragend','click']) {
               document.addEventListener(type, e => {
-                const row = e.target.closest('[data-layer-name]');
-                if (row) window.baselineTrace.push([type, row.dataset.layerName,
-                  Math.round(e.clientY - row.getBoundingClientRect().top)]);
+                if (type === 'pointermove' && !e.buttons) return;
+                const row = e.target.closest?.('[data-layer-name]');
+                const control = e.target.closest?.('button,input');
+                const trace = window.baselineTrace;
+                if (trace.length >= 2048) trace.splice(1, 1);
+                trace.push({type, row: row?.dataset.layerName, x: e.clientX, y: e.clientY,
+                            control: control?.getAttribute('aria-label') || control?.textContent,
+                            buttons: e.buttons, pointerType: e.pointerType});
               }, true);
             }
         """)
