@@ -3311,6 +3311,412 @@ fn dedup_selected_roots_large_selection_matches_scan_semantics() {
     assert!(!got.contains(&inner[0]) && !got.contains(&inner[2]));
 }
 
+// ---------------------------------------------------------- S06 multi-insert placement
+
+fn s06_world_xy(doc: &Document, id: NodeId) -> (f64, f64) {
+    let c = doc
+        .world_transform(id)
+        .expect("world transform")
+        .as_coeffs();
+    (c[4], c[5])
+}
+
+fn s06_assert_world(doc: &Document, id: NodeId, expected: (f64, f64), label: &str) {
+    let (x, y) = s06_world_xy(doc, id);
+    assert!(
+        (x - expected.0).abs() < 1e-6 && (y - expected.1).abs() < 1e-6,
+        "{label}: expected world ({}, {}), got ({x}, {y})",
+        expected.0,
+        expected.1
+    );
+}
+
+fn s06_group_doc(rotation_deg: f64) -> (Document, NodeId, NodeId, NodeId) {
+    let mut doc = Document::new_default("s06-fixture");
+    let page_id = doc.pages[0];
+    let group_id = NodeId::new();
+    let inner_id = NodeId::new();
+    doc.nodes.insert(
+        group_id,
+        Node::Group(vekta_core::GroupNode {
+            id: group_id,
+            name: "G".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg,
+            visible: true,
+            locked: false,
+            children: vec![inner_id],
+        }),
+    );
+    doc.nodes.insert(inner_id, pr3a_rect(inner_id, "inner"));
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(group_id);
+    }
+    assert!(doc.validate().is_ok());
+    (doc, page_id, group_id, inner_id)
+}
+
+fn s06_payload(
+    source_document_id: vekta_core::DocumentId,
+    targets: &[(f64, f64)],
+) -> vekta_core::VektaClipboardPayload {
+    let items = targets
+        .iter()
+        .map(|&(x, y)| {
+            let src_id = NodeId::new();
+            vekta_core::ClipboardItem {
+                root_id: src_id,
+                source_page_x: x,
+                source_page_y: y,
+                source_page_rotation_deg: 0.0,
+                nodes: vec![pr3a_rect(src_id, "pasted")],
+            }
+        })
+        .collect();
+    vekta_core::VektaClipboardPayload {
+        format: vekta_core::CLIPBOARD_FORMAT.to_string(),
+        source_document_id,
+        items,
+    }
+}
+
+#[test]
+fn s06_exact_reproduced_60_lands_at_60_after_negative_expansion() {
+    let (doc, _page, group_id, inner_id) = s06_group_doc(0.0);
+    let payload = s06_payload(doc.id, &[(-50.0, 0.0), (60.0, 0.0)]);
+    let (commands, roots) = vekta_core::build_paste_commands(&doc, group_id, &payload, (0.0, 0.0));
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(&mut session, "paste", commands).expect("paste must commit");
+
+    // Independently derived intent: item worlds are (-50, 0) and (60, 0).
+    s06_assert_world(session.document(), roots[0], (-50.0, 0.0), "first pasted");
+    s06_assert_world(
+        session.document(),
+        roots[1],
+        (60.0, 0.0),
+        "second pasted (was 10)",
+    );
+    // Untouched sibling stays stationary in world space.
+    s06_assert_world(session.document(), inner_id, (0.0, 0.0), "existing sibling");
+    if let Some(Node::Group(g)) = session.document().nodes.get(&group_id) {
+        assert!((g.x + 50.0).abs() < 1e-6 && (g.width - 120.0).abs() < 1e-6);
+    } else {
+        panic!("group missing");
+    }
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn s06_expansion_positive_and_both_axes_preserved() {
+    let (doc, _page, group_id, _inner) = s06_group_doc(0.0);
+    let payload = s06_payload(doc.id, &[(-30.0, -40.0), (60.0, 0.0), (0.0, 60.0)]);
+    let (commands, roots) = vekta_core::build_paste_commands(&doc, group_id, &payload, (0.0, 0.0));
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(&mut session, "paste3", commands).unwrap();
+
+    s06_assert_world(session.document(), roots[0], (-30.0, -40.0), "neg-neg");
+    s06_assert_world(session.document(), roots[1], (60.0, 0.0), "pos-x");
+    s06_assert_world(session.document(), roots[2], (0.0, 60.0), "pos-y");
+    if let Some(Node::Group(g)) = session.document().nodes.get(&group_id) {
+        // Union of 10x10 items: x -30..70 (w=100), y -40..70 (h=110).
+        assert!((g.x + 30.0).abs() < 1e-6 && (g.y + 40.0).abs() < 1e-6);
+        assert!((g.width - 100.0).abs() < 1e-6 && (g.height - 110.0).abs() < 1e-6);
+    }
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn s06_rotated_destination_group_preserves_intended_worlds() {
+    let (doc, _page, group_id, inner_id) = s06_group_doc(30.0);
+    let inner_before = s06_world_xy(&doc, inner_id);
+    let payload = s06_payload(doc.id, &[(-50.0, 10.0), (60.0, 20.0)]);
+    let (commands, roots) = vekta_core::build_paste_commands(&doc, group_id, &payload, (0.0, 0.0));
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(&mut session, "paste-rotated", commands).unwrap();
+
+    s06_assert_world(session.document(), roots[0], (-50.0, 10.0), "rotated first");
+    s06_assert_world(session.document(), roots[1], (60.0, 20.0), "rotated second");
+    let inner_after = s06_world_xy(session.document(), inner_id);
+    assert!(
+        (inner_after.0 - inner_before.0).abs() < 1e-6
+            && (inner_after.1 - inner_before.1).abs() < 1e-6,
+        "existing sibling must stay stationary under rotated refit"
+    );
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn s06_nested_group_paste_preserves_worlds_and_expands_ancestors() {
+    let mut doc = Document::new_default("s06-nested");
+    let page_id = doc.pages[0];
+    let (g1, g2, inner) = (NodeId::new(), NodeId::new(), NodeId::new());
+    doc.nodes.insert(
+        g1,
+        Node::Group(vekta_core::GroupNode {
+            id: g1,
+            name: "G1".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            visible: true,
+            locked: false,
+            children: vec![g2],
+        }),
+    );
+    doc.nodes.insert(
+        g2,
+        Node::Group(vekta_core::GroupNode {
+            id: g2,
+            name: "G2".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            visible: true,
+            locked: false,
+            children: vec![inner],
+        }),
+    );
+    doc.nodes.insert(inner, pr3a_rect(inner, "inner"));
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(g1);
+    }
+    assert!(doc.validate().is_ok());
+
+    let payload = s06_payload(doc.id, &[(-50.0, 0.0), (60.0, 0.0)]);
+    let (commands, roots) = vekta_core::build_paste_commands(&doc, g2, &payload, (0.0, 0.0));
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(&mut session, "paste-nested", commands).unwrap();
+
+    s06_assert_world(session.document(), roots[0], (-50.0, 0.0), "nested first");
+    s06_assert_world(session.document(), roots[1], (60.0, 0.0), "nested second");
+    s06_assert_world(session.document(), inner, (0.0, 0.0), "nested sibling");
+    // Ancestor group expands to the union as well: x=-50, w=120.
+    if let Some(Node::Group(g)) = session.document().nodes.get(&g1) {
+        assert!((g.x + 50.0).abs() < 1e-6 && (g.width - 120.0).abs() < 1e-6);
+    } else {
+        panic!("outer group missing");
+    }
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn s06_multi_object_duplication_offsets_preserved() {
+    let mut doc = Document::new_default("s06-dup");
+    let page_id = doc.pages[0];
+    let group_id = NodeId::new();
+    let (s1, s2) = (NodeId::new(), NodeId::new());
+    doc.nodes.insert(
+        group_id,
+        Node::Group(vekta_core::GroupNode {
+            id: group_id,
+            name: "G".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 15.0,
+            height: 15.0,
+            rotation_deg: 0.0,
+            visible: true,
+            locked: false,
+            children: vec![s1, s2],
+        }),
+    );
+    let mut r1 = pr3a_rect(s1, "s1");
+    if let Node::Rect(r) = &mut r1 {
+        r.x = 0.0;
+        r.y = 0.0;
+    }
+    let mut r2 = pr3a_rect(s2, "s2");
+    if let Node::Rect(r) = &mut r2 {
+        r.x = 5.0;
+        r.y = 5.0;
+    }
+    doc.nodes.insert(s1, r1);
+    doc.nodes.insert(s2, r2);
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(group_id);
+    }
+    assert!(doc.validate().is_ok());
+    let w1 = s06_world_xy(&doc, s1);
+    let w2 = s06_world_xy(&doc, s2);
+
+    let (commands, roots) = vekta_core::build_duplicate_commands(&doc, page_id, &[s1, s2]);
+    assert_eq!(roots.len(), 2);
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(&mut session, "duplicate", commands).unwrap();
+
+    // Each copy sits at its source world position + (10, 10).
+    s06_assert_world(
+        session.document(),
+        roots[0],
+        (w1.0 + 10.0, w1.1 + 10.0),
+        "copy of s1",
+    );
+    s06_assert_world(
+        session.document(),
+        roots[1],
+        (w2.0 + 10.0, w2.1 + 10.0),
+        "copy of s2",
+    );
+    s06_assert_world(session.document(), s1, w1, "source s1 stationary");
+    s06_assert_world(session.document(), s2, w2, "source s2 stationary");
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn s06_insertion_at_index_within_expanding_group_order_and_worlds() {
+    let (doc, _page, group_id, inner_id) = s06_group_doc(0.0);
+    let (a_id, b_id) = (NodeId::new(), NodeId::new());
+    let mut a = pr3a_rect(a_id, "A");
+    if let Node::Rect(r) = &mut a {
+        r.x = -50.0;
+    }
+    let mut b = pr3a_rect(b_id, "B");
+    if let Node::Rect(r) = &mut b {
+        r.x = 60.0;
+    }
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(
+        &mut session,
+        "indexed-inserts",
+        vec![
+            EditorCommand::InsertSubtree {
+                parent_id: group_id,
+                index: Some(0),
+                root_id: a_id,
+                nodes: vec![a],
+            },
+            EditorCommand::InsertSubtree {
+                parent_id: group_id,
+                index: Some(0),
+                root_id: b_id,
+                nodes: vec![b],
+            },
+        ],
+    )
+    .unwrap();
+
+    s06_assert_world(session.document(), a_id, (-50.0, 0.0), "indexed A");
+    s06_assert_world(session.document(), b_id, (60.0, 0.0), "indexed B");
+    if let Some(Node::Group(g)) = session.document().nodes.get(&group_id) {
+        assert_eq!(g.children, vec![b_id, a_id, inner_id]);
+    } else {
+        panic!("group missing");
+    }
+}
+
+#[test]
+fn s06_mixed_insert_move_insert_shares_one_basis() {
+    let (doc, _page, group_id, inner_id) = s06_group_doc(0.0);
+    let (a_id, b_id) = (NodeId::new(), NodeId::new());
+    let mut a = pr3a_rect(a_id, "A");
+    if let Node::Rect(r) = &mut a {
+        r.x = -50.0;
+    }
+    let mut b = pr3a_rect(b_id, "B");
+    if let Node::Rect(r) = &mut b {
+        r.x = 60.0;
+    }
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(
+        &mut session,
+        "mixed",
+        vec![
+            EditorCommand::InsertSubtree {
+                parent_id: group_id,
+                index: None,
+                root_id: a_id,
+                nodes: vec![a],
+            },
+            EditorCommand::MoveNodes {
+                node_ids: vec![inner_id],
+                dx: 5.0,
+                dy: 0.0,
+            },
+            EditorCommand::InsertSubtree {
+                parent_id: group_id,
+                index: None,
+                root_id: b_id,
+                nodes: vec![b],
+            },
+        ],
+    )
+    .unwrap();
+
+    s06_assert_world(session.document(), a_id, (-50.0, 0.0), "mixed A");
+    s06_assert_world(session.document(), b_id, (60.0, 0.0), "mixed B");
+    s06_assert_world(session.document(), inner_id, (5.0, 0.0), "moved sibling");
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn s06_paste_undo_redo_and_recovery_replay_equivalence() {
+    let (doc, _page, group_id, _inner) = s06_group_doc(0.0);
+    let payload = s06_payload(doc.id, &[(-50.0, 0.0), (60.0, 0.0)]);
+    let (commands, roots) = vekta_core::build_paste_commands(&doc, group_id, &payload, (0.0, 0.0));
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    let snapshot0 = session.to_recovery_snapshot(None, None);
+    let m = pr3a_apply(&mut session, "paste", commands).unwrap();
+    let live_after_paste = session.document().clone();
+    s06_assert_world(
+        &live_after_paste,
+        roots[1],
+        (60.0, 0.0),
+        "post-paste second",
+    );
+
+    session.undo().expect("undo paste");
+    assert_eq!(session.document().nodes, doc.nodes);
+    assert_eq!(session.document().pages, doc.pages);
+
+    session.redo().expect("redo paste");
+    assert_eq!(session.document().nodes, live_after_paste.nodes);
+    s06_assert_world(
+        session.document(),
+        roots[1],
+        (60.0, 0.0),
+        "post-redo second",
+    );
+
+    // Journal replay from the pre-paste snapshot reproduces the live doc.
+    let restored =
+        EditorSession::from_recovery(snapshot0, &[m.recovery_record.clone()]).expect("replay");
+    assert_eq!(restored.document(), &live_after_paste);
+}
+
+#[test]
+fn s06_invalid_final_insertion_preserves_complete_session_state() {
+    let (doc, _page, group_id, _inner) = s06_group_doc(0.0);
+    let payload = s06_payload(doc.id, &[(-50.0, 0.0), (60.0, 0.0)]);
+    let (mut commands, _roots) =
+        vekta_core::build_paste_commands(&doc, group_id, &payload, (0.0, 0.0));
+    let (ca, cb) = (NodeId::new(), NodeId::new());
+    commands.push(EditorCommand::InsertSubtree {
+        parent_id: group_id,
+        index: None,
+        root_id: ca,
+        nodes: vec![pr3a_frame(ca, vec![cb]), pr3a_frame(cb, vec![ca])],
+    });
+
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let selection_before = session.selection().to_vec();
+    let page_before = session.active_page();
+    let r = pr3a_apply(&mut session, "paste-plus-cyclic", commands);
+    assert!(
+        r.is_err(),
+        "cyclic final insert must reject whole batch, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
+    assert_eq!(session.selection(), selection_before.as_slice());
+    assert_eq!(session.active_page(), page_before);
+}
+
 // ---------------------------------------------------------- PR3C authoritative validation
 
 #[test]

@@ -332,13 +332,23 @@ pub(crate) fn apply_transaction_atomic(
     let mut deferred_refits: Vec<NodeId> = Vec::new();
 
     for cmd in &tx.commands {
+        // Coordinate-basis contract: InsertSubtree root poses are expressed
+        // in the destination parent's local frame as of that command's
+        // execution in the candidate. Paste/duplication builders precompute
+        // a whole batch against the pre-transaction destination frame, so
+        // deferred refits must NOT drain between inserts of one batch —
+        // refitting the destination mid-batch shifts its origin and strands
+        // later inserts in the old basis (the S06 world x=60 -> x=10
+        // corruption). Structural commands that read destination bounds or
+        // transforms (group/ungroup/reparent/delete) still drain first and
+        // observe refitted intermediate state; deferred refits run once at
+        // transaction end, preserving every inserted child's world pose.
         if matches!(
             cmd,
             EditorCommand::CreateGroup { .. }
                 | EditorCommand::Ungroup { .. }
                 | EditorCommand::ReparentNodes { .. }
                 | EditorCommand::DeleteNodes { .. }
-                | EditorCommand::InsertSubtree { .. }
         ) {
             for pid in deferred_refits.drain(..) {
                 refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
