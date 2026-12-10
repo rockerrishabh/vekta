@@ -328,3 +328,88 @@ Classification retained: provisional Tier A pending that demonstration.
   recovery remain PR 4B/4C scope. A MAX-revision document has no
   in-place edit escape hatch; Save-As-to-new-identity recovery is a
   PR 4C design item, not implemented here.
+
+## PR 3A — Bounded intermediate hierarchy safety; PR 3B — gate-triggered dedup map
+
+- Branch: `fix/pr3a-intermediate-hierarchy-safety`, based on PR 2 head
+  `8e4399a` (which sits on `7491fa9` / code baseline `3b36bf3`).
+  Commits: `ba5a2ff` (PR 3A: `command.rs` +~186, `clipboard.rs` 33,
+  tests +747), `6bd8af8` (PR 3B: `model.rs` + test). S01 branch
+  preserved independently.
+- Layer 1 preflight (exact candidate-state, checked arithmetic):
+  node-capacity (`MAX_DOCUMENT_NODES` incl. pages) and resulting-depth
+  (`MAX_HIERARCHY_DEPTH`, page = 0) checks at CreateRectangle,
+  CreateFrame, CreatePage, CreateGroup (parent depth + group level +
+  per-child subtree height), ReparentNodes (destination ancestry +
+  per-root subtree height), and InsertSubtree (payload count +
+  destination ancestry tracked through the existing iterative
+  connectivity walk). Clipboard paste/duplication arrive as
+  InsertSubtree batches and are covered at apply; redo goes through
+  the same atomic path. Ancestor/subtree walks are iterative,
+  visited-set cycle-safe, and bail as soon as the limit is provably
+  exceeded. Checks run against the candidate, so multi-command
+  cumulative effects are exact (no conservative overcounting): a
+  valid-then-invalid transaction and a two-create aggregate overflow
+  both roll back atomically with full session-state equality.
+- Traversal classifications (§4): iterative+bounded already —
+  `refit_ancestor_groups`, model ancestor walks, `validate()`,
+  clipboard payload validation, InsertSubtree connectivity.
+  Converted to iterative in this PR, ordering preserved —
+  `delete_subtree_entries` (postorder inverse sequence),
+  `collect_subtree_preorder`, `index_subtree_order` (preorder).
+  Provably-bounded inputs (classification A: load-time validation +
+  PR 3A mutation bounds + stepwise snapshot validation form the
+  invariant chain) — recursive hit-test/marquee/group walks in
+  `model.rs`, snap-target and group-scaling walks in `ops.rs`,
+  layer-view construction in `session.rs`. Their depth-256 safety on
+  the WASM stack is NOT RUN (host tests only).
+- Undo restoration: inverse actions restore only structures that
+  previously existed in bounded states, and snapshot validation
+  re-validates stepwise; malformed historical forwards now hit the
+  same preflight during replay (regression-tested).
+- Performance (release, Ryzen 5 4600H, fixture construction excluded
+  except where noted; medians/p95 of samples stated per row):
+  ordinary rename/create at 1k: median 0.46–0.56 ms, p95 ≤1.44 ms
+  (n=100); at 10k: median 9.7–11.5 ms, p95 ≤18.9 ms (n=30) — inside
+  the provisional 10/50 ms budgets. Same-run create-vs-rename delta
+  at 10k ≈ +0.2 ms (noise-level; cross-run S08 comparison shows ~2×
+  machine variance, so only same-run deltas are claimed). Wide
+  20,001-node insert into 10k: 84 ms median (n=5, includes fresh
+  session + payload clone inside the timed closure). Deep-boundary
+  create in a 10k doc: accepted under depth-255 median 65.0 ms (n=10)
+  — exceeds the provisional ordinary budget for that pathological
+  workload; the rejected under-256 path costs 17.6 ms median
+  (preflight portion). The accepted-path excess is dominated by
+  repeated `parent_of` scans across preflight + refit + selection
+  walks (pre-existing architecture), not by the new checks alone.
+  Oversized-payload rejection into 10k: 44.6 ms median (n=5, includes
+  fresh-session and payload clones in the timed closure; pure
+  preflight rejection is cheaper). Deep-chain rejection: 10.0 ms
+  median (same inclusion note). Peak memory NOT MEASURED.
+- PR 3B gate (§9): attribution measured by replica — production
+  scan dedup at 9,999 roots: 610 ms median; derived-map replica
+  (build + dedup): 3.9 ms median → parent scans ≈99.4% of dedup
+  cost. Crossover between selection sizes 1 (scan 0.050 ms wins) and
+  10 (map 0.28 ms wins). Trigger satisfied for the dedup scope:
+  selections >16 now build one operation-local parent map in
+  `dedup_selected_roots` (discarded on return; scan path retained
+  below threshold). Post-fix production dedup at 10k roots: 3.9 ms
+  median. The transaction-path parent walks (preflight/refit/
+  selection, deep-create 65 ms) were not separately attributed, so
+  the broader transaction-local index remains deferred — gate
+  evidence covers dedup only. The 5,000-root reparent measurement
+  (1,045 ms median) predates PR 3B; its dedup component now measures
+  in the 3.9 ms class, full reparent re-measurement NOT RUN. Copy
+  path `parent_page_of` scans remain a documented follow-up.
+- Verification (executed on branch head): `core_tests` 53/53 in
+  debug and release; `cargo test --workspace --locked` all suites
+  pass; clippy workspace `-D warnings` clean; fmt clean; xtask
+  schema/version checks pass; wasm32 target check passes. WASM
+  runtime stack qualification NOT RUN (separate from host tests).
+- Remaining limitations: PR 3C final validation not in this PR —
+  derived-geometry corruption (S05c class: refit producing inf/NaN)
+  can still commit; deep-create parent walks (65 ms pathological
+  case) await a separately-attributed transaction-local index
+  decision; clipboard copy `parent_page_of` scans remain; undo
+  inverse-restoration relies on the snapshot stepwise-validation
+  rationale above rather than its own preflight.
