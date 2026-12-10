@@ -19,6 +19,12 @@ pub enum CoreError {
     #[error("revision mismatch: expected base revision {expected}, got {actual}")]
     RevisionMismatch { expected: u64, actual: u64 },
 
+    #[error(
+        "document revision {0} is exhausted: no further revision can be produced \
+         (the document remains readable and saveable, but cannot be modified)"
+    )]
+    RevisionExhausted(u64),
+
     #[error("node {0} not found")]
     NodeNotFound(NodeId),
 

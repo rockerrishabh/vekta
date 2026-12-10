@@ -220,6 +220,12 @@ pub(crate) fn apply_transaction_atomic(
     if tx.commands.is_empty() {
         return Err(CoreError::EmptyTransaction);
     }
+    // Checked before cloning: a document at u64::MAX remains readable and
+    // saveable, but no operation may produce a further revision.
+    let resulting_revision = doc
+        .revision
+        .checked_add(1)
+        .ok_or(CoreError::RevisionExhausted(doc.revision))?;
 
     let mut next = doc.clone();
     let mut inverse = Vec::new();
@@ -1236,7 +1242,7 @@ pub(crate) fn apply_transaction_atomic(
         refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
     }
 
-    next.revision += 1;
+    next.revision = resulting_revision;
     let summary = TransactionSummary {
         transaction_id: tx.transaction_id,
         base_revision: tx.base_revision,
@@ -1255,6 +1261,10 @@ pub(crate) fn apply_inverse_actions(
     doc: &Document,
     actions: &[InverseAction],
 ) -> Result<Document, CoreError> {
+    let resulting_revision = doc
+        .revision
+        .checked_add(1)
+        .ok_or(CoreError::RevisionExhausted(doc.revision))?;
     let mut next = doc.clone();
     for action in actions.iter().rev() {
         match action {
@@ -1289,7 +1299,7 @@ pub(crate) fn apply_inverse_actions(
             }
         }
     }
-    next.revision += 1;
+    next.revision = resulting_revision;
     Ok(next)
 }
 

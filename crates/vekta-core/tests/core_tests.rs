@@ -2248,3 +2248,272 @@ fn inspector_precision_group_transforms_frame_clear_fill_locked_reject_and_page_
     assert_eq!(session.active_page_node().unwrap().width, 1440.0);
     assert_eq!(session.active_page_node().unwrap().height, 900.0);
 }
+
+// ---------------------------------------------------------- S02 revision / history atomicity
+
+fn s02_doc_at_revision(revision: u64) -> (Document, NodeId, NodeId) {
+    let mut doc = Document::new_default("S02 fixture");
+    let page_id = doc.pages[0];
+    let rect_id = NodeId::new();
+    doc.nodes.insert(
+        rect_id,
+        Node::Rect(vekta_core::RectNode {
+            id: rect_id,
+            name: "before".to_string(),
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 100.0,
+            rotation_deg: 0.0,
+            fill: RgbaColor::DEFAULT_RECT_FILL,
+            visible: true,
+            locked: false,
+        }),
+    );
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(rect_id);
+    }
+    doc.revision = revision;
+    assert!(doc.validate().is_ok(), "fixture must be valid");
+    (doc, page_id, rect_id)
+}
+
+fn s02_rename(session: &EditorSession, rect_id: NodeId, name: &str) -> Transaction {
+    let mut tx = Transaction::new(
+        session.revision(),
+        "rename",
+        vec![EditorCommand::RenameNode {
+            node_id: rect_id,
+            name: name.to_string(),
+        }],
+    );
+    tx.transaction_id = TransactionId::new();
+    tx
+}
+
+#[test]
+fn forward_transaction_at_revision_max_is_rejected_without_state_change() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX);
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let before_doc = session.document().clone();
+    let before_selection = session.selection().to_vec();
+    let before_page = session.active_page();
+
+    let result = session.apply_transaction(s02_rename(&session, rect_id, "after"));
+    assert!(
+        matches!(result, Err(CoreError::RevisionExhausted(u64::MAX))),
+        "expected RevisionExhausted, got {result:?}"
+    );
+    assert_eq!(session.document(), &before_doc);
+    assert_eq!(session.revision(), u64::MAX);
+    assert_eq!(session.selection(), before_selection.as_slice());
+    assert_eq!(session.active_page(), before_page);
+    assert_eq!(session.undo_depth(), 0);
+    assert!(!session.is_dirty(), "saved checkpoint must be preserved");
+}
+
+#[test]
+fn transition_into_revision_max_succeeds_then_next_mutation_is_rejected() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX - 1);
+    let mut session = EditorSession::from_document(doc, false);
+
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .expect("MAX-1 -> MAX must succeed in debug and release alike");
+    assert_eq!(session.revision(), u64::MAX);
+    let at_max = session.document().clone();
+
+    let result = session.apply_transaction(s02_rename(&session, rect_id, "again"));
+    assert!(matches!(result, Err(CoreError::RevisionExhausted(_))));
+    assert_eq!(session.document(), &at_max);
+    assert_eq!(session.revision(), u64::MAX);
+    assert_eq!(session.undo_depth(), 1);
+}
+
+#[test]
+fn failed_undo_at_revision_max_preserves_history_state_and_checkpoint() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX - 1);
+    let mut session = EditorSession::from_document(doc, false);
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .expect("transition into MAX");
+    session.mark_saved(None);
+    assert!(!session.is_dirty());
+    let before_doc = session.document().clone();
+    let before_selection = session.selection().to_vec();
+    let before_page = session.active_page();
+
+    let result = session.undo();
+    assert!(
+        matches!(result, Err(CoreError::RevisionExhausted(u64::MAX))),
+        "expected RevisionExhausted, got {result:?}"
+    );
+    assert_eq!(session.document(), &before_doc);
+    assert_eq!(session.revision(), u64::MAX);
+    assert_eq!(
+        session.undo_depth(),
+        1,
+        "failed undo must not consume history"
+    );
+    let view = session.view_state();
+    assert!(view.can_undo);
+    assert!(!view.can_redo);
+    assert_eq!(session.selection(), before_selection.as_slice());
+    assert_eq!(session.active_page(), before_page);
+    assert!(!session.is_dirty(), "saved checkpoint must be preserved");
+}
+
+#[test]
+fn failed_redo_at_revision_max_preserves_history_and_state() {
+    // Build a genuine rename history entry in a temp session, then craft a
+    // snapshot at u64::MAX whose redo stack holds that entry.
+    let (doc0, _page0, rect_id) = s02_doc_at_revision(0);
+    let rect_node = doc0.nodes.get(&rect_id).cloned().expect("rect node");
+    let mut temp = EditorSession::from_document(doc0, false);
+    temp.apply_transaction(s02_rename(&temp, rect_id, "after"))
+        .unwrap();
+    let entry = temp
+        .to_recovery_snapshot(None, None)
+        .undo_stack
+        .into_iter()
+        .next()
+        .expect("one history entry");
+
+    let (mut fixture, page_id, _rect) = s02_doc_at_revision(u64::MAX);
+    fixture.nodes.insert(rect_id, rect_node);
+    if let Some(Node::Page(page)) = fixture.nodes.get_mut(&page_id)
+        && !page.children.contains(&rect_id)
+    {
+        page.children.push(rect_id);
+    }
+    assert!(fixture.validate().is_ok());
+
+    let mut snapshot = temp.to_recovery_snapshot(None, None);
+    snapshot.document_id = fixture.id;
+    snapshot.document = fixture;
+    snapshot.undo_stack = Vec::new();
+    snapshot.redo_stack = vec![entry];
+    snapshot.saved_undo_depth = None;
+    snapshot.active_page = Some(page_id);
+
+    // Historical validation with a redo entry at MAX must succeed.
+    snapshot
+        .validate()
+        .expect("snapshot at MAX with redo history validates");
+
+    let mut session = EditorSession::from_recovery(snapshot, &[]).expect("session at MAX");
+    assert_eq!(session.revision(), u64::MAX);
+    assert!(session.view_state().can_redo);
+    let before_doc = session.document().clone();
+
+    let result = session.redo();
+    assert!(
+        matches!(result, Err(CoreError::RevisionExhausted(u64::MAX))),
+        "expected RevisionExhausted, got {result:?}"
+    );
+    assert_eq!(session.document(), &before_doc);
+    assert_eq!(session.revision(), u64::MAX);
+    assert_eq!(session.undo_depth(), 0);
+    assert!(
+        session.view_state().can_redo,
+        "failed redo must not consume history"
+    );
+    assert!(!session.view_state().can_undo);
+}
+
+#[test]
+fn maximum_revision_document_validates_and_round_trips_archive() {
+    let (doc, _page, _rect) = s02_doc_at_revision(u64::MAX);
+    assert!(doc.validate().is_ok());
+    let pkg = VektaPackage::from_document(
+        doc.clone(),
+        "0.2.0-alpha.6",
+        1_700_000_000_000,
+        1_700_000_001_000,
+        BTreeMap::new(),
+    );
+    let mut buf = Cursor::new(Vec::new());
+    write_vekta_archive(&mut buf, &pkg).expect("MAX-revision doc must remain saveable");
+    buf.set_position(0);
+    let loaded = read_vekta_archive(buf).expect("MAX-revision doc must reload");
+    assert_eq!(loaded.document, doc);
+}
+
+#[test]
+fn snapshot_validation_with_history_near_revision_exhaustion() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX - 2);
+    let mut session = EditorSession::from_document(doc, false);
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "mid"))
+        .unwrap();
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    assert_eq!(session.revision(), u64::MAX);
+
+    let snapshot = session.to_recovery_snapshot(None, None);
+    snapshot
+        .validate()
+        .expect("historical reconstruction must not need live-revision headroom");
+
+    let restored = EditorSession::from_recovery(snapshot, &[]).expect("recovery at MAX");
+    assert_eq!(restored.document(), session.document());
+    assert_eq!(restored.revision(), u64::MAX);
+    assert_eq!(restored.undo_depth(), 2);
+}
+
+#[test]
+fn recovery_replay_ending_at_revision_max_and_wrapped_record_rejected() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX - 2);
+    let document_id = doc.id;
+    let mut session = EditorSession::from_document(doc, false);
+    let snapshot0 = session.to_recovery_snapshot(None, None);
+
+    let m1 = session
+        .apply_transaction(s02_rename(&session, rect_id, "mid"))
+        .unwrap();
+    let m2 = session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    let records = vec![m1.recovery_record.clone(), m2.recovery_record.clone()];
+
+    let restored = EditorSession::from_recovery(snapshot0, &records)
+        .expect("replay ending exactly at MAX must succeed");
+    assert_eq!(restored.document(), session.document());
+    assert_eq!(restored.revision(), u64::MAX);
+
+    // A wrapped transition (MAX -> 0) is not a valid journal record.
+    let mut wrapped_tx = s02_rename(&restored, rect_id, "wrapped");
+    wrapped_tx.base_revision = u64::MAX;
+    let wrapped = RecoveryRecord {
+        document_id,
+        transaction_id: wrapped_tx.transaction_id,
+        base_revision: u64::MAX,
+        resulting_revision: 0,
+        action: RecoveryRecordKind::ApplyTransaction {
+            transaction: wrapped_tx,
+        },
+    };
+    let err = vekta_core::validate_recovery_records(&[wrapped], document_id, u64::MAX - 2)
+        .expect_err("wrapped revision transition must be rejected");
+    assert!(matches!(err, CoreError::RecoveryError(_)), "got {err:?}");
+}
+
+#[test]
+fn rejected_forward_mutation_emits_no_recovery_record_and_keeps_dirty_state() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX - 1);
+    let mut session = EditorSession::from_document(doc, true);
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    assert!(session.is_dirty());
+    let before_doc = session.document().clone();
+
+    // Err carries no CommittedMutation, hence no recovery record exists
+    // for the rejected mutation; session state must be byte-identical.
+    let result = session.apply_transaction(s02_rename(&session, rect_id, "again"));
+    assert!(matches!(result, Err(CoreError::RevisionExhausted(_))));
+    assert_eq!(session.document(), &before_doc);
+    assert!(session.is_dirty(), "dirty state preserved across rejection");
+    assert_eq!(session.undo_depth(), 1);
+}

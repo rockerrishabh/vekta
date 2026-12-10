@@ -67,17 +67,12 @@ impl RecoverySnapshot {
                 "recovery history exceeds the bounded replay work limit of {MAX_RECOVERY_REPLAY_WORK}"
             )));
         }
-        let revision_steps = total_entries.saturating_mul(2);
-        if self
-            .document
-            .revision
-            .checked_add(revision_steps as u64)
-            .is_none()
-        {
-            return Err(CoreError::RecoveryError(
-                "recovery history revision range overflows".to_string(),
-            ));
-        }
+        // Historical reconstruction below uses synthetic revisions: walking
+        // undo history backwards from a snapshot at u64::MAX must not
+        // require live-revision headroom, and the reconstruction
+        // comparisons already ignore revision values. A snapshot whose
+        // live revision is exhausted is therefore still validatable as
+        // long as its history entries are within the bounds above.
 
         let mut transaction_ids = HashSet::with_capacity(total_entries);
         let mut total_commands = 0usize;
@@ -116,12 +111,14 @@ impl RecoverySnapshot {
 
         let mut earliest = self.document.clone();
         for entry in self.undo_stack.iter().rev() {
+            earliest.revision = 0;
             earliest = apply_inverse_actions(&earliest, &entry.inverse)?;
             earliest.validate()?;
         }
 
         let mut replayed = earliest;
         for entry in &self.undo_stack {
+            replayed.revision = 0;
             let mut forward = entry.forward.clone();
             forward.base_revision = replayed.revision;
             let (next, inverse, _) = apply_transaction_atomic(&replayed, &forward)?;
@@ -142,6 +139,7 @@ impl RecoverySnapshot {
         let mut future = self.document.clone();
         for entry in self.redo_stack.iter().rev() {
             let before = future.clone();
+            future.revision = 0;
             let mut forward = entry.forward.clone();
             forward.base_revision = future.revision;
             let (next, inverse, _) = apply_transaction_atomic(&future, &forward)?;
@@ -564,12 +562,21 @@ impl EditorSession {
 
     /// Undoes the latest transaction as one atomic step and produces a recovery record.
     pub fn undo(&mut self) -> Result<CommittedMutation, CoreError> {
-        let entry = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
+        // Inspect without removing: the entry transfers to the redo stack
+        // only after the candidate document applied successfully, so a
+        // failed undo (e.g. revision exhaustion) consumes no history.
+        let entry = self
+            .undo_stack
+            .last()
+            .cloned()
+            .ok_or(CoreError::NothingToUndo)?;
         let base_revision = self.document.revision;
         let next_doc = apply_inverse_actions(&self.document, &entry.inverse)?;
         let resulting_revision = next_doc.revision;
         let label = entry.label.clone();
 
+        let popped = self.undo_stack.pop();
+        debug_assert!(popped.is_some());
         self.document = next_doc;
         self.redo_stack.push(entry);
         self.ensure_valid_active_page();
@@ -608,7 +615,13 @@ impl EditorSession {
 
     /// Redoes the latest undone transaction as one atomic step and produces a recovery record.
     pub fn redo(&mut self) -> Result<CommittedMutation, CoreError> {
-        let entry = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
+        // Inspect without removing: the entry transfers back to the undo
+        // stack only after successful application, mirroring undo().
+        let entry = self
+            .redo_stack
+            .last()
+            .cloned()
+            .ok_or(CoreError::NothingToRedo)?;
         let mut forward = entry.forward.clone();
         forward.base_revision = self.document.revision;
         let (next_doc, inverse, mut summary) = apply_transaction_atomic(&self.document, &forward)?;
@@ -617,6 +630,8 @@ impl EditorSession {
         summary.transaction_id = tx_id;
         summary.label = format!("Redo {}", entry.label);
 
+        let popped = self.redo_stack.pop();
+        debug_assert!(popped.is_some());
         self.document = next_doc;
         self.undo_stack.push(HistoryEntry {
             label: entry.label,
