@@ -119,14 +119,22 @@ jobs:
       - name: JavaScript dependency advisory check
         run: pnpm audit --audit-level high
 
+      - name: Restore cached cargo-deny binary
+        id: cargo-deny-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin
+          key: cargo-deny-0.22.3-bin-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install pinned cargo-deny
+        if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-deny --locked --version 0.22.3
 
       - name: Rust dependency advisory check
-        run: cargo deny check advisories
+        run: cargo deny check advisories --deny yanked
 
       - name: Fuzzer dependency advisory check
-        run: cargo deny check advisories
+        run: cargo deny check advisories --deny yanked
         working-directory: fuzz
 
       - name: Rust fmt check
@@ -198,7 +206,15 @@ jobs:
           toolchain: nightly
           components: rustfmt
 
+      - name: Restore cached cargo-fuzz binary
+        id: cargo-fuzz-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin
+          key: cargo-fuzz-0.13.2-bin-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install pinned cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Check fuzz target formatting
