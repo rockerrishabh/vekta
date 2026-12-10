@@ -564,3 +564,89 @@ but must be checked at integration).
 - Remaining Tier A items after this stack: S13 (provisional),
   S14, S17, S16 local-build leak, PR 4B replay metering/atomicity,
   PR 4C degraded recovery (design-gated). M03 remains NOT READY.
+
+## PR 4B — Deterministic replay metering and atomicity (`39a0b86`, seeds `9072c97`)
+
+- Branch: `fix/pr4b-bounded-atomic-recovery-replay` from `045d890`.
+- Meter contract: `RecoveryWorkMeter` (limit 16,000,000 units,
+  fail-closed `checked_add`, failed charges consume nothing, overflow
+  is exhaustion — never acceptance). Charging points: journal parse
+  bytes at 1/16 unit per byte; record validation 2/record + 4/command
+  + 2/InsertSubtree-node; snapshot validation = initial document pass
+  (nodes+edges+guides) + per-history-entry reservation (4× snapshot
+  units + command/payload/inverse work, charged in the metadata loop
+  before replay) + per-step growth delta (2× candidate units above
+  snapshot scale) during inverse/forward/redo reconstruction; journal
+  replay = candidate-clone admission (session work units) + per-record
+  reservation (2× initial units + selection size) + growth delta.
+  Hard caps (bytes, records, commands, nodes, depth) retained
+  independently. One cumulative meter spans snapshot validation +
+  journal replay within `from_recovery`; standalone
+  `validate()`/`replay_recovery_records` create their own.
+- Calibration (release, Ryzen 5 4600H, deterministic units):
+  R1 (1k×1000) consumed 8,002,999 in 1.24–1.32 s (×3 identical);
+  R2 (10k×100) 8,020,099 in 2.12 s (×2; metering overhead vs PR3C's
+  2.07 s single run is within run variance); R3 (100k×10) 8,200,009
+  in 3.79 s (×1); R1-cap (1k×10,000) now **rejected in 0.8 ms** at
+  consumed 15,995,998 during the metadata loop (was: admitted,
+  6.4 s validate under the old formula). The budget is a work bound,
+  not a wall-clock guarantee; identical data accepts/rejects
+  identically on any hardware (debug/release determinism asserted in
+  tests).
+- Atomicity: `replay_recovery_records` now applies to an isolated
+  candidate session clone and commits only on full success (record
+  validation, execution, revision continuity, budget, PR3C candidate
+  validation). `from_recovery` replays into its disposable new
+  session under the same cumulative meter (failure returns no
+  session). Regression-tested complete-state preservation for:
+  invalid final record after a good prefix, failed Undo record,
+  and budget exhaustion mid-replay. Duplicate idempotence and
+  conflict rejection retained (existing suites).
+- Error taxonomy: new typed `CoreError::RecoveryBudgetExhausted`
+  (distinct from corruption `RecoveryError`, revision-chain errors,
+  and PR2 `RevisionExhausted`), preserved through
+  `StorageError::Core` and WASM stringification. Native storage no
+  longer quarantines budget-exhausted evidence (valid but
+  over-budget data stays in place, byte-identical, deterministically
+  re-reported; storage regression test added). Corrupt data keeps
+  the existing quarantine behavior.
+- Duplicate work (documented, retained): native `load_bundle_for_doc`
+  validates+replays via `from_recovery`, then the WASM restore path
+  parses and `from_recovery`s again. Both boundaries consume
+  untrusted on-disk/transport data independently, so the duplicate
+  is retained as defense; eliminating it requires an API redesign
+  and is not done here.
+- **Writer/reader blocker (explicit, §7):** ordinary editing grows
+  the snapshot undo stack without bound (no pruning at checkpoint;
+  journal compaction trims the journal, not snapshot history). At
+  a 1k-node document, ~2,000 history entries exceed the 16M-unit
+  reservation budget, i.e. a session the current writer can produce
+  becomes a snapshot the reader rejects. This needs a bounded
+  lifecycle policy (checkpoint history pruning/segmentation or a
+  measured budget revision) **before M03**; PR 4B deliberately does
+  not silently discard history or raise the limit to fit. PR 4C's
+  degraded snapshot-only path is the user-visible mitigation and
+  remains design-gated.
+- Fuzz: seeds `seed-snapshot-history.json` (1,877 B) and
+  `seed-journal-history.jsonl` (972 B) added to
+  `fuzz/corpus/document_parsers/` (generated from a real session
+  through public APIs). Local smoke run ENVIRONMENT-BLOCKED:
+  Windows ASan runtime DLL not found (`STATUS_DLL_NOT_FOUND`) even
+  with nightly sysroot on PATH; the Ubuntu CI fuzz-smoke job is the
+  executing environment. Seeds are exercised there as corpus inputs.
+- Verification (executed): `core_tests` 74/74 debug and release;
+  `cargo test --workspace --locked` all suites pass (incl. new
+  storage evidence test); clippy workspace `-D warnings` clean;
+  fmt clean; xtask schemas pass; wasm32 check passes. WASM runtime
+  recovery qualification NOT RUN.
+- Carry-forwards retained in ledger: S06 historical
+  checkpoint/journal geometry verification; S05 legacy-extreme
+  renderer handling (derived magnitudes now bounded at authored
+  paths; legacy persisted extremes remain loadable by design).
+- Manifest update: stack order now main (`7491fa9`) → S02
+  (`8e4399a`) → PR3A/3B (`d0345c3`) → PR3C (`dbaf0be`) → S06/S05
+  (`045d890`) → PR4B (`39a0b86` + seeds `9072c97` + this entry).
+  S01 (`8e48877`) remains independent, not an ancestor.
+- Remaining Tier A after PR4B: S13 (provisional), S14, S17, S16
+  local-build leak, writer/reader lifecycle policy (above), PR 4C
+  degraded recovery (design-gated). M03 remains NOT READY.
