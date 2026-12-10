@@ -450,3 +450,117 @@ Classification retained: provisional Tier A pending that demonstration.
   operation-local maps for validation are a future, separately gated
   change); deep-create parent-walk costs from PR 3A measurements are
   unchanged by this PR.
+
+## S06 — Multi-insert placement (fix commit `0b5296f`)
+
+- Branch: `fix/s06-multi-insert-placement`, from PR 3C head `dbaf0be`.
+  Production diff: 12 lines in `command.rs` (plus tests).
+- Root cause: `build_paste_commands`/`build_duplicate_commands`
+  precompute every inserted root's local pose against the
+  pre-transaction destination frame, but `apply_transaction_atomic`
+  drained deferred group refits *before each InsertSubtree*. The
+  first insert into an expanding group triggered a refit that shifted
+  the group origin; later inserts landed in the old basis
+  (reproduced: intended world x=60 → actual x=10 after an x=−50
+  first item shifted the origin).
+- Coordinate contract (now documented at the drain site):
+  InsertSubtree root poses are expressed in the destination parent's
+  local frame at that command's execution point in the candidate.
+  Deferred refits do not drain between inserts, so a paste/duplication
+  batch shares one destination basis and refits once at transaction
+  end (world-preserving). Commands that read destination bounds or
+  transforms — CreateGroup, Ungroup, ReparentNodes, DeleteNodes —
+  still drain first and observe refitted intermediate state; inline
+  refits inside create/move handlers are unchanged. Intervening
+  origin-shifting refits from such dependent commands establish a new
+  basis for subsequent commands (sequential-execution semantics).
+- Compatibility: single inserts are unaffected (end-of-transaction
+  refit always preserved their world pose). Historical journals
+  replay deterministically under the new rule; a historical
+  multi-insert batch that was corrupted live now replays to its
+  originally intended positions — the divergence is the fix.
+  Snapshots taken after a historical paste remain authoritative
+  as-is. Inverse construction is unchanged in kind (refit inverses
+  now append once at end instead of between inserts; undo/redo
+  equivalence is regression-tested).
+- Regressions (9 tests, world-space assertions with independently
+  derived expected translations, tolerance 1e-6): exact 60→10
+  fixture; positive/both-axis expansion with group-bounds checks;
+  rotated destination group (existing sibling stationary); nested
+  groups with ancestor expansion; multi-object duplication offsets;
+  indexed insertion order + worlds; mixed insert/move/insert single
+  basis; undo/redo + journal-replay equivalence (full document
+  equality); invalid final insert preserves complete session state.
+
+## S05 — Supported-range geometry policy (commit `e57d2bf`)
+
+- `MAX_GEOMETRY_MAGNITUDE = 1.0e15` (`model.rs`, exported). Derivation:
+  core math is f64; renderer encoding narrows to f32 (max ≈3.4e38)
+  inside vello/peniko during transform composition, where sums and
+  pairwise products of authored values occur. At 1e15 authored
+  magnitudes, intermediates stay ≤ ~1e30 (products) / ~3e15 (spans),
+  far below the f32 ceiling, so authored geometry cannot overflow to
+  inf/NaN at encode time. The bound prevents corruption; it does not
+  guarantee f32 pixel precision, which degrades at far smaller
+  magnitudes regardless (pre-existing renderer behavior, unchanged).
+- Enforcement points (authored/new geometry only): the shared
+  `validate_rect_geometry` input check — covering CreateRectangle,
+  CreateFrame, CreatePage, ResizePage, SetRectGeometry,
+  SetNodeTransform, MoveNodes *resulting* poses, and InsertSubtree
+  payload poses — plus derived group-frame bounds at CreateGroup
+  (positions ≤ bound; spans ≤ 4× bound, covering two bounded
+  positions + bounded size + rotation diagonal headroom).
+- Compatibility: persisted-document validation (`validate()`)
+  deliberately remains finite-only. Legacy documents with extreme
+  finite geometry (e.g. x=1.7e308) still load, validate, save, and
+  archive round-trip (regression-tested); editing them to new
+  extreme values, or grouping them into extreme derived frames, is
+  rejected. No silent clamping anywhere. PR 3C's non-finite
+  rejection remains as the safety net for derived results from
+  bounded inputs (scale-ratio overflow etc.).
+- Note: the PR 3C extreme-refit regression now asserts rejection at
+  the input boundary (the authored 1.7e308/1.6e308 moves) instead of
+  at final validation — same fixture, earlier layer.
+
+## Performance carry-over (unchanged concerns, recorded per instruction)
+
+- The 65 ms deep-boundary create measurement (PR 3A ledger) remains
+  an open performance concern: accepted-path cost is dominated by
+  repeated `parent_of` scans across preflight + refit + selection
+  walks. PR 3B dedup evidence does not authorize a broader
+  transaction-local index; that requires its own attribution.
+- The 10k×100 snapshot reconstruction workload (2.07 s single run
+  post-PR3C) carries into PR 4B replay metering; no safety check was
+  weakened to recover the earlier timing.
+
+## Integration manifest
+
+Linear stack (each branch based on its predecessor; review in order):
+
+| Order | Branch | Head | Contents |
+| --- | --- | --- | --- |
+| — | `main` | `7491fa9` | Evidence commits `86d10fe`, `7491fa9` |
+| 1 | `fix/s02-revision-history-atomicity` | `8e4399a` | PR2 `7d3ff9e` + ledger |
+| 2 | `fix/pr3a-intermediate-hierarchy-safety` | `d0345c3` | PR3A `ba5a2ff`, PR3B `6bd8af8`, ledger |
+| 3 | `fix/pr3c-authoritative-validation` | `dbaf0be` | PR3C `a44fde3` + ledger |
+| 4 | `fix/s06-multi-insert-placement` | this commit | S06 `0b5296f`, S05 `e57d2bf`, this ledger |
+
+Independent (NOT an ancestor of the stack — integrate explicitly,
+do not omit): `fix/s01-unicode-hex-panic` at `8e48877` (fix + its
+`core_tests.rs` regression test, inserted near the top of that file;
+the stack appends tests at the end, so textual conflict risk is low
+but must be checked at integration).
+
+## Verification for S06/S05 (executed on branch head)
+
+- `core_tests` 67/67 in debug and release (9 S06 + 3 S05 included).
+- `cargo test --workspace --locked`: all suites pass.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`:
+  clean. `cargo fmt --all -- --check`: clean.
+- `xtask check-schemas` / `check-versions`: pass.
+- `cargo check -p vekta-wasm --target wasm32-unknown-unknown
+  --locked`: passes. WASM *runtime* qualification still NOT RUN;
+  wasm32 compilation is not stack-safety evidence.
+- Remaining Tier A items after this stack: S13 (provisional),
+  S14, S17, S16 local-build leak, PR 4B replay metering/atomicity,
+  PR 4C degraded recovery (design-gated). M03 remains NOT READY.
