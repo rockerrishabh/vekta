@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { clampNumber } from "@/lib/panel-layout";
 
@@ -27,6 +27,21 @@ export function PanelResizeHandle({
   const dragStartRef = useRef<{ clientX: number; width: number } | null>(null);
 
   const clampedMax = Math.max(minWidth, maxWidth);
+
+  useEffect(() => {
+    if (!dragging) return;
+    const handleWindowBlur = () => {
+      dragStartRef.current = null;
+      setDragging(false);
+    };
+    window.addEventListener("blur", handleWindowBlur);
+    return () => window.removeEventListener("blur", handleWindowBlur);
+  }, [dragging]);
+
+  const stopDragging = () => {
+    dragStartRef.current = null;
+    setDragging(false);
+  };
 
   return (
     <div
@@ -57,16 +72,15 @@ export function PanelResizeHandle({
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
         }
-        dragStartRef.current = null;
-        setDragging(false);
+        stopDragging();
       }}
       onPointerCancel={(e) => {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
         }
-        dragStartRef.current = null;
-        setDragging(false);
+        stopDragging();
       }}
+      onLostPointerCapture={stopDragging}
       onDoubleClick={(e) => {
         e.preventDefault();
         onResetWidth();

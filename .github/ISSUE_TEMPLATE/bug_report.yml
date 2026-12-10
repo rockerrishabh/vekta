@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a reproducible problem in Vekta.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include private documents, personal information, credentials, or security vulnerabilities. Report security issues privately using [SECURITY.md](https://github.com/rockerrishabh/vekta/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Vekta version or commit
+      placeholder: "v0.2.0-alpha.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: webview
+    attributes:
+      label: WebView2 version (Windows, if known)
+      description: Find this in the WebView2 Runtime details in Windows installed apps.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide the smallest sequence that reproduces the problem.
+      placeholder: "1. Open a document...\n2. Select a layer...\n3. Drag..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Additional evidence
+      description: Include screenshots or logs only after removing private data.

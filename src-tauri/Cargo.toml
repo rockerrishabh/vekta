@@ -12,6 +12,14 @@ description = "Tauri 2 desktop shell and native OS services for Vekta."
 name = "vekta_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Durable-save fault injection for integration tests. Never enabled in release
+# builds: only the dev-dependency self-reference below turns it on under `cargo test`.
+fault-injection = []
+
+[dev-dependencies]
+vekta-desktop = { path = ".", features = ["fault-injection"] }
+
 [build-dependencies]
 tauri-build.workspace = true
 

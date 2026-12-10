@@ -1,0 +1,7 @@
+target
+corpus
+artifacts
+coverage
+!corpus/
+!corpus/document_parsers/
+!corpus/document_parsers/recovery-undo.jsonl

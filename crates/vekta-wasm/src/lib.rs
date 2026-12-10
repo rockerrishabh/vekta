@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Arc, Mutex};
 
 use kurbo::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
@@ -17,8 +19,9 @@ use vekta_core::ops::{
     solve_single_obb_resize,
 };
 use vekta_core::{
-    Document, EditorCommand, EditorSession, GuideAxis, Node, NodeId, RecoveryRecord,
-    RecoverySnapshot, RgbaColor, Transaction, parse_recovery_journal,
+    CommittedMutation, Document, EditorCommand, EditorSession, EditorViewState, GuideAxis,
+    MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, RecoveryRecord, RecoverySnapshot,
+    RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
@@ -106,6 +109,7 @@ struct GpuSurfaceState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: GpuRenderer,
+    lost_reason: Arc<Mutex<Option<String>>>,
 }
 
 /// Opaque initialized WebGPU surface + Vello GPU renderer produced asynchronously without
@@ -165,6 +169,14 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
             .await
             .map_err(|e| JsValue::from_str(&format!("request WebGPU device failed: {e}")))?;
 
+        let lost_reason = Arc::new(Mutex::new(None));
+        let lost_reason_callback = Arc::clone(&lost_reason);
+        device.set_device_lost_callback(move |reason, message| {
+            if let Ok(mut lost_reason) = lost_reason_callback.lock() {
+                *lost_reason = Some(format!("{reason:?}: {message}"));
+            }
+        });
+
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -203,6 +215,7 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
                 surface,
                 config,
                 renderer,
+                lost_reason,
             },
             width,
             height,
@@ -230,6 +243,14 @@ struct PointerUpResult {
     view_changed: bool,
     camera_changed: bool,
     active_tool: &'static str,
+}
+
+#[derive(Serialize)]
+struct MutationOutcome {
+    summary: TransactionSummary,
+    view: EditorViewState,
+    recovery_record: RecoveryRecord,
+    render_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -275,6 +296,7 @@ pub struct VektaWasmEngine {
     backend: RenderBackend,
     cpu_renderer: CpuRenderer,
     pending_journal: VecDeque<RecoveryRecord>,
+    last_mutation_outcome: Option<MutationOutcome>,
     internal_clipboard: Option<VektaClipboardPayload>,
     last_paste_signature: Option<(String, NodeId, usize)>,
 }
@@ -290,6 +312,10 @@ impl std::fmt::Debug for VektaWasmEngine {
         f.debug_struct("VektaWasmEngine")
             .field("revision", &self.session.revision())
             .field("pending_journal", &self.pending_journal.len())
+            .field(
+                "has_last_mutation_outcome",
+                &self.last_mutation_outcome.is_some(),
+            )
             .finish()
     }
 }
@@ -316,6 +342,7 @@ impl VektaWasmEngine {
             backend: RenderBackend::None,
             cpu_renderer: CpuRenderer::new(1, 1),
             pending_journal: VecDeque::new(),
+            last_mutation_outcome: None,
             internal_clipboard: None,
             last_paste_signature: None,
         }
@@ -362,6 +389,19 @@ impl VektaWasmEngine {
 
     pub fn detach_backend(&mut self) {
         self.backend = RenderBackend::None;
+    }
+
+    #[wasm_bindgen]
+    pub fn gpu_device_lost_reason(&self) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        if let RenderBackend::Gpu(gpu) = &self.backend {
+            return gpu
+                .lost_reason
+                .lock()
+                .map(|reason| reason.clone())
+                .unwrap_or_else(|_| Some("device-loss status lock poisoned".to_string()));
+        }
+        None
     }
 
     #[wasm_bindgen(getter)]
@@ -1038,6 +1078,7 @@ impl VektaWasmEngine {
         let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
         let gesture = std::mem::replace(&mut self.gesture, GestureState::Idle);
         let mut committed = false;
+        let mut committed_mutation = None;
         let mut view_changed = false;
         let mut camera_changed = false;
 
@@ -1142,7 +1183,7 @@ impl VektaWasmEngine {
                     .session
                     .apply_transaction(tx)
                     .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                self.pending_journal.push_back(res.recovery_record);
+                committed_mutation = Some(res);
                 self.tool = ActiveTool::Select;
                 committed = true;
                 view_changed = true;
@@ -1203,7 +1244,7 @@ impl VektaWasmEngine {
                                 .session
                                 .apply_transaction(tx)
                                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                            self.pending_journal.push_back(res.recovery_record);
+                            committed_mutation = Some(res);
                             committed = true;
                             view_changed = true;
                         }
@@ -1239,7 +1280,7 @@ impl VektaWasmEngine {
                         .session
                         .apply_transaction(tx)
                         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                    self.pending_journal.push_back(res.recovery_record);
+                    committed_mutation = Some(res);
                     committed = true;
                     view_changed = true;
                 }
@@ -1282,7 +1323,7 @@ impl VektaWasmEngine {
                         .session
                         .apply_transaction(tx)
                         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                    self.pending_journal.push_back(res.recovery_record);
+                    committed_mutation = Some(res);
                     committed = true;
                     view_changed = true;
                 }
@@ -1320,7 +1361,7 @@ impl VektaWasmEngine {
                         .session
                         .apply_transaction(tx)
                         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                    self.pending_journal.push_back(res.recovery_record);
+                    committed_mutation = Some(res);
                     committed = true;
                     view_changed = true;
                 }
@@ -1347,7 +1388,7 @@ impl VektaWasmEngine {
                         .session
                         .apply_transaction(tx)
                         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                    self.pending_journal.push_back(res.recovery_record);
+                    committed_mutation = Some(res);
                     committed = true;
                     view_changed = true;
                 }
@@ -1373,7 +1414,7 @@ impl VektaWasmEngine {
                         .session
                         .apply_transaction(tx)
                         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                    self.pending_journal.push_back(res.recovery_record);
+                    committed_mutation = Some(res);
                     committed = true;
                     view_changed = true;
                 } else {
@@ -1395,7 +1436,7 @@ impl VektaWasmEngine {
                             .session
                             .apply_transaction(tx)
                             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                        self.pending_journal.push_back(res.recovery_record);
+                        committed_mutation = Some(res);
                         committed = true;
                         view_changed = true;
                     }
@@ -1408,7 +1449,11 @@ impl VektaWasmEngine {
             ActiveTool::Rectangle => "rectangle",
             ActiveTool::Frame => "frame",
         };
-        self.render()?;
+        if let Some(mutation) = committed_mutation {
+            self.finalize_committed_mutation(mutation);
+        } else {
+            self.render()?;
+        }
         serde_json::to_string(&PointerUpResult {
             committed,
             view_changed,
@@ -1611,9 +1656,7 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1779,9 +1822,7 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1813,9 +1854,7 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1833,9 +1872,7 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1856,9 +1893,7 @@ impl VektaWasmEngine {
         if !released_children.is_empty() {
             self.session.set_selection(released_children);
         }
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1937,9 +1972,7 @@ impl VektaWasmEngine {
         self.session.set_selection(pasted_roots);
         self.internal_clipboard = Some(payload);
         self.last_paste_signature = Some((canonical_sig, destination_parent, step));
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1960,9 +1993,7 @@ impl VektaWasmEngine {
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.session.set_selection(duplicated_roots);
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(true)
     }
 
@@ -1983,12 +2014,10 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
         self.session
             .switch_page(page_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.sync_page_camera();
-        self.render()?;
+        self.finalize_committed_mutation(res);
         Ok(page_id.to_string())
     }
 
@@ -2004,9 +2033,8 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()
+        self.finalize_committed_mutation(res);
+        Ok(())
     }
 
     pub fn reorder_page(&mut self, page_id_str: &str, new_index: usize) -> Result<(), JsValue> {
@@ -2021,9 +2049,8 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()
+        self.finalize_committed_mutation(res);
+        Ok(())
     }
 
     pub fn reparent_nodes(
@@ -2049,9 +2076,8 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()
+        self.finalize_committed_mutation(res);
+        Ok(())
     }
 
     pub fn toggle_select_node(&mut self, node_id: &str, shift: bool) -> Result<(), JsValue> {
@@ -2104,10 +2130,9 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
-        serde_json::to_string(&res.summary).map_err(|e| JsValue::from_str(&e.to_string()))
+        let summary = res.summary.clone();
+        self.finalize_committed_mutation(res);
+        serde_json::to_string(&summary).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn undo(&mut self) -> Result<String, JsValue> {
@@ -2116,10 +2141,9 @@ impl VektaWasmEngine {
             .session
             .undo()
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
-        serde_json::to_string(&res.summary).map_err(|e| JsValue::from_str(&e.to_string()))
+        let summary = res.summary.clone();
+        self.finalize_committed_mutation(res);
+        serde_json::to_string(&summary).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn redo(&mut self) -> Result<String, JsValue> {
@@ -2128,10 +2152,9 @@ impl VektaWasmEngine {
             .session
             .redo()
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.pending_journal.push_back(res.recovery_record);
-        self.sync_page_camera();
-        self.render()?;
-        serde_json::to_string(&res.summary).map_err(|e| JsValue::from_str(&e.to_string()))
+        let summary = res.summary.clone();
+        self.finalize_committed_mutation(res);
+        serde_json::to_string(&summary).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn view_state_json(&self) -> Result<String, JsValue> {
@@ -2163,6 +2186,16 @@ impl VektaWasmEngine {
         self.pending_journal.len()
     }
 
+    pub fn take_mutation_outcome_json(&mut self) -> Result<Option<String>, JsValue> {
+        self.last_mutation_outcome
+            .take()
+            .map(|outcome| {
+                serde_json::to_string(&outcome)
+                    .map_err(|error| JsValue::from_str(&error.to_string()))
+            })
+            .transpose()
+    }
+
     pub fn export_document_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(self.session.document())
             .map_err(|e| JsValue::from_str(&e.to_string()))
@@ -2186,29 +2219,14 @@ impl VektaWasmEngine {
     }
 
     pub fn load_document_json(&mut self, doc_json: &str, is_clean: bool) -> Result<(), JsValue> {
-        let doc: Document = serde_json::from_str(doc_json)
-            .map_err(|e| JsValue::from_str(&format!("invalid document JSON: {e}")))?;
-        self.session = EditorSession::from_document(doc, is_clean);
-        self.gesture = GestureState::Idle;
-        self.inspector_preview = None;
-        self.pending_journal.clear();
-        self.last_paste_signature = None;
-        self.reset_cameras_for_session();
+        self.replace_session_from_document_json(doc_json, is_clean)
+            .map_err(|error| JsValue::from_str(&error))?;
         self.render()
     }
 
     pub fn load_recovery_json(&mut self, recovery_bundle_json: &str) -> Result<(), JsValue> {
-        let bundle: RecoveryBundleInput = serde_json::from_str(recovery_bundle_json)
-            .map_err(|e| JsValue::from_str(&format!("invalid recovery bundle: {e}")))?;
-        let records = parse_recovery_journal(&bundle.journal_text)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.session = EditorSession::from_recovery(bundle.snapshot, &records)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.gesture = GestureState::Idle;
-        self.inspector_preview = None;
-        self.pending_journal.clear();
-        self.last_paste_signature = None;
-        self.reset_cameras_for_session();
+        self.replace_session_from_recovery_json(recovery_bundle_json)
+            .map_err(|error| JsValue::from_str(&error))?;
         self.render()
     }
 
@@ -2217,6 +2235,7 @@ impl VektaWasmEngine {
         self.gesture = GestureState::Idle;
         self.inspector_preview = None;
         self.pending_journal.clear();
+        self.last_mutation_outcome = None;
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
         self.render()
@@ -2237,6 +2256,16 @@ impl VektaWasmEngine {
             RenderBackend::None => Ok(()),
             #[cfg(target_arch = "wasm32")]
             RenderBackend::Gpu(gpu) => {
+                if let Some(reason) = gpu
+                    .lost_reason
+                    .lock()
+                    .map(|reason| reason.clone())
+                    .unwrap_or_else(|_| Some("device-loss status lock poisoned".to_string()))
+                {
+                    return Err(JsValue::from_str(&format!(
+                        "GPU_RECOVERY_REQUIRED: device lost: {reason}"
+                    )));
+                }
                 let frame = match gpu.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(frame)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -2245,7 +2274,19 @@ impl VektaWasmEngine {
                         match gpu.surface.get_current_texture() {
                             wgpu::CurrentSurfaceTexture::Success(frame)
                             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                            _ => return Ok(()),
+                            wgpu::CurrentSurfaceTexture::Lost
+                            | wgpu::CurrentSurfaceTexture::Outdated => {
+                                return Err(JsValue::from_str(
+                                    "GPU_RECOVERY_REQUIRED: surface remained lost after reconfigure",
+                                ));
+                            }
+                            wgpu::CurrentSurfaceTexture::Timeout
+                            | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+                            wgpu::CurrentSurfaceTexture::Validation => {
+                                return Err(JsValue::from_str(
+                                    "GPU_RECOVERY_REQUIRED: surface validation failed",
+                                ));
+                            }
                         }
                     }
                     wgpu::CurrentSurfaceTexture::Timeout
@@ -2269,7 +2310,11 @@ impl VektaWasmEngine {
                         &view,
                         gpu.config.format,
                     )
-                    .map_err(|e| JsValue::from_str(&format!("vello_gpu render error: {e}")))?;
+                    .map_err(|e| {
+                        JsValue::from_str(&format!(
+                            "GPU_RECOVERY_REQUIRED: vello_gpu render error: {e}"
+                        ))
+                    })?;
                 gpu.renderer.queue().present(frame);
                 Ok(())
             }
@@ -2315,6 +2360,83 @@ enum HitControl {
 }
 
 impl VektaWasmEngine {
+    fn finalize_committed_mutation(&mut self, mutation: CommittedMutation) {
+        self.finalize_committed_mutation_with(mutation, |engine| {
+            engine
+                .render()
+                .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))
+        });
+    }
+
+    fn finalize_committed_mutation_with(
+        &mut self,
+        mutation: CommittedMutation,
+        render: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) {
+        let CommittedMutation {
+            summary,
+            recovery_record,
+            view,
+        } = mutation;
+        self.pending_journal.push_back(recovery_record.clone());
+        self.sync_page_camera();
+        let render_error = render(self).err();
+        self.last_mutation_outcome = Some(MutationOutcome {
+            summary,
+            view,
+            recovery_record,
+            render_error,
+        });
+    }
+
+    fn replace_session_from_document_json(
+        &mut self,
+        doc_json: &str,
+        is_clean: bool,
+    ) -> Result<(), String> {
+        if doc_json.len() > MAX_SCENE_BYTES as usize {
+            return Err(format!(
+                "document JSON exceeds the maximum size of {MAX_SCENE_BYTES} bytes"
+            ));
+        }
+        let doc: Document = serde_json::from_str(doc_json)
+            .map_err(|error| format!("invalid document JSON: {error}"))?;
+        doc.validate().map_err(|error| error.to_string())?;
+        self.session = EditorSession::from_document(doc, is_clean);
+        self.gesture = GestureState::Idle;
+        self.inspector_preview = None;
+        self.pending_journal.clear();
+        self.last_mutation_outcome = None;
+        self.last_paste_signature = None;
+        self.reset_cameras_for_session();
+        Ok(())
+    }
+
+    fn replace_session_from_recovery_json(
+        &mut self,
+        recovery_bundle_json: &str,
+    ) -> Result<(), String> {
+        if recovery_bundle_json.len() > MAX_RECOVERY_BUNDLE_BYTES {
+            return Err(format!(
+                "recovery bundle exceeds the maximum size of {MAX_RECOVERY_BUNDLE_BYTES} bytes"
+            ));
+        }
+        let bundle: RecoveryBundleInput = serde_json::from_str(recovery_bundle_json)
+            .map_err(|error| format!("invalid recovery bundle: {error}"))?;
+        let records =
+            parse_recovery_journal(&bundle.journal_text).map_err(|error| error.to_string())?;
+        let session = EditorSession::from_recovery(bundle.snapshot, &records)
+            .map_err(|error| error.to_string())?;
+        self.session = session;
+        self.gesture = GestureState::Idle;
+        self.inspector_preview = None;
+        self.pending_journal.clear();
+        self.last_mutation_outcome = None;
+        self.last_paste_signature = None;
+        self.reset_cameras_for_session();
+        Ok(())
+    }
+
     /// Returns the saved camera state for `page_id` if present.
     pub fn saved_page_camera(&self, page_id: NodeId) -> Option<CameraState> {
         if page_id == self.camera_page_id {
@@ -2746,5 +2868,130 @@ fn set_node_local_origin(doc: &mut Document, node_id: NodeId, x: f64, y: f64) {
             g.y = y;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn committed_mutation_survives_render_failure_and_retry_does_not_repeat_edit() {
+        let mut engine = VektaWasmEngine::new();
+        let page_id = engine.session.active_page();
+        let mutation = engine
+            .session
+            .apply_transaction(Transaction::new(
+                engine.session.revision(),
+                "Create Rectangle",
+                vec![EditorCommand::CreateRectangle {
+                    id: NodeId::new(),
+                    page_id,
+                    name: None,
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                }],
+            ))
+            .unwrap();
+
+        engine.finalize_committed_mutation_with(mutation, |_| {
+            Err("injected render failure".to_string())
+        });
+        assert_eq!(engine.session.revision(), 1);
+        assert_eq!(engine.session.undo_depth(), 1);
+        assert_eq!(engine.pending_journal_count(), 1);
+
+        engine.render().unwrap();
+        assert_eq!(engine.session.revision(), 1);
+        assert_eq!(engine.session.undo_depth(), 1);
+        assert_eq!(engine.pending_journal_count(), 1);
+
+        let outcome: serde_json::Value =
+            serde_json::from_str(&engine.take_mutation_outcome_json().unwrap().unwrap()).unwrap();
+        assert_eq!(outcome["view"]["revision"], 1);
+        assert_eq!(outcome["recovery_record"]["resulting_revision"], 1);
+        assert_eq!(outcome["render_error"], "injected render failure");
+
+        engine.undo().unwrap();
+        assert_eq!(engine.session.revision(), 2);
+        assert_eq!(engine.session.undo_depth(), 0);
+        assert_eq!(engine.pending_journal_count(), 2);
+    }
+
+    #[test]
+    fn invalid_document_load_preserves_the_active_document() {
+        let mut engine = VektaWasmEngine::new();
+        let original = Document::new_default("Active");
+        let original_json = serde_json::to_string(&original).unwrap();
+        engine
+            .replace_session_from_document_json(&original_json, true)
+            .unwrap();
+
+        let active_document = serde_json::to_string(engine.session.document()).unwrap();
+        let mut invalid = original;
+        let page_id = invalid.pages[0];
+        let Some(Node::Page(page)) = invalid.nodes.get_mut(&page_id) else {
+            unreachable!();
+        };
+        page.children.push(NodeId::new());
+
+        assert!(
+            engine
+                .replace_session_from_document_json(
+                    &serde_json::to_string(&invalid).unwrap(),
+                    true,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_string(engine.session.document()).unwrap(),
+            active_document
+        );
+    }
+
+    #[test]
+    fn invalid_recovery_history_preserves_the_active_document() {
+        let mut engine = VektaWasmEngine::new();
+        let original = Document::new_default("Active");
+        engine
+            .replace_session_from_document_json(&serde_json::to_string(&original).unwrap(), true)
+            .unwrap();
+        let active_document = serde_json::to_string(engine.session.document()).unwrap();
+
+        let mut session = EditorSession::new_untitled();
+        let page_id = session.active_page();
+        session
+            .apply_transaction(Transaction::new(
+                session.revision(),
+                "Create Rectangle",
+                vec![EditorCommand::CreateRectangle {
+                    id: NodeId::new(),
+                    page_id,
+                    name: None,
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                }],
+            ))
+            .unwrap();
+        let mut snapshot_json =
+            serde_json::to_value(session.to_recovery_snapshot(None, None)).unwrap();
+        snapshot_json["undo_stack"][0]["inverse"] = serde_json::json!([]);
+        let bundle = serde_json::json!({
+            "snapshot": snapshot_json,
+            "journal_text": ""
+        })
+        .to_string();
+
+        assert!(engine.replace_session_from_recovery_json(&bundle).is_err());
+        assert_eq!(
+            serde_json::to_string(engine.session.document()).unwrap(),
+            active_document
+        );
     }
 }

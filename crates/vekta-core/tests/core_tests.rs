@@ -3,10 +3,11 @@ use std::io::Cursor;
 
 use vekta_core::math::{NodePose, resize_with_fixed_anchor, world_delta_to_local};
 use vekta_core::{
-    COMMAND_SCHEMA_VERSION, CoreError, Document, EditorCommand, EditorSession, Node, NodeId,
-    RecoveryRecord, RecoveryRecordKind, RgbaColor, Transaction, TransactionId,
-    VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage, parse_recovery_journal, read_vekta_archive,
-    sha256_hex, write_vekta_archive,
+    COMMAND_SCHEMA_VERSION, CoreError, Document, EditorCommand, EditorSession, FrameNode,
+    MAX_HIERARCHY_DEPTH, Node, NodeId, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot,
+    RgbaColor, Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage,
+    parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
+    write_vekta_archive_json,
 };
 
 #[test]
@@ -94,6 +95,18 @@ fn rectangle_create_move_fill_undo_redo_cycle() {
         }
         other => panic!("expected rect, got {other:?}"),
     }
+}
+
+#[test]
+fn checked_in_sample_project_is_a_valid_v2_archive() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../samples/getting-started.vekta"
+    ));
+    let package = read_vekta_archive(Cursor::new(bytes)).expect("sample archive should load");
+    assert_eq!(package.manifest.format_version, VEKTA_FORMAT_VERSION);
+    assert_eq!(package.document.title, "First Steps - Dashboard");
+    assert!(package.document.nodes.len() >= 30);
 }
 
 #[test]
@@ -420,6 +433,114 @@ fn archive_reader_rejects_oversized_manifest() {
 }
 
 #[test]
+fn document_validation_rejects_dangling_ownership_and_non_finite_geometry() {
+    let mut dangling = Document::new_default("Dangling");
+    let page_id = dangling.pages[0];
+    let missing_id = NodeId::new();
+    let Some(Node::Page(page)) = dangling.nodes.get_mut(&page_id) else {
+        unreachable!();
+    };
+    page.children.push(missing_id);
+    assert!(matches!(
+        dangling.validate(),
+        Err(CoreError::InvalidDocument(_))
+    ));
+
+    let mut non_finite = Document::new_default("Non-finite");
+    let page_id = non_finite.pages[0];
+    let Some(Node::Page(page)) = non_finite.nodes.get_mut(&page_id) else {
+        unreachable!();
+    };
+    page.width = f64::INFINITY;
+    assert!(matches!(
+        non_finite.validate(),
+        Err(CoreError::InvalidGeometry { .. })
+    ));
+}
+
+#[test]
+fn document_validation_rejects_orphan_cycles_and_excessive_depth() {
+    let mut cyclic = Document::new_default("Cyclic");
+    let frame_id = NodeId::new();
+    cyclic.nodes.insert(
+        frame_id,
+        Node::Frame(FrameNode {
+            id: frame_id,
+            name: "Orphan cycle".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            fill: None,
+            clip_content: true,
+            visible: true,
+            locked: false,
+            children: vec![frame_id],
+        }),
+    );
+    assert!(matches!(
+        cyclic.validate(),
+        Err(CoreError::InvalidDocument(message)) if message.contains("cycle")
+    ));
+
+    let mut deep = Document::new_default("Deep");
+    let mut parent_id = deep.pages[0];
+    for _ in 0..=MAX_HIERARCHY_DEPTH {
+        let frame_id = NodeId::new();
+        deep.nodes.insert(
+            frame_id,
+            Node::Frame(FrameNode {
+                id: frame_id,
+                name: "Nested".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                rotation_deg: 0.0,
+                fill: None,
+                clip_content: true,
+                visible: true,
+                locked: false,
+                children: Vec::new(),
+            }),
+        );
+        deep.nodes
+            .get_mut(&parent_id)
+            .and_then(Node::children_mut)
+            .unwrap()
+            .push(frame_id);
+        parent_id = frame_id;
+    }
+    assert!(matches!(
+        deep.validate(),
+        Err(CoreError::InvalidDocument(message)) if message.contains("maximum depth")
+    ));
+}
+
+#[test]
+fn archive_reader_rejects_manifest_scene_metadata_mismatch() {
+    let package = VektaPackage::from_document(
+        Document::new_default("Metadata"),
+        "test",
+        1,
+        2,
+        BTreeMap::new(),
+    );
+    let mut manifest = serde_json::to_value(&package.manifest).unwrap();
+    manifest["saved_revision"] = serde_json::json!(package.manifest.saved_revision + 1);
+    let scene = serde_json::to_value(&package.document).unwrap();
+    let mut archive = Cursor::new(Vec::new());
+    write_vekta_archive_json(&mut archive, &manifest, &scene, &BTreeMap::new()).unwrap();
+    archive.set_position(0);
+
+    assert!(matches!(
+        read_vekta_archive(archive),
+        Err(CoreError::InvalidArchive(message)) if message.contains("saved_revision")
+    ));
+}
+
+#[test]
 fn recovery_replay_rejects_inconsistent_resulting_revision() {
     let mut live = EditorSession::new_untitled();
     let snap = live.to_recovery_snapshot(None, None);
@@ -445,6 +566,121 @@ fn recovery_replay_rejects_inconsistent_resulting_revision() {
     let err = EditorSession::from_recovery(snap, &[m1.recovery_record])
         .expect_err("inconsistent resulting_revision must fail");
     assert!(matches!(err, CoreError::RecoveryError(_)));
+}
+
+#[test]
+fn recovery_replay_rejects_gapped_and_cross_document_journals() {
+    let session = EditorSession::new_untitled();
+    let snapshot = session.to_recovery_snapshot(None, None);
+    let document_id = session.document().id;
+    let first = RecoveryRecord {
+        document_id,
+        transaction_id: TransactionId::new(),
+        base_revision: 0,
+        resulting_revision: 1,
+        action: RecoveryRecordKind::Undo,
+    };
+    let after_gap = RecoveryRecord {
+        document_id,
+        transaction_id: TransactionId::new(),
+        base_revision: 2,
+        resulting_revision: 3,
+        action: RecoveryRecordKind::Redo,
+    };
+    assert!(matches!(
+        EditorSession::from_recovery(snapshot.clone(), std::slice::from_ref(&first)),
+        Err(CoreError::NothingToUndo)
+    ));
+    assert!(matches!(
+        EditorSession::from_recovery(snapshot.clone(), &[first, after_gap]),
+        Err(CoreError::RecoveryError(_))
+    ));
+
+    let wrong_document = RecoveryRecord {
+        document_id: Document::new_default("Other").id,
+        transaction_id: TransactionId::new(),
+        base_revision: 0,
+        resulting_revision: 1,
+        action: RecoveryRecordKind::Undo,
+    };
+    assert!(matches!(
+        EditorSession::from_recovery(snapshot, &[wrong_document]),
+        Err(CoreError::RecoveryError(_))
+    ));
+}
+
+#[test]
+fn recovery_snapshot_replays_deleted_and_reparented_history_before_activation() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let frame_id = NodeId::new();
+    let rect_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Frame",
+            vec![EditorCommand::CreateFrame {
+                id: frame_id,
+                parent_id: page_id,
+                name: None,
+                x: 100.0,
+                y: 100.0,
+                width: 300.0,
+                height: 300.0,
+                rotation_deg: 0.0,
+                fill: None,
+                clip_content: true,
+            }],
+        ))
+        .unwrap();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create Rectangle",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 150.0,
+                y: 150.0,
+                width: 50.0,
+                height: 50.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Reparent Rectangle",
+            vec![EditorCommand::ReparentNodes {
+                node_ids: vec![rect_id],
+                new_parent_id: frame_id,
+                index: None,
+            }],
+        ))
+        .unwrap();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Delete Rectangle",
+            vec![EditorCommand::DeleteNodes {
+                node_ids: vec![rect_id],
+            }],
+        ))
+        .unwrap();
+
+    let snapshot = session.to_recovery_snapshot(None, None);
+    let restored = EditorSession::from_recovery(snapshot.clone(), &[]).unwrap();
+    assert_eq!(restored.document(), session.document());
+
+    let mut invalid_json = serde_json::to_value(snapshot).unwrap();
+    invalid_json["undo_stack"][3]["inverse"] = serde_json::json!([]);
+    let invalid_snapshot: RecoverySnapshot = serde_json::from_value(invalid_json).unwrap();
+    assert!(matches!(
+        EditorSession::from_recovery(invalid_snapshot, &[]),
+        Err(CoreError::RecoveryError(_))
+    ));
 }
 
 #[test]

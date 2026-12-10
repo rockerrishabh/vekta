@@ -5,6 +5,20 @@ All notable changes to Vekta will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.5] - 2026-12-10
+
+### Stabilization & open-source readiness (M02.5)
+
+- **Document & recovery validation**: Shared Rust validator now runs at archive activation, v1 migration, WASM document replacement, native recovery writes, and recovery-session activation — rejecting invalid IDs/references, duplicate page/guide IDs, cycles, non-finite geometry, oversized scenes (100,000 nodes / 256 hierarchy levels), corrupted undo/redo inverses, and gapped recovery journals. Invalid native recovery is quarantined instead of bricking startup.
+- **Mutation outcomes survive render failures**: Committed edits record their revision, transaction summary, and journal entry before repaint; a paint failure no longer loses the edit, and Undo remains available after retrying the paint.
+- **Recovery generation fencing & save conflicts**: Each editor activation gets a fresh generation token; stale delayed journal/compaction responses from a previous activation (even for the same document ID or path) are fenced out. External modifications to a saved file now produce an explicit conflict decision (overwrite approved version / reload / save copy) instead of silent overwrite, and durable-save fault injection proves a failed persist leaves the saved file and pending recovery untouched.
+- **Renderer recovery**: WebGPU device loss triggers one bounded reattachment attempt, then falls back to the CPU canvas renderer with document, selection, camera, and undo history intact. Interrupted canvas/panel gestures (pointer capture loss, cancel, window blur) never commit.
+- **Native layer dragging**: Fixed the WebView2 gap-drop case where releasing between layer rows delivered no `drop` event; releases now resolve to the nearest row with the same before/inside/after hint.
+- **Shared commands & accessibility**: Menus, shortcuts, and the canvas context menu dispatch through one action handler with full keyboard ownership rules; the Layers tree gained search, Arrow/F2/Ctrl+Arrow keyboard workflows, and focus-visible lock/visibility controls.
+- **Performance baselines**: New reproducible harness (`cargo run --release -p vekta-wasm --example perf_baseline`) with recorded results in `docs/testing/performance-baselines.md`.
+- **Release integrity**: The Windows release workflow now attaches an SPDX SBOM and signed GitHub artifact-attestation bundles (SBOM + SLSA provenance) alongside SHA-256 checksums, verifies them in-workflow, and labels the installer as unsigned (no Authenticode certificate) in the release notes. See `docs/testing/release-integrity.md`.
+- **Community setup**: Added `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub issue/PR templates, a published roadmap (`docs/ROADMAP.md`), a downloadable sample project (`samples/getting-started.vekta`), and a libFuzzer target for the document parsers.
+
 ## [0.2.0-alpha.4] - 2026-12-08
 
 ### Fixes & Improvements

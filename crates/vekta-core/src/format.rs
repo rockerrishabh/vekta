@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, Write};
 
 use schemars::JsonSchema;
@@ -8,7 +8,7 @@ use zip::ZipArchive;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::command::{InverseAction, Transaction};
+use crate::command::{COMMAND_SCHEMA_VERSION, InverseAction, Transaction};
 use crate::error::CoreError;
 use crate::model::{CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, NodeId, TransactionId};
 
@@ -25,6 +25,14 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const MAX_SCENE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_TOTAL_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_RECOVERY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RECOVERY_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RECOVERY_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_RECOVERY_RECORDS: usize = 100_000;
+pub const MAX_RECOVERY_HISTORY_ENTRIES: usize = 100_000;
+pub const MAX_RECOVERY_COMMANDS_PER_TRANSACTION: usize = 100_000;
+pub const MAX_RECOVERY_COMMANDS_TOTAL: usize = 1_000_000;
+pub const MAX_RECOVERY_INVERSE_ACTIONS: usize = 100_000;
 
 /// Metadata stored in `manifest.json` inside a `.vekta` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -147,6 +155,8 @@ pub fn write_vekta_archive<W: Write + Seek>(
     writer: W,
     pkg: &VektaPackage,
 ) -> Result<(), CoreError> {
+    pkg.document.validate()?;
+    validate_manifest_document(&pkg.manifest, &pkg.document)?;
     let mut zip = ZipWriter::new(writer);
     let json_opts =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -280,9 +290,20 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
     };
 
     let document = migrate_scene_value(manifest.format_version, raw_scene)?;
+    validate_manifest_document(&manifest, &document)?;
 
     let mut assets = BTreeMap::new();
-    for digest in manifest.assets.keys() {
+    for (digest, entry) in &manifest.assets {
+        if digest != &entry.sha256 || !is_lowercase_sha256(digest) {
+            return Err(CoreError::InvalidArchive(format!(
+                "asset manifest key '{digest}' does not match a lowercase SHA-256 digest"
+            )));
+        }
+        if entry.mime_type.trim().is_empty() {
+            return Err(CoreError::InvalidArchive(format!(
+                "asset '{digest}' has an empty MIME type"
+            )));
+        }
         let entry_path = format!("{ASSETS_ENTRY_PREFIX}{digest}");
         let file = archive.by_name(&entry_path).map_err(|_| {
             CoreError::InvalidArchive(format!("missing embedded asset {entry_path}"))
@@ -294,6 +315,11 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
             return Err(CoreError::AssetIntegrityMismatch {
                 sha256: digest.clone(),
             });
+        }
+        if bytes.len() as u64 != entry.byte_len {
+            return Err(CoreError::InvalidArchive(format!(
+                "asset '{digest}' length does not match its manifest entry"
+            )));
         }
         assets.insert(digest.clone(), bytes);
     }
@@ -325,6 +351,7 @@ pub fn migrate_scene_value(
                 ));
             }
             doc.schema_version = CURRENT_DOCUMENT_SCHEMA_VERSION;
+            doc.validate()?;
             Ok(doc)
         }
         2 => {
@@ -340,6 +367,7 @@ pub fn migrate_scene_value(
                     "v2 scene contains no pages".to_string(),
                 ));
             }
+            doc.validate()?;
             Ok(doc)
         }
         v if v > VEKTA_FORMAT_VERSION => Err(CoreError::UnsupportedNewerFormat {
@@ -351,6 +379,161 @@ pub fn migrate_scene_value(
             min_supported: MIN_SUPPORTED_VEKTA_FORMAT_VERSION,
         }),
     }
+}
+
+fn validate_manifest_document(
+    manifest: &VektaManifest,
+    document: &Document,
+) -> Result<(), CoreError> {
+    if manifest.document_id != document.id {
+        return Err(CoreError::InvalidArchive(
+            "manifest document_id does not match scene document id".to_string(),
+        ));
+    }
+    if manifest.title != document.title {
+        return Err(CoreError::InvalidArchive(
+            "manifest title does not match scene title".to_string(),
+        ));
+    }
+    if manifest.saved_revision != document.revision {
+        return Err(CoreError::InvalidArchive(
+            "manifest saved_revision does not match scene revision".to_string(),
+        ));
+    }
+    if manifest.created_at_unix_ms > manifest.updated_at_unix_ms {
+        return Err(CoreError::InvalidArchive(
+            "manifest created_at is later than updated_at".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Validates recovery record metadata, duplicate identities, and revision chains.
+/// Exact duplicate records are idempotent; conflicting duplicates are rejected.
+pub fn validate_recovery_records(
+    records: &[RecoveryRecord],
+    document_id: DocumentId,
+    snapshot_revision: u64,
+) -> Result<Vec<RecoveryRecord>, CoreError> {
+    if records.len() > MAX_RECOVERY_RECORDS {
+        return Err(CoreError::RecoveryError(format!(
+            "recovery journal exceeds the maximum of {MAX_RECOVERY_RECORDS} records"
+        )));
+    }
+
+    let mut by_id = HashMap::with_capacity(records.len());
+    let mut total_commands = 0usize;
+    for record in records {
+        if record.document_id.0.is_nil() {
+            return Err(CoreError::RecoveryError(
+                "recovery record document id must not be nil".to_string(),
+            ));
+        }
+        if record.document_id != document_id {
+            return Err(CoreError::RecoveryError(format!(
+                "recovery record belongs to document {}, expected {document_id}",
+                record.document_id
+            )));
+        }
+        if record.transaction_id.0.is_nil() {
+            return Err(CoreError::RecoveryError(
+                "recovery record transaction id must not be nil".to_string(),
+            ));
+        }
+        if record.base_revision.checked_add(1) != Some(record.resulting_revision) {
+            return Err(CoreError::RecoveryError(format!(
+                "invalid recovery revision transition {}→{}",
+                record.base_revision, record.resulting_revision
+            )));
+        }
+        if let RecoveryRecordKind::ApplyTransaction { transaction } = &record.action {
+            if transaction.transaction_id != record.transaction_id {
+                return Err(CoreError::RecoveryError(
+                    "recovery transaction id does not match its record".to_string(),
+                ));
+            }
+            if transaction.base_revision != record.base_revision {
+                return Err(CoreError::RecoveryError(
+                    "recovery transaction base revision does not match its record".to_string(),
+                ));
+            }
+            if transaction.schema_version != COMMAND_SCHEMA_VERSION {
+                return Err(CoreError::UnsupportedCommandSchema {
+                    found: transaction.schema_version,
+                    supported: COMMAND_SCHEMA_VERSION,
+                });
+            }
+            if transaction.commands.is_empty()
+                || transaction.commands.len() > MAX_RECOVERY_COMMANDS_PER_TRANSACTION
+            {
+                return Err(CoreError::RecoveryError(format!(
+                    "recovery transaction command count must be between 1 and {MAX_RECOVERY_COMMANDS_PER_TRANSACTION}"
+                )));
+            }
+            total_commands = total_commands.saturating_add(transaction.commands.len());
+            if total_commands > MAX_RECOVERY_COMMANDS_TOTAL {
+                return Err(CoreError::RecoveryError(format!(
+                    "recovery journal exceeds the maximum of {MAX_RECOVERY_COMMANDS_TOTAL} commands"
+                )));
+            }
+        }
+        if let Some(previous) = by_id.insert(record.transaction_id, record.clone())
+            && previous != *record
+        {
+            return Err(CoreError::RecoveryError(format!(
+                "conflicting recovery records share transaction id {}",
+                record.transaction_id
+            )));
+        }
+    }
+
+    let mut normalized: Vec<RecoveryRecord> = by_id.into_values().collect();
+    normalized.sort_by_key(|record| (record.base_revision, record.resulting_revision));
+    let covered: Vec<&RecoveryRecord> = normalized
+        .iter()
+        .filter(|record| record.resulting_revision <= snapshot_revision)
+        .collect();
+    let pending: Vec<&RecoveryRecord> = normalized
+        .iter()
+        .filter(|record| record.resulting_revision > snapshot_revision)
+        .collect();
+    for window in covered.windows(2) {
+        if window[0].resulting_revision != window[1].base_revision {
+            return Err(CoreError::RecoveryError(
+                "recovery journal has a gap or overlap in records covered by the snapshot"
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(first) = pending.first()
+        && first.base_revision != snapshot_revision
+    {
+        return Err(CoreError::RecoveryError(format!(
+            "recovery journal does not continue from snapshot revision {snapshot_revision}"
+        )));
+    }
+    if let (Some(last_covered), Some(_)) = (covered.last(), pending.first())
+        && last_covered.resulting_revision != snapshot_revision
+    {
+        return Err(CoreError::RecoveryError(format!(
+            "recovery journal has a gap before snapshot revision {snapshot_revision}"
+        )));
+    }
+    for window in pending.windows(2) {
+        if window[0].resulting_revision != window[1].base_revision {
+            return Err(CoreError::RecoveryError(
+                "recovery journal has a gap or overlap after the snapshot".to_string(),
+            ));
+        }
+    }
+    Ok(normalized)
 }
 
 /// History entry serialized in recovery snapshots so undo/redo survives crash recovery.
@@ -408,11 +591,20 @@ pub struct ParsedRecoveryJournal {
 pub fn parse_recovery_journal_bytes_checked(
     bytes: &[u8],
 ) -> Result<ParsedRecoveryJournal, CoreError> {
-    let raw_lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
-    let mut records = Vec::with_capacity(raw_lines.len());
-    let mut truncated_tail = false;
+    if bytes.len() > MAX_RECOVERY_JOURNAL_BYTES {
+        return Err(CoreError::RecoveryError(format!(
+            "recovery journal exceeds the maximum size of {MAX_RECOVERY_JOURNAL_BYTES} bytes"
+        )));
+    }
 
-    for (idx, line) in raw_lines.iter().enumerate() {
+    let mut raw_lines = bytes.split(|&b| b == b'\n').peekable();
+    let mut records = Vec::new();
+    let mut truncated_tail = false;
+    let mut line_number = 0usize;
+
+    while let Some(line) = raw_lines.next() {
+        line_number += 1;
+        let is_last_line = raw_lines.peek().is_none();
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
@@ -421,10 +613,21 @@ pub fn parse_recovery_journal_bytes_checked(
             .map_err(|e| format!("invalid UTF-8: {e}"))
             .and_then(|s| serde_json::from_str::<RecoveryRecord>(s).map_err(|e| e.to_string()));
         match parsed {
-            Ok(rec) => records.push(rec),
+            Ok(rec) => {
+                validate_recovery_records(
+                    std::slice::from_ref(&rec),
+                    rec.document_id,
+                    rec.base_revision,
+                )?;
+                records.push(rec);
+                if records.len() > MAX_RECOVERY_RECORDS {
+                    return Err(CoreError::RecoveryError(format!(
+                        "recovery journal exceeds the maximum of {MAX_RECOVERY_RECORDS} records"
+                    )));
+                }
+            }
             Err(err) => {
-                let is_unterminated_last_line = idx + 1 == raw_lines.len();
-                if is_unterminated_last_line {
+                if is_last_line {
                     // Ignore an incomplete final record (including partial UTF-8) left by an
                     // interrupted write without a trailing newline.
                     truncated_tail = true;
@@ -432,7 +635,7 @@ pub fn parse_recovery_journal_bytes_checked(
                 }
                 return Err(CoreError::RecoveryError(format!(
                     "corrupt recovery record at line {}: {err}",
-                    idx + 1
+                    line_number
                 )));
             }
         }

@@ -7,8 +7,170 @@ use crate::command::{
     Transaction, TransactionSummary, apply_inverse_actions, apply_transaction_atomic,
 };
 use crate::error::CoreError;
-use crate::format::{HistoryEntry, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot};
+use crate::format::{
+    HistoryEntry, MAX_RECOVERY_COMMANDS_PER_TRANSACTION, MAX_RECOVERY_COMMANDS_TOTAL,
+    MAX_RECOVERY_HISTORY_ENTRIES, MAX_RECOVERY_INVERSE_ACTIONS, RecoveryRecord, RecoveryRecordKind,
+    RecoverySnapshot, validate_recovery_records,
+};
 use crate::model::{Document, DocumentId, Guide, Node, NodeId, PageNode, RgbaColor, TransactionId};
+
+const MAX_RECOVERY_REPLAY_WORK: usize = 20_000_000;
+
+impl RecoverySnapshot {
+    /// Validates snapshot metadata and proves its undo/redo entries apply to their historical states.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.document_id != self.document.id {
+            return Err(CoreError::RecoveryError(
+                "recovery snapshot document_id does not match its document".to_string(),
+            ));
+        }
+        self.document.validate()?;
+        if let Some(active_page) = self.active_page
+            && !matches!(self.document.nodes.get(&active_page), Some(Node::Page(_)))
+        {
+            return Err(CoreError::RecoveryError(format!(
+                "recovery snapshot active_page references missing or non-page node {active_page}"
+            )));
+        }
+        if self
+            .file_path
+            .as_ref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err(CoreError::RecoveryError(
+                "recovery snapshot file_path must not be empty".to_string(),
+            ));
+        }
+
+        let total_entries = self.undo_stack.len().saturating_add(self.redo_stack.len());
+        if total_entries > MAX_RECOVERY_HISTORY_ENTRIES {
+            return Err(CoreError::RecoveryError(format!(
+                "recovery history exceeds the maximum of {MAX_RECOVERY_HISTORY_ENTRIES} entries"
+            )));
+        }
+        if self
+            .saved_undo_depth
+            .is_some_and(|depth| depth > total_entries)
+        {
+            return Err(CoreError::RecoveryError(
+                "recovery snapshot saved_undo_depth exceeds its history length".to_string(),
+            ));
+        }
+        let replay_work = self
+            .document
+            .nodes
+            .len()
+            .max(1)
+            .saturating_mul(total_entries.saturating_mul(2));
+        if replay_work > MAX_RECOVERY_REPLAY_WORK {
+            return Err(CoreError::RecoveryError(format!(
+                "recovery history exceeds the bounded replay work limit of {MAX_RECOVERY_REPLAY_WORK}"
+            )));
+        }
+        let revision_steps = total_entries.saturating_mul(2);
+        if self
+            .document
+            .revision
+            .checked_add(revision_steps as u64)
+            .is_none()
+        {
+            return Err(CoreError::RecoveryError(
+                "recovery history revision range overflows".to_string(),
+            ));
+        }
+
+        let mut transaction_ids = HashSet::with_capacity(total_entries);
+        let mut total_commands = 0usize;
+        for entry in self.undo_stack.iter().chain(&self.redo_stack) {
+            if entry.label != entry.forward.label {
+                return Err(CoreError::RecoveryError(
+                    "recovery history label does not match its forward transaction".to_string(),
+                ));
+            }
+            if entry.forward.transaction_id.0.is_nil()
+                || !transaction_ids.insert(entry.forward.transaction_id)
+            {
+                return Err(CoreError::RecoveryError(
+                    "recovery history contains a nil or duplicate transaction id".to_string(),
+                ));
+            }
+            if entry.forward.commands.is_empty()
+                || entry.forward.commands.len() > MAX_RECOVERY_COMMANDS_PER_TRANSACTION
+            {
+                return Err(CoreError::RecoveryError(format!(
+                    "history transaction command count must be between 1 and {MAX_RECOVERY_COMMANDS_PER_TRANSACTION}"
+                )));
+            }
+            if entry.inverse.len() > MAX_RECOVERY_INVERSE_ACTIONS {
+                return Err(CoreError::RecoveryError(format!(
+                    "history inverse exceeds the maximum of {MAX_RECOVERY_INVERSE_ACTIONS} actions"
+                )));
+            }
+            total_commands = total_commands.saturating_add(entry.forward.commands.len());
+            if total_commands > MAX_RECOVERY_COMMANDS_TOTAL {
+                return Err(CoreError::RecoveryError(format!(
+                    "recovery history exceeds the maximum of {MAX_RECOVERY_COMMANDS_TOTAL} commands"
+                )));
+            }
+        }
+
+        let mut earliest = self.document.clone();
+        for entry in self.undo_stack.iter().rev() {
+            earliest = apply_inverse_actions(&earliest, &entry.inverse)?;
+            earliest.validate()?;
+        }
+
+        let mut replayed = earliest;
+        for entry in &self.undo_stack {
+            let mut forward = entry.forward.clone();
+            forward.base_revision = replayed.revision;
+            let (next, inverse, _) = apply_transaction_atomic(&replayed, &forward)?;
+            if inverse != entry.inverse {
+                return Err(CoreError::RecoveryError(format!(
+                    "undo history inverse does not match transaction '{}'",
+                    entry.label
+                )));
+            }
+            replayed = next;
+        }
+        if !documents_match_ignoring_revision(&replayed, &self.document) {
+            return Err(CoreError::RecoveryError(
+                "undo history does not reconstruct the snapshot document".to_string(),
+            ));
+        }
+
+        let mut future = self.document.clone();
+        for entry in self.redo_stack.iter().rev() {
+            let before = future.clone();
+            let mut forward = entry.forward.clone();
+            forward.base_revision = future.revision;
+            let (next, inverse, _) = apply_transaction_atomic(&future, &forward)?;
+            if inverse != entry.inverse {
+                return Err(CoreError::RecoveryError(format!(
+                    "redo history inverse does not match transaction '{}'",
+                    entry.label
+                )));
+            }
+            let restored = apply_inverse_actions(&next, &entry.inverse)?;
+            if !documents_match_ignoring_revision(&restored, &before) {
+                return Err(CoreError::RecoveryError(format!(
+                    "redo history inverse does not restore the state before '{}'",
+                    entry.label
+                )));
+            }
+            future = next;
+        }
+        Ok(())
+    }
+}
+
+fn documents_match_ignoring_revision(left: &Document, right: &Document) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.revision = 0;
+    right.revision = 0;
+    left == right
+}
 
 /// Compact page metadata exposed to the UI page bar and view state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -157,6 +319,7 @@ impl EditorSession {
         snapshot: RecoverySnapshot,
         records: &[RecoveryRecord],
     ) -> Result<Self, CoreError> {
+        snapshot.validate()?;
         let initial_page = snapshot
             .active_page
             .filter(|id| {
@@ -496,25 +659,16 @@ impl EditorSession {
         })
     }
 
-    /// Replays recovery journal records in revision order, skipping entries already covered
-    /// by the current document revision and deduplicating by `transaction_id`.
+    /// Validates and replays recovery journal records not already covered by the snapshot.
     pub fn replay_recovery_records(
         &mut self,
         records: &[RecoveryRecord],
     ) -> Result<usize, CoreError> {
-        let mut sorted: Vec<&RecoveryRecord> = records
-            .iter()
-            .filter(|r| r.document_id == self.document.id)
-            .collect();
-        sorted.sort_by_key(|r| (r.base_revision, r.resulting_revision));
-
-        let mut seen_txs = HashSet::new();
+        let validated =
+            validate_recovery_records(records, self.document.id, self.document.revision)?;
         let mut replayed = 0usize;
 
-        for record in sorted {
-            if !seen_txs.insert(record.transaction_id) {
-                continue;
-            }
+        for record in &validated {
             if record.resulting_revision <= self.document.revision {
                 continue;
             }
@@ -526,9 +680,7 @@ impl EditorSession {
             }
             match &record.action {
                 RecoveryRecordKind::ApplyTransaction { transaction } => {
-                    let mut tx = transaction.clone();
-                    tx.base_revision = self.document.revision;
-                    self.apply_transaction(tx)?;
+                    self.apply_transaction(transaction.clone())?;
                 }
                 RecoveryRecordKind::Undo => {
                     self.undo()?;

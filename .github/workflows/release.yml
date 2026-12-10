@@ -146,27 +146,30 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout tagged commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Speed up Windows I/O (Exclude paths from Defender)
+      - name: Prepare release evidence directory
         shell: pwsh
-        run: |
-          foreach ($dir in @("D:\a", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA")) {
-            if (-not [string]::IsNullOrWhiteSpace($dir)) {
-              try {
-                Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue
-              } catch {
-                Write-Warning "Skipping Defender exclusion for ${dir}: $_"
-              }
-            }
-          }
+        run: New-Item -ItemType Directory -Force dist-release | Out-Null
+
+      - name: Generate dependency SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist-release/Vekta_${{ github.ref_name }}_SBOM.spdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "26"
 
@@ -200,7 +203,7 @@ jobs:
           "store-path=$storePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Cache pnpm store
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pnpm-setup.outputs.store-path }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -208,12 +211,12 @@ jobs:
             ${{ runner.os }}-pnpm-store-
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/cache
@@ -223,7 +226,7 @@ jobs:
             ${{ runner.os }}-cargo-deps-v2-
 
       - name: Cache pruned Cargo build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: vekta-windows-nsis
           save-if: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -244,7 +247,7 @@ jobs:
           }
 
       - name: Install wasm-pack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: wasm-pack
 
@@ -264,7 +267,7 @@ jobs:
       - name: Build Windows NSIS installer
         run: pnpm tauri build --bundles nsis
 
-      - name: Generate SHA-256 checksums
+      - name: Stage Windows installer
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
@@ -283,8 +286,87 @@ jobs:
           foreach ($file in $installers) {
             Copy-Item $file.FullName "dist-release/$($file.Name)"
           }
+
+      - name: Attest installer SBOM
+        id: attest-sbom
+        uses: actions/attest-sbom@4651f806c01d8637787e274ac3bdf724ef169f34 # v3
+        with:
+          subject-path: dist-release/*.exe
+          sbom-path: dist-release/Vekta_${{ github.ref_name }}_SBOM.spdx.json
+
+      - name: Attest installer build provenance
+        id: attest-provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist-release/*.exe
+
+      - name: Verify installer attestations
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SBOM_BUNDLE: ${{ steps.attest-sbom.outputs.bundle-path }}
+          PROVENANCE_BUNDLE: ${{ steps.attest-provenance.outputs.bundle-path }}
+        run: |
+          $repo = $env:REPOSITORY
+          $tag = $env:TAG
+          $commitSha = gh api "repos/$repo/commits/$tag" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $commitSha -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+            throw "Could not resolve release tag '$tag' to a commit."
+          }
+          foreach ($bundle in @($env:SBOM_BUNDLE, $env:PROVENANCE_BUNDLE)) {
+            if ([string]::IsNullOrWhiteSpace($bundle) -or -not (Test-Path -LiteralPath $bundle -PathType Leaf)) {
+              throw "Attestation action did not produce a bundle at '$bundle'."
+            }
+          }
+          $installers = @(Get-ChildItem -File "dist-release/*.exe")
+          if ($installers.Count -eq 0) {
+            throw "No installer found in dist-release."
+          }
+          foreach ($installer in $installers) {
+            gh attestation verify $installer.FullName --repo $repo --predicate-type https://slsa.dev/provenance/v1 --source-digest $commitSha --bundle $env:PROVENANCE_BUNDLE
+            if ($LASTEXITCODE -ne 0) {
+              throw "Build provenance verification failed for '$($installer.Name)'."
+            }
+            gh attestation verify $installer.FullName --repo $repo --predicate-type https://spdx.dev/Document/v2.3 --bundle $env:SBOM_BUNDLE
+            if ($LASTEXITCODE -ne 0) {
+              throw "SBOM attestation verification failed for '$($installer.Name)'."
+            }
+          }
+
+      - name: Stage attestation bundles
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          SBOM_BUNDLE: ${{ steps.attest-sbom.outputs.bundle-path }}
+          PROVENANCE_BUNDLE: ${{ steps.attest-provenance.outputs.bundle-path }}
+        run: |
+          $tag = $env:TAG
+          if (-not $tag.StartsWith("v", [System.StringComparison]::Ordinal)) {
+            throw "Unexpected release tag '$tag'; expected leading 'v'."
+          }
+          $tagVer = $tag.Substring(1)
+          foreach ($bundle in @($env:SBOM_BUNDLE, $env:PROVENANCE_BUNDLE)) {
+            if ([string]::IsNullOrWhiteSpace($bundle) -or -not (Test-Path -LiteralPath $bundle -PathType Leaf)) {
+              throw "Attestation action did not produce a bundle at '$bundle'."
+            }
+          }
+          Copy-Item -LiteralPath $env:SBOM_BUNDLE -Destination "dist-release/Vekta_${tagVer}_SBOM.attestation.json"
+          Copy-Item -LiteralPath $env:PROVENANCE_BUNDLE -Destination "dist-release/Vekta_${tagVer}_provenance.attestation.json"
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
           Push-Location dist-release
-          $lines = Get-ChildItem *.exe | ForEach-Object {
+          $files = Get-ChildItem -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" }
+          if (-not ($files | Where-Object { $_.Extension -eq ".exe" })) {
+            throw "No installer found in dist-release."
+          }
+          if (-not ($files | Where-Object { $_.Name -like "*_SBOM.spdx.json" })) {
+            throw "No release SBOM found in dist-release."
+          }
+          $lines = $files | ForEach-Object {
             $hash = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           }
@@ -293,7 +375,7 @@ jobs:
           Pop-Location
 
       - name: Upload release candidate artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vekta-windows-${{ github.ref_name }}
           path: dist-release/*
@@ -307,7 +389,7 @@ jobs:
       contents: write
     steps:
       - name: Download release candidate artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: vekta-windows-${{ github.ref_name }}
           path: dist-release
@@ -327,6 +409,33 @@ jobs:
               throw "Release '$tag' is already published; refusing to overwrite existing assets."
             }
             gh release upload $tag @files --repo $repo --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to upload release assets for '$tag'."
+            }
           } else {
             gh release create $tag @files --repo $repo --verify-tag --draft --prerelease --title "Vekta $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create draft release '$tag'."
+            }
+          }
+
+          $releaseJson = gh release view $tag --repo $repo --json body
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to read draft release notes for '$tag'."
+          }
+          $releaseMetadata = ($releaseJson -join "`n") | ConvertFrom-Json
+          $body = [string]$releaseMetadata.body
+          $marker = "<!-- vekta-release-integrity -->"
+          if (-not $body.Contains($marker)) {
+            $integrityNotes = "$marker`n## Windows installer integrity`n`n- **Authenticode signing:** unsigned; this workflow does not use a Windows code-signing certificate. GitHub Sigstore attestations are separate and do not Authenticode-sign the installer.`n- The release assets include ``SHA256SUMS.txt``, an SPDX SBOM, and signed SBOM/provenance attestation bundles.`n- Verification instructions: https://github.com/$repo/blob/$tag/docs/testing/release-integrity.md"
+            $notesPath = Join-Path $env:RUNNER_TEMP "release-integrity-$([guid]::NewGuid().ToString('N')).md"
+            try {
+              Set-Content -LiteralPath $notesPath -Value "$($body.TrimEnd())`n`n$integrityNotes" -Encoding utf8
+              gh release edit $tag --repo $repo --notes-file $notesPath
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to update draft release notes for '$tag'."
+              }
+            } finally {
+              Remove-Item -LiteralPath $notesPath -Force -ErrorAction SilentlyContinue
+            }
           }

@@ -1,0 +1,6 @@
+# cargo-deny configuration.
+# CI runs `cargo deny check advisories`. This file exists so runs use an
+# explicit config instead of falling back to implicit defaults. Lint levels
+# for individual advisory kinds (e.g. yanked) are raised in CI via
+# `--deny yanked`, since cargo-deny 0.22 has no config keys for them.
+[advisories]

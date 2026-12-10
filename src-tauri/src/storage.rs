@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "fault-injection"))]
+use std::cell::Cell;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use vekta_core::{
-    AssetManifestEntry, CoreError, Document, DocumentId, RecoveryRecord, RecoverySnapshot,
+    AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_RECOVERY_JOURNAL_BYTES,
+    MAX_RECOVERY_SNAPSHOT_BYTES, MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot,
     TransactionId, VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive,
-    sha256_hex, write_vekta_archive,
+    sha256_hex, validate_recovery_records, write_vekta_archive,
 };
 
 #[derive(Debug, Error)]
@@ -40,7 +43,7 @@ pub struct LoadedVektaFile {
     pub assets: BTreeMap<String, (String, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedVektaFile {
     pub path: String,
     pub title: String,
@@ -49,9 +52,22 @@ pub struct SavedVektaFile {
     pub updated_at_unix_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FencedSaveResult {
+    Conflict {
+        current_fingerprint: Option<String>,
+    },
+    Saved {
+        saved: SavedVektaFile,
+        fingerprint: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActiveRecoveryMeta {
     document_id: DocumentId,
+    #[serde(default)]
+    generation: String,
     file_path: Option<String>,
     updated_at_unix_ms: u64,
 }
@@ -82,6 +98,23 @@ fn sync_parent_dir(parent: &Path) -> Result<(), StorageError> {
         let _ = parent;
     }
     Ok(())
+}
+
+fn read_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, StorageError> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > max_bytes as u64 {
+        return Err(StorageError::Core(CoreError::RecoveryError(format!(
+            "{label} exceeds the maximum size of {max_bytes} bytes"
+        ))));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(StorageError::Core(CoreError::RecoveryError(format!(
+            "{label} exceeds the maximum size of {max_bytes} bytes"
+        ))));
+    }
+    Ok(bytes)
 }
 
 /// Validates that a user document path uses the `.vekta` extension.
@@ -133,11 +166,86 @@ pub fn save_vekta_file(
 /// Saves a `.vekta` archive with embedded assets to `dest` using atomic temp-file replacement.
 pub fn save_vekta_file_with_assets(
     dest: &Path,
-    mut document: Document,
+    document: Document,
     app_version: &str,
     existing_created_at: Option<u64>,
     assets: BTreeMap<String, (String, Vec<u8>)>,
 ) -> Result<SavedVektaFile, StorageError> {
+    let (temp, saved) =
+        prepare_vekta_archive(dest, document, app_version, existing_created_at, assets)?;
+    persist_vekta_archive(dest, temp, saved)
+}
+
+/// Saves only if the destination still matches the expected version or an explicit approval.
+pub fn save_vekta_file_with_assets_fenced(
+    dest: &Path,
+    document: Document,
+    app_version: &str,
+    existing_created_at: Option<u64>,
+    assets: BTreeMap<String, (String, Vec<u8>)>,
+    expected_fingerprint: Option<&str>,
+    overwrite_approval: Option<Option<&str>>,
+) -> Result<FencedSaveResult, StorageError> {
+    ensure_vekta_extension(dest)?;
+    let observed = fingerprint_file(dest)?;
+    let expected_matches = observed.as_deref() == expected_fingerprint;
+    let approved_matches =
+        overwrite_approval.is_some_and(|approved| approved == observed.as_deref());
+    if !expected_matches && !approved_matches {
+        return Ok(FencedSaveResult::Conflict {
+            current_fingerprint: observed,
+        });
+    }
+
+    let (temp, saved) =
+        prepare_vekta_archive(dest, document, app_version, existing_created_at, assets)?;
+    let current = fingerprint_file(dest)?;
+    if current != observed {
+        return Ok(FencedSaveResult::Conflict {
+            current_fingerprint: current,
+        });
+    }
+    let saved = persist_vekta_archive(dest, temp, saved)?;
+    let fingerprint = fingerprint_file(dest)?.ok_or_else(|| {
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "saved document disappeared before fingerprinting",
+        ))
+    })?;
+    Ok(FencedSaveResult::Saved { saved, fingerprint })
+}
+
+pub fn fingerprint_file(path: &Path) -> Result<Option<String>, StorageError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StorageError::Io(error)),
+    };
+    let max_bytes = usize::try_from(MAX_TOTAL_ARCHIVE_BYTES).unwrap_or(usize::MAX);
+    if file.metadata()?.len() > MAX_TOTAL_ARCHIVE_BYTES {
+        return Err(StorageError::Core(CoreError::RecoveryError(format!(
+            "document exceeds the maximum archive size of {MAX_TOTAL_ARCHIVE_BYTES} bytes"
+        ))));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_TOTAL_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(StorageError::Core(CoreError::RecoveryError(format!(
+            "document exceeds the maximum archive size of {MAX_TOTAL_ARCHIVE_BYTES} bytes"
+        ))));
+    }
+    Ok(Some(sha256_hex(&bytes)))
+}
+
+fn prepare_vekta_archive(
+    dest: &Path,
+    mut document: Document,
+    app_version: &str,
+    existing_created_at: Option<u64>,
+    assets: BTreeMap<String, (String, Vec<u8>)>,
+) -> Result<(NamedTempFile, SavedVektaFile), StorageError> {
     ensure_vekta_extension(dest)?;
     let parent = dest
         .parent()
@@ -161,16 +269,54 @@ pub fn save_vekta_file_with_assets(
     let mut temp = NamedTempFile::new_in(parent)?;
     write_vekta_archive(&mut temp, &pkg)?;
     temp.as_file().sync_all()?;
-    temp.persist(dest).map_err(|e| StorageError::Io(e.error))?;
-    sync_parent_dir(parent)?;
+    Ok((
+        temp,
+        SavedVektaFile {
+            path: dest.to_string_lossy().into_owned(),
+            title: stem_title,
+            saved_revision,
+            created_at_unix_ms: created_at,
+            updated_at_unix_ms: now,
+        },
+    ))
+}
 
-    Ok(SavedVektaFile {
-        path: dest.to_string_lossy().into_owned(),
-        title: stem_title,
-        saved_revision,
-        created_at_unix_ms: created_at,
-        updated_at_unix_ms: now,
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static FORCE_PERSIST_FAILURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with durable archive persist forced to fail, then restores the previous flag.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn with_forced_persist_failure<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    FORCE_PERSIST_FAILURE.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
     })
+}
+
+fn persist_vekta_archive(
+    dest: &Path,
+    temp: NamedTempFile,
+    saved: SavedVektaFile,
+) -> Result<SavedVektaFile, StorageError> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if FORCE_PERSIST_FAILURE.with(Cell::get) {
+        drop(temp);
+        return Err(StorageError::Io(std::io::Error::other(
+            "injected persist failure",
+        )));
+    }
+    temp.persist(dest).map_err(|e| StorageError::Io(e.error))?;
+    if let Some(parent) = dest.parent() {
+        sync_parent_dir(parent)?;
+    }
+    Ok(saved)
 }
 
 /// Reads and validates a `.vekta` archive without modifying the source file.
@@ -233,9 +379,15 @@ impl RecoveryStore {
         self.doc_dir(doc_id).join("snapshot.json")
     }
 
-    fn disk_snapshot(&self, doc_id: DocumentId) -> Option<RecoverySnapshot> {
-        let bytes = fs::read(self.snapshot_path(doc_id)).ok()?;
-        serde_json::from_slice::<RecoverySnapshot>(&bytes).ok()
+    fn disk_snapshot(&self, doc_id: DocumentId) -> Result<Option<RecoverySnapshot>, StorageError> {
+        let path = self.snapshot_path(doc_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = read_bounded(&path, MAX_RECOVERY_SNAPSHOT_BYTES, "recovery snapshot")?;
+        let snapshot: RecoverySnapshot = serde_json::from_slice(&bytes)?;
+        snapshot.validate()?;
+        Ok(Some(snapshot))
     }
 
     fn journal_path(&self, doc_id: DocumentId) -> PathBuf {
@@ -246,14 +398,97 @@ impl RecoveryStore {
         self.root.join("active.json")
     }
 
+    fn read_active_meta(&self) -> Result<Option<ActiveRecoveryMeta>, StorageError> {
+        let path = self.active_meta_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Marks a fresh editor activation as the only session allowed to mutate recovery state.
+    pub fn activate_session(
+        &self,
+        document_id: DocumentId,
+        generation: &str,
+        file_path: Option<String>,
+        reset_recovery: bool,
+    ) -> Result<(), StorageError> {
+        if generation.trim().is_empty() {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "session generation must not be empty".to_string(),
+            )));
+        }
+        fs::create_dir_all(&self.root)?;
+        let doc_lock = self.lock_for_doc(document_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reset_recovery {
+            for path in [
+                self.snapshot_path(document_id),
+                self.journal_path(document_id),
+            ] {
+                if path.exists() {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        let meta = ActiveRecoveryMeta {
+            document_id,
+            generation: generation.to_string(),
+            file_path,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        atomic_write_bytes(&self.active_meta_path(), &serde_json::to_vec_pretty(&meta)?)?;
+        Ok(())
+    }
+
+    /// Checks the active document and generation while the caller holds the native recovery lock.
+    pub fn is_active_generation(
+        &self,
+        document_id: DocumentId,
+        generation: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self
+            .read_active_meta()?
+            .is_some_and(|meta| meta.document_id == document_id && meta.generation == generation))
+    }
+
+    fn require_generation(
+        &self,
+        document_id: DocumentId,
+        generation: &str,
+    ) -> Result<(), StorageError> {
+        if self.is_active_generation(document_id, generation)? {
+            Ok(())
+        } else {
+            Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "stale session generation for document {document_id}; recovery operation was not applied"
+            ))))
+        }
+    }
+
     fn write_snapshot_unlocked(&self, snapshot: &RecoverySnapshot) -> Result<(), StorageError> {
+        snapshot.validate()?;
         let dir = self.doc_dir(snapshot.document_id);
         fs::create_dir_all(&dir)?;
         let snap_bytes = serde_json::to_vec_pretty(snapshot)?;
+        if snap_bytes.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery snapshot exceeds the maximum size of {MAX_RECOVERY_SNAPSHOT_BYTES} bytes"
+            ))));
+        }
         atomic_write_bytes(&self.snapshot_path(snapshot.document_id), &snap_bytes)?;
 
+        let generation = self
+            .read_active_meta()?
+            .filter(|meta| meta.document_id == snapshot.document_id)
+            .map_or_else(|| "legacy".to_string(), |meta| meta.generation);
         let meta = ActiveRecoveryMeta {
             document_id: snapshot.document_id,
+            generation,
             file_path: snapshot.file_path.clone(),
             updated_at_unix_ms: now_unix_ms(),
         };
@@ -263,11 +498,16 @@ impl RecoveryStore {
     }
 
     /// Writes or updates the base recovery snapshot for `snapshot.document_id` and records it active.
-    pub fn write_snapshot(&self, snapshot: &RecoverySnapshot) -> Result<(), StorageError> {
+    pub fn write_snapshot(
+        &self,
+        snapshot: &RecoverySnapshot,
+        generation: &str,
+    ) -> Result<(), StorageError> {
         let doc_lock = self.lock_for_doc(snapshot.document_id);
         let _guard = doc_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.require_generation(snapshot.document_id, generation)?;
         self.write_snapshot_unlocked(snapshot)
     }
 
@@ -276,24 +516,30 @@ impl RecoveryStore {
     pub fn append_records(
         &self,
         doc_id: DocumentId,
+        generation: &str,
         records: &[RecoveryRecord],
     ) -> Result<u64, StorageError> {
         let doc_lock = self.lock_for_doc(doc_id);
         let _guard = doc_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.require_generation(doc_id, generation)?;
 
         let dir = self.doc_dir(doc_id);
         fs::create_dir_all(&dir)?;
 
         let base_rev = self
-            .disk_snapshot(doc_id)
-            .map(|s| s.document.revision)
+            .disk_snapshot(doc_id)?
+            .map(|snapshot| snapshot.document.revision)
             .unwrap_or(0);
 
         let journal_path = self.journal_path(doc_id);
         let parsed = if journal_path.exists() {
-            let existing_bytes = fs::read(&journal_path)?;
+            let existing_bytes = read_bounded(
+                &journal_path,
+                MAX_RECOVERY_JOURNAL_BYTES,
+                "recovery journal",
+            )?;
             parse_recovery_journal_bytes_checked(&existing_bytes)?
         } else {
             vekta_core::ParsedRecoveryJournal {
@@ -301,6 +547,7 @@ impl RecoveryStore {
                 truncated_tail: false,
             }
         };
+        let existing = validate_recovery_records(&parsed.records, doc_id, base_rev)?;
 
         // If a prior crash left an incomplete trailing line or missing newline, sanitize the journal
         // atomically before appending so future writes never turn it into a corrupt middle line.
@@ -313,38 +560,57 @@ impl RecoveryStore {
             atomic_write_bytes(&journal_path, clean_buf.as_bytes())?;
         }
 
-        let mut seen: HashSet<TransactionId> =
-            parsed.records.iter().map(|r| r.transaction_id).collect();
-        let mut all_revisions: Vec<(u64, u64)> = parsed
-            .records
+        let mut records_by_id: HashMap<TransactionId, RecoveryRecord> = existing
             .iter()
-            .map(|r| (r.base_revision, r.resulting_revision))
+            .cloned()
+            .map(|record| (record.transaction_id, record))
             .collect();
-
-        let mut to_append = Vec::new();
         for rec in records {
-            if rec.document_id != doc_id {
-                continue;
-            }
-            if seen.insert(rec.transaction_id) {
-                to_append.push(rec);
-                all_revisions.push((rec.base_revision, rec.resulting_revision));
+            if let Some(previous) = records_by_id.get(&rec.transaction_id) {
+                if previous != rec {
+                    return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                        "conflicting recovery records share transaction id {}",
+                        rec.transaction_id
+                    ))));
+                }
+            } else {
+                if rec.resulting_revision <= base_rev {
+                    return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                        "new recovery record revision {} is already covered by snapshot revision {base_rev}",
+                        rec.resulting_revision
+                    ))));
+                }
+                records_by_id.insert(rec.transaction_id, rec.clone());
             }
         }
+        let all_records: Vec<RecoveryRecord> = records_by_id.into_values().collect();
+        let validated = validate_recovery_records(&all_records, doc_id, base_rev)?;
+        let existing_ids: HashSet<TransactionId> = existing
+            .iter()
+            .map(|record| record.transaction_id)
+            .collect();
+        let to_append: Vec<&RecoveryRecord> = validated
+            .iter()
+            .filter(|record| !existing_ids.contains(&record.transaction_id))
+            .collect();
 
         if !to_append.is_empty() {
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&journal_path)?;
-            for rec in to_append {
+            for rec in &to_append {
                 let line = serde_json::to_string(rec)?;
                 writeln!(file, "{line}")?;
             }
             file.sync_all()?;
         }
 
-        Ok(compute_contiguous_revision(base_rev, &all_revisions))
+        let revisions: Vec<(u64, u64)> = validated
+            .iter()
+            .map(|record| (record.base_revision, record.resulting_revision))
+            .collect();
+        Ok(compute_contiguous_revision(base_rev, &revisions))
     }
 
     fn trim_journal_up_to(&self, doc_id: DocumentId, revision: u64) -> Result<(), StorageError> {
@@ -352,8 +618,15 @@ impl RecoveryStore {
         if !journal_path.exists() {
             return Ok(());
         }
-        let bytes = fs::read(&journal_path)?;
+        let bytes = read_bounded(
+            &journal_path,
+            MAX_RECOVERY_JOURNAL_BYTES,
+            "recovery journal",
+        )?;
         let records = parse_recovery_journal_bytes_checked(&bytes)?.records;
+        if let Some(snapshot) = self.disk_snapshot(doc_id)? {
+            validate_recovery_records(&records, doc_id, snapshot.document.revision)?;
+        }
         let mut retained_lines = String::new();
         for rec in records {
             if rec.resulting_revision > revision {
@@ -374,6 +647,7 @@ impl RecoveryStore {
     /// No-ops if an even newer snapshot is already on disk (`disk_rev > saved_revision`).
     pub fn checkpoint_after_save(
         &self,
+        generation: &str,
         saved_revision: u64,
         new_snapshot: &RecoverySnapshot,
     ) -> Result<bool, StorageError> {
@@ -382,8 +656,9 @@ impl RecoveryStore {
         let _guard = doc_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.require_generation(doc_id, generation)?;
 
-        if let Some(disk_snap) = self.disk_snapshot(doc_id)
+        if let Some(disk_snap) = self.disk_snapshot(doc_id)?
             && disk_snap.document.revision > saved_revision
         {
             return Ok(false);
@@ -401,6 +676,7 @@ impl RecoveryStore {
     /// file-save checkpoint or trims newer journal entries.
     pub fn compact_recovery(
         &self,
+        generation: &str,
         checkpoint_revision: u64,
         new_snapshot: &RecoverySnapshot,
     ) -> Result<bool, StorageError> {
@@ -409,8 +685,9 @@ impl RecoveryStore {
         let _guard = doc_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.require_generation(doc_id, generation)?;
 
-        if let Some(disk_snap) = self.disk_snapshot(doc_id)
+        if let Some(disk_snap) = self.disk_snapshot(doc_id)?
             && disk_snap.document.revision >= checkpoint_revision
         {
             return Ok(false);
@@ -422,11 +699,16 @@ impl RecoveryStore {
     }
 
     /// Retires recovery storage for a document after a clean save/close/discard switch.
-    pub fn retire_document(&self, doc_id: DocumentId) -> Result<(), StorageError> {
+    pub fn retire_document(
+        &self,
+        doc_id: DocumentId,
+        generation: &str,
+    ) -> Result<(), StorageError> {
         let doc_lock = self.lock_for_doc(doc_id);
         let _guard = doc_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.require_generation(doc_id, generation)?;
         let dir = self.doc_dir(doc_id);
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -549,14 +831,26 @@ impl RecoveryStore {
         if !snap_path.exists() {
             return Ok(None);
         }
-        let snapshot: RecoverySnapshot = serde_json::from_slice(&fs::read(&snap_path)?)?;
+        let snapshot_bytes =
+            read_bounded(&snap_path, MAX_RECOVERY_SNAPSHOT_BYTES, "recovery snapshot")?;
+        let snapshot: RecoverySnapshot = serde_json::from_slice(&snapshot_bytes)?;
+        if snapshot.document_id != doc_id {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "recovery snapshot document_id does not match its directory".to_string(),
+            )));
+        }
         let journal_path = self.journal_path(doc_id);
         let parsed = if journal_path.exists() {
-            let journal_bytes = fs::read(&journal_path)?;
+            let journal_bytes = read_bounded(
+                &journal_path,
+                MAX_RECOVERY_JOURNAL_BYTES,
+                "recovery journal",
+            )?;
             parse_recovery_journal_bytes_checked(&journal_bytes)?.records
         } else {
             Vec::new()
         };
+        EditorSession::from_recovery(snapshot.clone(), &parsed).map_err(StorageError::Core)?;
 
         let mut clean_journal_text = String::new();
         for rec in &parsed {
@@ -612,8 +906,9 @@ impl RecoveryStore {
     /// Checks whether an unretired crash recovery session exists on startup, preferring
     /// `active.json` and falling back to scanning `recovery/<doc_id>/snapshot.json` so a
     /// concurrent session cannot hide another recoverable document. Corrupt entries are
-    /// quarantined in place so they remain diagnosable without blocking healthy recovery.
+    /// quarantined in place and reported if no healthy recovery is available.
     pub fn check_pending_recovery(&self) -> Result<Option<PendingRecoveryBundle>, StorageError> {
+        let mut first_corrupt_error = None;
         let active_path = self.active_meta_path();
         if active_path.exists() {
             match fs::read(&active_path)
@@ -624,12 +919,14 @@ impl RecoveryStore {
                 Ok(meta) => match self.load_bundle_for_doc(meta.document_id) {
                     Ok(Some(bundle)) => return Ok(Some(bundle)),
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
+                        first_corrupt_error = Some(error);
                         self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
                         self.quarantine_corrupt_path(&active_path);
                     }
                 },
-                Err(_) => {
+                Err(error) => {
+                    first_corrupt_error = Some(error);
                     self.quarantine_corrupt_path(&active_path);
                 }
             }
@@ -646,7 +943,10 @@ impl RecoveryStore {
                     match self.load_bundle_for_doc(doc_id) {
                         Ok(Some(bundle)) => return Ok(Some(bundle)),
                         Ok(None) => {}
-                        Err(_) => {
+                        Err(error) => {
+                            if first_corrupt_error.is_none() {
+                                first_corrupt_error = Some(error);
+                            }
                             self.quarantine_corrupt_path(&entry.path());
                         }
                     }
@@ -654,7 +954,11 @@ impl RecoveryStore {
             }
         }
 
-        Ok(None)
+        if let Some(error) = first_corrupt_error {
+            Err(error)
+        } else {
+            Ok(None)
+        }
     }
 }
 

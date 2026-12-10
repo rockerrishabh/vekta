@@ -7,6 +7,7 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   AlignVerticalSpaceBetween,
+  ChevronRight,
   Group,
   Lock,
   Trash2,
@@ -50,6 +51,7 @@ interface InspectorPanelProps {
   onDistribute: (axis: string) => void;
   onGroup: () => void;
   onUngroup: () => void;
+  onCollapse: () => void;
 }
 
 function formatNum(value: number): string {
@@ -83,6 +85,7 @@ export function InspectorPanel({
   onDistribute,
   onGroup,
   onUngroup,
+  onCollapse,
 }: InspectorPanelProps) {
   const selectedNode = view.selected_node ?? null;
 
@@ -94,8 +97,17 @@ export function InspectorPanel({
 
   return (
     <aside data-panel="inspector" style={{ width }} className="flex shrink-0 flex-col bg-card">
-      <div className="flex h-8 shrink-0 items-center border-b border-border px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+      <div className="flex h-8 shrink-0 items-center justify-between border-b border-border px-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
         Inspector
+        <button
+          type="button"
+          aria-label="Collapse Inspector panel"
+          title="Collapse Inspector panel"
+          onClick={onCollapse}
+          className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <ChevronRight aria-hidden="true" className="size-3.5" />
+        </button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
