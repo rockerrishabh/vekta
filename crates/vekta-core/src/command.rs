@@ -1236,7 +1236,11 @@ pub(crate) fn apply_transaction_atomic(
         refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
     }
 
-    next.revision += 1;
+    next.validate()?;
+    next.revision = next
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| CoreError::InvalidArchive("revision overflow".into()))?;
     let summary = TransactionSummary {
         transaction_id: tx.transaction_id,
         base_revision: tx.base_revision,
@@ -1289,7 +1293,11 @@ pub(crate) fn apply_inverse_actions(
             }
         }
     }
-    next.revision += 1;
+    next.validate()?;
+    next.revision = next
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| CoreError::InvalidArchive("revision overflow".into()))?;
     Ok(next)
 }
 

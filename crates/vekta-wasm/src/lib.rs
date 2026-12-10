@@ -2188,6 +2188,8 @@ impl VektaWasmEngine {
     pub fn load_document_json(&mut self, doc_json: &str, is_clean: bool) -> Result<(), JsValue> {
         let doc: Document = serde_json::from_str(doc_json)
             .map_err(|e| JsValue::from_str(&format!("invalid document JSON: {e}")))?;
+        doc.validate()
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.session = EditorSession::from_document(doc, is_clean);
         self.gesture = GestureState::Idle;
         self.inspector_preview = None;

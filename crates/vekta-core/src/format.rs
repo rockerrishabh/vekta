@@ -147,6 +147,7 @@ pub fn write_vekta_archive<W: Write + Seek>(
     writer: W,
     pkg: &VektaPackage,
 ) -> Result<(), CoreError> {
+    pkg.document.validate()?;
     let mut zip = ZipWriter::new(writer);
     let json_opts =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -281,6 +282,11 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
 
     let document = migrate_scene_value(manifest.format_version, raw_scene)?;
 
+    if document.id != manifest.document_id || document.revision != manifest.saved_revision {
+        return Err(CoreError::InvalidArchive(
+            "manifest and scene identity or revision differ".into(),
+        ));
+    }
     let mut assets = BTreeMap::new();
     for digest in manifest.assets.keys() {
         let entry_path = format!("{ASSETS_ENTRY_PREFIX}{digest}");
@@ -325,6 +331,7 @@ pub fn migrate_scene_value(
                 ));
             }
             doc.schema_version = CURRENT_DOCUMENT_SCHEMA_VERSION;
+            doc.validate()?;
             Ok(doc)
         }
         2 => {
@@ -340,6 +347,7 @@ pub fn migrate_scene_value(
                     "v2 scene contains no pages".to_string(),
                 ));
             }
+            doc.validate()?;
             Ok(doc)
         }
         v if v > VEKTA_FORMAT_VERSION => Err(CoreError::UnsupportedNewerFormat {

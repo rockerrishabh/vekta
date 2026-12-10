@@ -6,6 +6,7 @@ pub mod math;
 pub mod model;
 pub mod ops;
 pub mod session;
+pub mod validation;
 
 pub use clipboard::{
     CLIPBOARD_FORMAT, ClipboardItem, DUPLICATE_OFFSET_PAGE_UNITS, VektaClipboardPayload,

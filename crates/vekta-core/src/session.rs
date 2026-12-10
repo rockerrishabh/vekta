@@ -157,6 +157,7 @@ impl EditorSession {
         snapshot: RecoverySnapshot,
         records: &[RecoveryRecord],
     ) -> Result<Self, CoreError> {
+        snapshot.validate_history()?;
         let initial_page = snapshot
             .active_page
             .filter(|id| {
