@@ -3310,3 +3310,98 @@ fn dedup_selected_roots_large_selection_matches_scan_semantics() {
     assert!(got.contains(&frame_id));
     assert!(!got.contains(&inner[0]) && !got.contains(&inner[2]));
 }
+
+// ---------------------------------------------------------- PR3C authoritative validation
+
+#[test]
+fn guide_collision_transaction_rejected_at_commit_boundary() {
+    let (doc, page_id, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let r = pr3a_apply(
+        &mut session,
+        "colliding-guide",
+        vec![EditorCommand::CreateGuide {
+            id: rect_id,
+            page_id,
+            axis: vekta_core::GuideAxis::Vertical,
+            position: 100.0,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidDocument(_))),
+        "expected authoritative validation rejection, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
+}
+
+#[test]
+fn extreme_refit_producing_non_finite_geometry_rejected_atomically() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let (r1, r2, group_id) = (NodeId::new(), NodeId::new(), NodeId::new());
+    pr3a_apply(
+        &mut session,
+        "setup",
+        vec![
+            EditorCommand::CreateRectangle {
+                id: r1,
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::CreateRectangle {
+                id: r2,
+                page_id,
+                name: None,
+                x: 20.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::CreateGroup {
+                id: group_id,
+                parent_id: page_id,
+                name: None,
+                child_ids: vec![r1, r2],
+            },
+        ],
+    )
+    .unwrap();
+    pr3a_apply(
+        &mut session,
+        "first-extreme",
+        vec![EditorCommand::SetRectGeometry {
+            node_id: r1,
+            x: 1.7e308,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        }],
+    )
+    .unwrap();
+    let before = session.document().clone();
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    let dirty = session.is_dirty();
+    let r = pr3a_apply(
+        &mut session,
+        "second-extreme",
+        vec![EditorCommand::SetRectGeometry {
+            node_id: r2,
+            x: 1.6e308,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "derived non-finite geometry must be rejected, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, rev, depth, dirty);
+}

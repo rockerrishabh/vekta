@@ -112,8 +112,9 @@ impl RecoverySnapshot {
         let mut earliest = self.document.clone();
         for entry in self.undo_stack.iter().rev() {
             earliest.revision = 0;
+            // apply_inverse_actions validates its candidate (PR3C), so no
+            // separate per-step validate pass is needed here.
             earliest = apply_inverse_actions(&earliest, &entry.inverse)?;
-            earliest.validate()?;
         }
 
         let mut replayed = earliest;

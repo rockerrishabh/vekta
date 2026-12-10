@@ -1386,6 +1386,13 @@ pub(crate) fn apply_transaction_atomic(
         refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
     }
 
+    // Layer-2 authoritative boundary (PR3C): the candidate must satisfy
+    // every document invariant before it can commit. PR3A preflight has
+    // already bounded intermediate states during execution; this final
+    // pass is the commit oracle. On error the candidate is discarded
+    // and the caller's document, history, and journal are untouched.
+    next.validate()?;
+
     next.revision = resulting_revision;
     let summary = TransactionSummary {
         transaction_id: tx.transaction_id,
@@ -1444,6 +1451,11 @@ pub(crate) fn apply_inverse_actions(
         }
     }
     next.revision = resulting_revision;
+    // Undo candidates cross the same authoritative boundary as forward
+    // commits: a malformed inverse sequence must not replace the live
+    // document with an invalid one (PR2 history atomicity preserves the
+    // undo entry when this fails).
+    next.validate()?;
     Ok(next)
 }
 
