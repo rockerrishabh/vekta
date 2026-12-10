@@ -128,6 +128,33 @@ on successful GPU attach. Playwright carries the same scenario
 where headless Chromium has no WebGPU (CI), as documented in
 `renderer-resilience.md`.
 
+## Addendum 2 — real-Chrome drags (browse) + deep UIA audit
+
+Driving the same frontend build in the user's real Chrome via the
+`browse` extension (trusted CDP mouse/keyboard input on a real GPU):
+
+- Draw `Rectangle 1` + overlapping `Frame 1` → order Frame, Rectangle (r2).
+- Gap-drag `Rectangle 1` above `Frame 1` → order flipped (r3).
+- Center-drag `Rectangle 1` onto `Frame 1` → reparented (`aria-level`
+  2 under Frame, clipped child visible, r4).
+- Descendant-cycle drag (Frame onto its child) → rejected, r4 unchanged.
+
+Deep UIA audit on the native build (the tree Windows Narrator consumes):
+
+- Keyboard ArrowDown in the Layers tree moved actual UIA focus from
+  `Frame 1, frame` to `Rectangle 1, rectangle` (verified via
+  `AutomationElement.FocusedElement`), complementing the earlier
+  Ctrl+Arrow reorder check.
+- All 39 buttons expose accessible names: File/Edit/View/Object menus,
+  Undo/Redo, Autosave toggle, renderer (`vello_gpu`), Select/Rectangle/
+  Frame tools, Add/Delete Page, per-layer Lock/Hide (`Lock Frame 1`,
+  `Hide Rectangle 1`, …), zoom controls, and fill swatches named by hex
+  (`Set fill #3B82F6`, …). TreeItems announce as e.g.
+  `Rectangle 2, rectangle`.
+
+These are still automated inputs, not a physical-human mouse or a
+listened Narrator pass; gates 3 and 12 stay open.
+
 ## Still required to close M02.5
 
 1. Physical-human mouse layer-drag pass (gate 3).
