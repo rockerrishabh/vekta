@@ -184,43 +184,36 @@ impl RgbaColor {
 
     /// Parses `#RRGGBB`, `#RRGGBBAA`, or `#RGB` hex strings.
     pub fn from_hex(input: &str) -> Result<Self, CoreError> {
-        let trimmed = input.trim().strip_prefix('#').unwrap_or(input.trim());
-        match trimmed.len() {
-            3 => {
-                let bytes = trimmed.as_bytes();
-                let parse_nib = |b: u8| -> Result<u8, CoreError> {
-                    let pair = [b, b];
-                    let s = std::str::from_utf8(&pair)
-                        .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                    u8::from_str_radix(s, 16)
-                        .map_err(|_| CoreError::InvalidColor(input.to_string()))
-                };
-                Ok(Self::rgb(
-                    parse_nib(bytes[0])?,
-                    parse_nib(bytes[1])?,
-                    parse_nib(bytes[2])?,
-                ))
-            }
-            6 => {
-                let r = u8::from_str_radix(&trimmed[0..2], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let g = u8::from_str_radix(&trimmed[2..4], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let b = u8::from_str_radix(&trimmed[4..6], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                Ok(Self::rgb(r, g, b))
-            }
-            8 => {
-                let r = u8::from_str_radix(&trimmed[0..2], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let g = u8::from_str_radix(&trimmed[2..4], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let b = u8::from_str_radix(&trimmed[4..6], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let a = u8::from_str_radix(&trimmed[6..8], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                Ok(Self::rgba(r, g, b, a))
-            }
+        let text = input.trim();
+        let trimmed = text.strip_prefix('#').unwrap_or(text);
+        // Branch on char count, never byte length: slicing a string at
+        // offsets derived from byte length panics when a multi-byte char
+        // makes the byte length coincide with a valid hex length.
+        let chars: Vec<char> = trimmed.chars().collect();
+        let parse_pair = |a: char, b: char| -> Result<u8, CoreError> {
+            let mut pair = String::with_capacity(2);
+            pair.push(a);
+            pair.push(b);
+            u8::from_str_radix(&pair, 16).map_err(|_| CoreError::InvalidColor(input.to_string()))
+        };
+        let parse_nib = |c: char| -> Result<u8, CoreError> { parse_pair(c, c) };
+        match chars.len() {
+            3 => Ok(Self::rgb(
+                parse_nib(chars[0])?,
+                parse_nib(chars[1])?,
+                parse_nib(chars[2])?,
+            )),
+            6 => Ok(Self::rgb(
+                parse_pair(chars[0], chars[1])?,
+                parse_pair(chars[2], chars[3])?,
+                parse_pair(chars[4], chars[5])?,
+            )),
+            8 => Ok(Self::rgba(
+                parse_pair(chars[0], chars[1])?,
+                parse_pair(chars[2], chars[3])?,
+                parse_pair(chars[4], chars[5])?,
+                parse_pair(chars[6], chars[7])?,
+            )),
             _ => Err(CoreError::InvalidColor(input.to_string())),
         }
     }

@@ -98,6 +98,45 @@ fn rectangle_create_move_fill_undo_redo_cycle() {
 }
 
 #[test]
+fn hex_parser_rejects_malformed_unicode_instead_of_panicking() {
+    // Valid inputs keep their existing behavior.
+    assert_eq!(
+        RgbaColor::from_hex("#EF4444").expect("valid RRGGBB"),
+        RgbaColor::rgb(0xEF, 0x44, 0x44)
+    );
+    assert_eq!(
+        RgbaColor::from_hex("#abc").expect("valid RGB"),
+        RgbaColor::rgb(0xAA, 0xBB, 0xCC)
+    );
+    assert_eq!(
+        RgbaColor::from_hex("EF444480").expect("valid RRGGBBAA"),
+        RgbaColor::rgba(0xEF, 0x44, 0x44, 0x80)
+    );
+
+    // Reproducers from the pre-M03 pilot: 6-byte strings whose first
+    // chars are multi-byte used to panic on char-boundary slicing.
+    for input in [
+        "\u{20ac}abc",
+        "\u{20ac}\u{20ac}",
+        "abc\u{20ac}",
+        "#\u{20ac}abc",
+    ] {
+        assert!(
+            matches!(RgbaColor::from_hex(input), Err(CoreError::InvalidColor(s)) if s == input),
+            "{input:?} must be a typed InvalidColor error, not a panic"
+        );
+    }
+
+    // Other malformed classes stay typed errors.
+    for input in ["", "12", "12345", "1234567", "gggggg", "#gggggg", "12 456"] {
+        assert!(
+            matches!(RgbaColor::from_hex(input), Err(CoreError::InvalidColor(s)) if s == input),
+            "{input:?} must be a typed InvalidColor error"
+        );
+    }
+}
+
+#[test]
 fn checked_in_sample_project_is_a_valid_v2_archive() {
     let bytes = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
