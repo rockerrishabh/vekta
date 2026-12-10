@@ -19,7 +19,9 @@ Current work prioritizes:
 7. Reproducible performance baselines.
 8. Contributor documentation, community setup, CI hardening, and a qualified alpha.5 release.
 
-The automated Chromium workflows cover several editor behaviors but do not qualify native WebView2 or physical-mouse input. Manual Narrator and native Windows qualification, forced GPU/device-loss tests, measured performance baselines, release provenance/signing evidence, and an external Windows tester report remain required before M02.5 can be declared complete.
+Automated native qualification evidence now exists for layer dragging (sibling/gap reorder, reparenting with preserved world positions, multi-selection reparent in one revision, locked and descendant-cycle rejection), keyboard reorder with UIA-exposed tree items, GPU↔CPU renderer switching and forced adapter-failure fallback, external-file save conflicts, and crash recovery of unsaved work — see [`docs/testing/native-qualification-2026-12-10.md`](testing/native-qualification-2026-12-10.md). Those runs used OS-simulated pointer input, not a physical-human mouse.
+
+Still required before M02.5 can be declared complete: a physical-human mouse pass, a human Narrator speech pass, forced mid-session WebGPU device-loss/surface-loss on the native build, the published alpha.5 release with verified installer/SBOM/provenance evidence, and at least one passing external Windows tester report.
 
 ## Deferred until after M02.5
 
