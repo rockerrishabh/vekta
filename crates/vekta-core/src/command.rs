@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
-    Document, FrameNode, GroupNode, Guide, GuideAxis, Node, NodeId, PageNode, RectNode, RgbaColor,
-    TransactionId,
+    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_NODES, MAX_HIERARCHY_DEPTH,
+    Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -199,6 +199,103 @@ pub(crate) enum InverseAction {
     RemoveInsertedNode { node_id: NodeId },
 }
 
+fn depth_limit_error(node_id: NodeId) -> CoreError {
+    CoreError::InvalidGeometry {
+        node_id,
+        reason: format!("scene hierarchy exceeds the maximum depth of {MAX_HIERARCHY_DEPTH}"),
+    }
+}
+
+/// Rejects when adding `additional` nodes would exceed the documented
+/// total-node bound (pages included), evaluated against the candidate.
+fn ensure_node_capacity(doc: &Document, additional: usize) -> Result<(), CoreError> {
+    let total = doc.nodes.len().checked_add(additional).ok_or_else(|| {
+        CoreError::InvalidDocument(format!(
+            "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
+        ))
+    })?;
+    if total > MAX_DOCUMENT_NODES {
+        return Err(CoreError::InvalidDocument(format!(
+            "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
+        )));
+    }
+    Ok(())
+}
+
+/// Ancestor count of `node_id` under the page-root convention (page = 0).
+/// Bounded: bails as soon as the limit is exceeded and is cycle-safe, so
+/// it is safe to run against temporarily invalid candidate states.
+fn hierarchy_depth_of(doc: &Document, node_id: NodeId) -> Result<usize, CoreError> {
+    let mut visited = HashSet::new();
+    let mut depth = 0usize;
+    let mut cur = node_id;
+    loop {
+        if !visited.insert(cur) {
+            return Err(CoreError::InvalidGeometry {
+                node_id: cur,
+                reason: "scene hierarchy contains a cycle".to_string(),
+            });
+        }
+        match doc.parent_of(cur) {
+            Some(parent) => {
+                depth = depth
+                    .checked_add(1)
+                    .ok_or_else(|| depth_limit_error(node_id))?;
+                if depth > MAX_HIERARCHY_DEPTH {
+                    return Err(depth_limit_error(node_id));
+                }
+                cur = parent;
+            }
+            None => break,
+        }
+    }
+    Ok(depth)
+}
+
+/// Height (longest edge count) of the subtree rooted at `root` in the
+/// candidate. Iterative and cycle/ownership-checked; bails once the
+/// depth limit is provably exceeded so work stays bounded.
+fn subtree_height(doc: &Document, root: NodeId) -> Result<usize, CoreError> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root, 0usize)];
+    let mut height = 0usize;
+    while let Some((cur, rel)) = stack.pop() {
+        if !visited.insert(cur) {
+            return Err(CoreError::InvalidGeometry {
+                node_id: cur,
+                reason: "subtree contains a cycle or repeated ownership".to_string(),
+            });
+        }
+        if rel > height {
+            height = rel;
+        }
+        if rel >= MAX_HIERARCHY_DEPTH {
+            return Err(depth_limit_error(root));
+        }
+        let node = doc.nodes.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
+        if let Some(children) = node.children() {
+            for &cid in children {
+                let next_rel = rel.checked_add(1).ok_or_else(|| depth_limit_error(root))?;
+                stack.push((cid, next_rel));
+            }
+        }
+    }
+    Ok(height)
+}
+
+/// Ensures a new child under `parent_id` would land within the depth limit.
+fn ensure_child_depth(
+    doc: &Document,
+    parent_id: NodeId,
+    child_id: NodeId,
+) -> Result<(), CoreError> {
+    let parent_depth = hierarchy_depth_of(doc, parent_id)?;
+    match parent_depth.checked_add(1) {
+        Some(depth) if depth <= MAX_HIERARCHY_DEPTH => Ok(()),
+        _ => Err(depth_limit_error(child_id)),
+    }
+}
+
 /// Validates and applies `tx` atomically to a cloned copy of `doc`, returning
 /// `(next_doc, inverse_actions, summary)` without mutating `doc` on error.
 pub(crate) fn apply_transaction_atomic(
@@ -263,6 +360,8 @@ pub(crate) fn apply_transaction_atomic(
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
                 ensure_container_unlocked(&next, *parent_id)?;
+                ensure_node_capacity(&next, 1)?;
+                ensure_child_depth(&next, *parent_id, *id)?;
                 let node_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_rectangle_name(),
@@ -307,6 +406,8 @@ pub(crate) fn apply_transaction_atomic(
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
                 ensure_container_unlocked(&next, *parent_id)?;
+                ensure_node_capacity(&next, 1)?;
+                ensure_child_depth(&next, *parent_id, *id)?;
                 let node_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_frame_name(),
@@ -390,6 +491,22 @@ pub(crate) fn apply_transaction_atomic(
                     .ok_or(CoreError::NodeNotFound(ordered[0]))?;
                 let removed_before_top = ordered.len() - 1;
                 let insert_idx = top_idx.saturating_sub(removed_before_top);
+
+                // Grouping pushes each child one level deeper: bound the
+                // resulting depth against the candidate before mutating.
+                ensure_node_capacity(&next, 1)?;
+                let parent_depth = hierarchy_depth_of(&next, *parent_id)?;
+                for &cid in &ordered {
+                    let height = subtree_height(&next, cid)?;
+                    let deepest = parent_depth
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(1))
+                        .and_then(|d| d.checked_add(height));
+                    match deepest {
+                        Some(d) if d <= MAX_HIERARCHY_DEPTH => {}
+                        _ => return Err(depth_limit_error(*id)),
+                    }
+                }
 
                 let mut bounds: Option<Rect> = None;
                 for &cid in &ordered {
@@ -549,6 +666,20 @@ pub(crate) fn apply_transaction_atomic(
                             node_id: id,
                             parent_id: *new_parent_id,
                         });
+                    }
+                }
+
+                // Bound resulting depth for every moved subtree before any
+                // pose or topology mutation takes place.
+                let dest_depth = hierarchy_depth_of(&next, *new_parent_id)?;
+                for &id in &roots {
+                    let height = subtree_height(&next, id)?;
+                    let deepest = dest_depth
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(height));
+                    match deepest {
+                        Some(d) if d <= MAX_HIERARCHY_DEPTH => {}
+                        _ => return Err(depth_limit_error(id)),
                     }
                 }
 
@@ -948,6 +1079,7 @@ pub(crate) fn apply_transaction_atomic(
                 if next.nodes.contains_key(id) {
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
+                ensure_node_capacity(&next, 1)?;
                 let page_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_page_name(),
@@ -1190,14 +1322,23 @@ pub(crate) fn apply_transaction_atomic(
                 // Validate subtree connectivity & ensure zero dangling or cyclic child IDs.
                 let node_lookup: std::collections::HashMap<NodeId, &Node> =
                     nodes.iter().map(|n| (n.id(), n)).collect();
+                ensure_node_capacity(&next, nodes.len())?;
+                let destination_depth = hierarchy_depth_of(&next, *parent_id)?;
                 let mut reachable = HashSet::new();
-                let mut stack = vec![*root_id];
-                while let Some(cur) = stack.pop() {
+                let mut stack = vec![(*root_id, 0usize)];
+                while let Some((cur, rel_depth)) = stack.pop() {
                     if !reachable.insert(cur) {
                         return Err(CoreError::CyclicReparent {
                             node_id: cur,
                             parent_id: *root_id,
                         });
+                    }
+                    let absolute_depth = destination_depth
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(rel_depth));
+                    match absolute_depth {
+                        Some(d) if d <= MAX_HIERARCHY_DEPTH => {}
+                        _ => return Err(depth_limit_error(*root_id)),
                     }
                     let node = node_lookup.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
                     if let Some(children) = node.children() {
@@ -1205,7 +1346,10 @@ pub(crate) fn apply_transaction_atomic(
                             if !node_lookup.contains_key(&cid) {
                                 return Err(CoreError::NodeNotFound(cid));
                             }
-                            stack.push(cid);
+                            let next_rel = rel_depth
+                                .checked_add(1)
+                                .ok_or_else(|| depth_limit_error(*root_id))?;
+                            stack.push((cid, next_rel));
                         }
                     }
                 }
@@ -1344,16 +1488,32 @@ fn delete_subtree_entries(
     inverse: &mut Vec<InverseAction>,
     deleted_nodes: &mut Vec<NodeId>,
 ) {
-    let Some(removed) = doc.nodes.remove(&node_id) else {
-        return;
-    };
-    if let Some(children) = removed.children() {
-        for &cid in children {
-            delete_subtree_entries(doc, cid, inverse, deleted_nodes);
+    // Iterative postorder, preserving the recursive version's exact
+    // deleted-node and inverse-action ordering: a node is removed on
+    // entry, its children are processed in order, and the node itself
+    // is recorded only after all descendants.
+    let mut stack: Vec<(NodeId, Option<Node>)> = vec![(node_id, None)];
+    while let Some((id, state)) = stack.pop() {
+        match state {
+            None => {
+                let Some(removed) = doc.nodes.remove(&id) else {
+                    continue;
+                };
+                let children: Vec<NodeId> = removed
+                    .children()
+                    .map(|children| children.to_vec())
+                    .unwrap_or_default();
+                stack.push((id, Some(removed)));
+                for cid in children.into_iter().rev() {
+                    stack.push((cid, None));
+                }
+            }
+            Some(removed) => {
+                deleted_nodes.push(id);
+                inverse.push(InverseAction::RestoreNodeEntry { node: removed });
+            }
         }
     }
-    deleted_nodes.push(node_id);
-    inverse.push(InverseAction::RestoreNodeEntry { node: removed });
 }
 
 fn dedup_selected_roots(doc: &Document, node_ids: &[NodeId]) -> Vec<NodeId> {

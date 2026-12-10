@@ -2517,3 +2517,750 @@ fn rejected_forward_mutation_emits_no_recovery_record_and_keeps_dirty_state() {
     assert!(session.is_dirty(), "dirty state preserved across rejection");
     assert_eq!(session.undo_depth(), 1);
 }
+
+// ---------------------------------------------------------- PR3A structural preflight
+
+fn pr3a_rect(id: NodeId, name: &str) -> Node {
+    Node::Rect(vekta_core::RectNode {
+        id,
+        name: name.to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 10.0,
+        height: 10.0,
+        rotation_deg: 0.0,
+        fill: RgbaColor::DEFAULT_RECT_FILL,
+        visible: true,
+        locked: false,
+    })
+}
+
+fn pr3a_frame(id: NodeId, children: Vec<NodeId>) -> Node {
+    Node::Frame(FrameNode {
+        id,
+        name: format!("f-{id}"),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        rotation_deg: 0.0,
+        fill: None,
+        clip_content: true,
+        visible: true,
+        locked: false,
+        children,
+    })
+}
+
+fn pr3a_chain(n: usize) -> (NodeId, NodeId, Vec<Node>) {
+    let ids: Vec<NodeId> = (0..n).map(|_| NodeId::new()).collect();
+    let nodes = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let children = if i + 1 < n {
+                vec![ids[i + 1]]
+            } else {
+                Vec::new()
+            };
+            pr3a_frame(*id, children)
+        })
+        .collect();
+    (ids[0], ids[n - 1], nodes)
+}
+
+fn pr3a_flat_doc(n_rects: usize) -> (Document, Vec<NodeId>) {
+    let mut doc = Document::new_default("pr3a-fixture");
+    let page_id = doc.pages[0];
+    let ids: Vec<NodeId> = (0..n_rects).map(|_| NodeId::new()).collect();
+    for id in &ids {
+        doc.nodes.insert(*id, pr3a_rect(*id, "r"));
+    }
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.extend(ids.iter().copied());
+    }
+    (doc, ids)
+}
+
+fn pr3a_apply(
+    session: &mut EditorSession,
+    label: &str,
+    commands: Vec<EditorCommand>,
+) -> Result<vekta_core::CommittedMutation, CoreError> {
+    let mut tx = Transaction::new(session.revision(), label, commands);
+    tx.transaction_id = TransactionId::new();
+    session.apply_transaction(tx)
+}
+
+fn pr3a_assert_session_unchanged(
+    session: &EditorSession,
+    before_doc: &Document,
+    before_revision: u64,
+    before_undo_depth: usize,
+    before_dirty: bool,
+) {
+    assert_eq!(session.document(), before_doc, "document must be unchanged");
+    assert_eq!(session.revision(), before_revision);
+    assert_eq!(session.undo_depth(), before_undo_depth);
+    assert_eq!(session.is_dirty(), before_dirty);
+}
+
+#[test]
+fn depth_256_subtree_insert_commits_and_undo_redo_at_boundary() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let (root, _deepest, nodes) = pr3a_chain(256);
+    let m = pr3a_apply(
+        &mut session,
+        "insert-256",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: page_id,
+            index: None,
+            root_id: root,
+            nodes,
+        }],
+    )
+    .expect("depth exactly 256 must commit");
+    assert_eq!(m.summary.resulting_revision, 1);
+    assert!(session.document().validate().is_ok());
+
+    session.undo().expect("undo at boundary");
+    assert!(session.document().validate().is_ok());
+    session.redo().expect("redo at boundary");
+    assert!(session.document().validate().is_ok());
+    assert!(session.document().nodes.contains_key(&root));
+}
+
+#[test]
+fn depth_257_subtree_insert_rejected_atomically() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let before = session.document().clone();
+    let (root, _deepest, nodes) = pr3a_chain(257);
+    let r = pr3a_apply(
+        &mut session,
+        "insert-257",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: page_id,
+            index: None,
+            root_id: root,
+            nodes,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "expected depth rejection, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+}
+
+#[test]
+fn depth_10000_subtree_insert_rejected_without_stack_overflow() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let before = session.document().clone();
+    let (root, _deepest, nodes) = pr3a_chain(10_000);
+    // Previously this aborted the process with STATUS_STACK_OVERFLOW
+    // during apply; reaching the assertion is itself the regression check.
+    let r = pr3a_apply(
+        &mut session,
+        "insert-10000",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: page_id,
+            index: None,
+            root_id: root,
+            nodes,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+}
+
+#[test]
+fn reparent_to_combined_depth_300_rejected_and_shallow_reparent_succeeds() {
+    // 200-deep destination chain + 100-deep moved chain = depth 300.
+    let build = |b_depth: usize| {
+        let mut doc = Document::new_default("pr3a-fixture");
+        let page_id = doc.pages[0];
+        let (a_root, a_deepest, a_nodes) = pr3a_chain(200);
+        let (b_root, _b_deepest, b_nodes) = pr3a_chain(b_depth);
+        for n in a_nodes.iter().chain(b_nodes.iter()) {
+            doc.nodes.insert(n.id(), n.clone());
+        }
+        if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+            page.children.push(a_root);
+            page.children.push(b_root);
+        }
+        assert!(doc.validate().is_ok());
+        (doc, a_deepest, b_root)
+    };
+
+    let (doc, dest, b_root) = build(100);
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let r = pr3a_apply(
+        &mut session,
+        "reparent-300",
+        vec![EditorCommand::ReparentNodes {
+            node_ids: vec![b_root],
+            new_parent_id: dest,
+            index: None,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
+
+    // Positive control: 200 + 50-deep subtree = deepest 250, within limit.
+    let (doc, dest, b_root) = build(50);
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(
+        &mut session,
+        "reparent-250",
+        vec![EditorCommand::ReparentNodes {
+            node_ids: vec![b_root],
+            new_parent_id: dest,
+            index: None,
+        }],
+    )
+    .expect("resulting depth 250 must succeed");
+    assert!(session.document().validate().is_ok());
+}
+
+#[test]
+fn clipboard_paste_depth_300_rejected() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let before = session.document().clone();
+    let (root, _deepest, nodes) = pr3a_chain(300);
+    let payload = vekta_core::VektaClipboardPayload {
+        format: vekta_core::CLIPBOARD_FORMAT.to_string(),
+        source_document_id: session.document().id,
+        items: vec![vekta_core::ClipboardItem {
+            root_id: root,
+            source_page_x: 0.0,
+            source_page_y: 0.0,
+            source_page_rotation_deg: 0.0,
+            nodes,
+        }],
+    };
+    let (commands, _roots) =
+        vekta_core::build_paste_commands(session.document(), page_id, &payload, (0.0, 0.0));
+    let r = pr3a_apply(&mut session, "paste-300", commands);
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+}
+
+#[test]
+fn grouping_that_would_exceed_depth_limit_rejected() {
+    let mut doc = Document::new_default("pr3a-fixture");
+    let page_id = doc.pages[0];
+    let (a_root, a_deepest, a_nodes) = pr3a_chain(200);
+    // B (56 frames, height 55) under the 200-deep chain puts the fixture
+    // deepest node at exactly depth 256 — valid. Grouping B under a new
+    // group at that parent pushes it to 257.
+    let (b_root, _b_deepest, b_nodes) = pr3a_chain(56);
+    let rect_id = NodeId::new();
+    for n in a_nodes.iter().chain(b_nodes.iter()) {
+        doc.nodes.insert(n.id(), n.clone());
+    }
+    doc.nodes.insert(rect_id, pr3a_rect(rect_id, "leaf"));
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(a_root);
+    }
+    if let Some(Node::Frame(deepest)) = doc.nodes.get_mut(&a_deepest) {
+        deepest.children.push(rect_id);
+        deepest.children.push(b_root);
+    }
+    assert!(
+        doc.validate().is_ok(),
+        "fixture deepest node is exactly depth 256"
+    );
+    assert_eq!(doc.nodes.len(), 1 + 200 + 56 + 1);
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let r = pr3a_apply(
+        &mut session,
+        "group-300",
+        vec![EditorCommand::CreateGroup {
+            id: NodeId::new(),
+            parent_id: a_deepest,
+            name: None,
+            child_ids: vec![rect_id, b_root],
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
+}
+
+#[test]
+fn create_frame_at_depth_boundary_commits_then_next_is_rejected() {
+    let mut doc = Document::new_default("pr3a-fixture");
+    let page_id = doc.pages[0];
+    let (a_root, a_deepest, a_nodes) = pr3a_chain(255);
+    for n in &a_nodes {
+        doc.nodes.insert(n.id(), n.clone());
+    }
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(a_root);
+    }
+    assert!(doc.validate().is_ok());
+    let mut session = EditorSession::from_document(doc, false);
+
+    let f256 = NodeId::new();
+    pr3a_apply(
+        &mut session,
+        "create-256",
+        vec![EditorCommand::CreateFrame {
+            id: f256,
+            parent_id: a_deepest,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            fill: None,
+            clip_content: true,
+        }],
+    )
+    .expect("depth 256 create must succeed");
+    assert!(session.document().validate().is_ok());
+
+    let before = session.document().clone();
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    let r = pr3a_apply(
+        &mut session,
+        "create-257",
+        vec![EditorCommand::CreateFrame {
+            id: NodeId::new(),
+            parent_id: f256,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            fill: None,
+            clip_content: true,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, rev, depth, session.is_dirty());
+}
+
+#[test]
+fn cumulative_depth_overflow_across_commands_rejected_atomically() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let before = session.document().clone();
+    let ids: Vec<NodeId> = (0..300).map(|_| NodeId::new()).collect();
+    let mut commands = Vec::with_capacity(300);
+    let mut parent = page_id;
+    for id in &ids {
+        commands.push(EditorCommand::CreateFrame {
+            id: *id,
+            parent_id: parent,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            fill: None,
+            clip_content: true,
+        });
+        parent = *id;
+    }
+    let r = pr3a_apply(&mut session, "nest-300", commands);
+    assert!(
+        matches!(r, Err(CoreError::InvalidGeometry { .. })),
+        "got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+}
+
+#[test]
+fn exact_node_limit_document_accepted_and_next_node_rejected() {
+    // 99,999 rects + 1 page = 100,000 total nodes (the documented bound).
+    let (doc, ids) = pr3a_flat_doc(99_999);
+    assert!(doc.validate().is_ok());
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(
+        &mut session,
+        "rename-at-limit",
+        vec![EditorCommand::RenameNode {
+            node_id: ids[0],
+            name: "still-editable".to_string(),
+        }],
+    )
+    .expect("ordinary edit at exactly MAX_DOCUMENT_NODES must succeed");
+
+    let before = session.document().clone();
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    let dirty = session.is_dirty();
+    let page_id = session.active_page();
+    let r = pr3a_apply(
+        &mut session,
+        "one-too-many",
+        vec![EditorCommand::CreateRectangle {
+            id: NodeId::new(),
+            page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            fill: RgbaColor::DEFAULT_RECT_FILL,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidDocument(_))),
+        "expected node-count rejection, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, rev, depth, dirty);
+}
+
+#[test]
+fn oversized_insert_payload_and_aggregate_count_overflow_rejected() {
+    // Single oversized payload (100,001 nodes) into an empty document.
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let before = session.document().clone();
+    let root = NodeId::new();
+    let mut nodes = Vec::with_capacity(100_001);
+    let kids: Vec<NodeId> = (0..100_000).map(|_| NodeId::new()).collect();
+    nodes.push(pr3a_frame(root, kids.clone()));
+    for kid in &kids {
+        nodes.push(pr3a_rect(*kid, "k"));
+    }
+    let r = pr3a_apply(
+        &mut session,
+        "insert-oversized",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: page_id,
+            index: None,
+            root_id: root,
+            nodes,
+        }],
+    );
+    assert!(
+        matches!(r, Err(CoreError::InvalidDocument(_))),
+        "expected count rejection, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+
+    // Aggregate across commands: at 99,999 total, a two-create transaction
+    // must fail atomically on the second create.
+    let (doc, _ids) = pr3a_flat_doc(99_998);
+    let mut session = EditorSession::from_document(doc.clone(), true);
+    let page_id = session.active_page();
+    let mk = |page_id| EditorCommand::CreateRectangle {
+        id: NodeId::new(),
+        page_id,
+        name: None,
+        x: 0.0,
+        y: 0.0,
+        width: 10.0,
+        height: 10.0,
+        fill: RgbaColor::DEFAULT_RECT_FILL,
+    };
+    let r = pr3a_apply(&mut session, "two-creates", vec![mk(page_id), mk(page_id)]);
+    assert!(
+        matches!(r, Err(CoreError::InvalidDocument(_))),
+        "expected aggregate count rejection, got {r:?}"
+    );
+    pr3a_assert_session_unchanged(&session, &doc, 0, 0, false);
+}
+
+#[test]
+fn cyclic_disconnected_and_multiply_owned_payloads_rejected() {
+    // Cyclic: A -> B -> A.
+    let a = NodeId::new();
+    let b = NodeId::new();
+    let cyclic = vec![pr3a_frame(a, vec![b]), pr3a_frame(b, vec![a])];
+    // Disconnected: reachable root plus an orphan rect.
+    let root = NodeId::new();
+    let orphan = NodeId::new();
+    let disconnected = vec![pr3a_frame(root, Vec::new()), pr3a_rect(orphan, "orphan")];
+    // Multiply owned: root lists the same child twice.
+    let root2 = NodeId::new();
+    let child = NodeId::new();
+    let multiply = vec![
+        pr3a_frame(root2, vec![child, child]),
+        pr3a_rect(child, "child"),
+    ];
+
+    for (label, root_id, nodes) in [
+        ("cyclic", a, cyclic),
+        ("disconnected", root, disconnected),
+        ("multiply-owned", root2, multiply),
+    ] {
+        let mut session = EditorSession::new_untitled();
+        let page_id = session.active_page();
+        let before = session.document().clone();
+        let r = pr3a_apply(
+            &mut session,
+            &format!("insert-{label}"),
+            vec![EditorCommand::InsertSubtree {
+                parent_id: page_id,
+                index: None,
+                root_id,
+                nodes,
+            }],
+        );
+        assert!(r.is_err(), "{label} payload must be rejected, got {r:?}");
+        pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+    }
+}
+
+#[test]
+fn valid_command_followed_by_structurally_invalid_command_rolls_back() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let before = session.document().clone();
+    let (root, _deepest, nodes) = pr3a_chain(257);
+    let r = pr3a_apply(
+        &mut session,
+        "valid-then-invalid",
+        vec![
+            EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::InsertSubtree {
+                parent_id: page_id,
+                index: None,
+                root_id: root,
+                nodes,
+            },
+        ],
+    );
+    assert!(r.is_err(), "got {r:?}");
+    pr3a_assert_session_unchanged(&session, &before, 0, 0, false);
+}
+
+#[test]
+fn wide_sibling_subtree_insert_succeeds() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let root = NodeId::new();
+    let kids: Vec<NodeId> = (0..20_000).map(|_| NodeId::new()).collect();
+    let mut nodes = vec![pr3a_frame(root, kids.clone())];
+    for kid in &kids {
+        nodes.push(pr3a_rect(*kid, "k"));
+    }
+    pr3a_apply(
+        &mut session,
+        "insert-wide",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: page_id,
+            index: None,
+            root_id: root,
+            nodes,
+        }],
+    )
+    .expect("wide shallow subtree must commit");
+    assert!(session.document().validate().is_ok());
+    assert_eq!(session.document().nodes.len(), 20_002);
+}
+
+#[test]
+fn large_multi_selection_reparent_succeeds() {
+    let (doc, ids) = pr3a_flat_doc(5_000);
+    let mut session = EditorSession::from_document(doc, false);
+    let page_id = session.active_page();
+    let frame_id = NodeId::new();
+    pr3a_apply(
+        &mut session,
+        "make-frame",
+        vec![EditorCommand::CreateFrame {
+            id: frame_id,
+            parent_id: page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            rotation_deg: 0.0,
+            fill: None,
+            clip_content: true,
+        }],
+    )
+    .unwrap();
+    pr3a_apply(
+        &mut session,
+        "reparent-all",
+        vec![EditorCommand::ReparentNodes {
+            node_ids: ids.clone(),
+            new_parent_id: frame_id,
+            index: None,
+        }],
+    )
+    .expect("large shallow reparent must succeed");
+    assert!(session.document().validate().is_ok());
+    if let Some(Node::Frame(f)) = session.document().nodes.get(&frame_id) {
+        assert_eq!(f.children.len(), 5_000);
+    } else {
+        panic!("frame missing");
+    }
+}
+
+#[test]
+fn malformed_historical_forward_and_recovery_replay_structural_rejection() {
+    // A snapshot whose recorded undo entry forwards a too-deep insert must
+    // fail historical validation (replay hits PR3A preflight).
+    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc, false);
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    let mut snapshot = session.to_recovery_snapshot(None, None);
+    let mut bad_entry = snapshot.undo_stack.remove(0);
+    let (root, _deepest, nodes) = pr3a_chain(300);
+    bad_entry.forward = {
+        let mut t = Transaction::new(
+            0,
+            "bad-insert",
+            vec![EditorCommand::InsertSubtree {
+                parent_id: snapshot.document.pages[0],
+                index: None,
+                root_id: root,
+                nodes,
+            }],
+        );
+        t.transaction_id = TransactionId::new();
+        t
+    };
+    // The recorded inverse is left as-is: historical forward replay hits
+    // the PR3A depth preflight before any inverse comparison.
+    snapshot.undo_stack = vec![bad_entry];
+    snapshot.saved_undo_depth = None;
+    assert!(
+        snapshot.validate().is_err(),
+        "historical replay of a too-deep insert must be rejected"
+    );
+
+    // Journal replay of the same mutation from a clean snapshot also fails.
+    let (root2, _d2, nodes2) = pr3a_chain(300);
+    let mut tx = Transaction::new(
+        0,
+        "bad-insert",
+        vec![EditorCommand::InsertSubtree {
+            parent_id: snapshot.document.pages[0],
+            index: None,
+            root_id: root2,
+            nodes: nodes2,
+        }],
+    );
+    tx.transaction_id = TransactionId::new();
+    let record = RecoveryRecord {
+        document_id: snapshot.document.id,
+        transaction_id: tx.transaction_id,
+        base_revision: 0,
+        resulting_revision: 1,
+        action: RecoveryRecordKind::ApplyTransaction { transaction: tx },
+    };
+    let clean = {
+        let (d, _p, _r) = s02_doc_at_revision(0);
+        let s = EditorSession::from_document(d, true);
+        let mut snap = s.to_recovery_snapshot(None, None);
+        snap.document_id = snapshot.document.id;
+        snap.document = snapshot.document.clone();
+        // The record transitions revision 0 -> 1; the snapshot must sit at
+        // revision 0 or replay would skip it as already applied.
+        snap.document.revision = 0;
+        snap.active_page = Some(snap.document.pages[0]);
+        snap
+    };
+    assert!(
+        EditorSession::from_recovery(clean, &[record]).is_err(),
+        "journal replay of a too-deep insert must be rejected"
+    );
+}
+
+#[test]
+fn clipboard_preorder_and_delete_undo_ordering_preserved() {
+    // Fixture: page -> F -> [A, G -> [B, C]]
+    let mut doc = Document::new_default("pr3a-fixture");
+    let page_id = doc.pages[0];
+    let f_id = NodeId::new();
+    let g_id = NodeId::new();
+    let (a, b, c) = (NodeId::new(), NodeId::new(), NodeId::new());
+    doc.nodes.insert(f_id, pr3a_frame(f_id, vec![a, g_id]));
+    doc.nodes.insert(
+        g_id,
+        Node::Group(vekta_core::GroupNode {
+            id: g_id,
+            name: "G".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            rotation_deg: 0.0,
+            visible: true,
+            locked: false,
+            children: vec![b, c],
+        }),
+    );
+    doc.nodes.insert(a, pr3a_rect(a, "A"));
+    doc.nodes.insert(b, pr3a_rect(b, "B"));
+    doc.nodes.insert(c, pr3a_rect(c, "C"));
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(f_id);
+    }
+    assert!(doc.validate().is_ok());
+
+    let payload =
+        vekta_core::copy_selection_to_clipboard(&doc, page_id, &[f_id]).expect("copy payload");
+    let order: Vec<NodeId> = payload.items[0]
+        .nodes
+        .iter()
+        .map(vekta_core::Node::id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![f_id, a, g_id, b, c],
+        "preorder must be preserved"
+    );
+
+    let original = doc.clone();
+    let mut session = EditorSession::from_document(doc, false);
+    pr3a_apply(
+        &mut session,
+        "delete-tree",
+        vec![EditorCommand::DeleteNodes {
+            node_ids: vec![f_id],
+        }],
+    )
+    .expect("delete subtree");
+    session.undo().expect("undo delete");
+    // Revision legitimately differs (0 -> delete 1 -> undo 2); node content
+    // and page structure must be restored exactly.
+    assert_eq!(
+        session.document().nodes,
+        original.nodes,
+        "iterative deletion must preserve inverse ordering exactly"
+    );
+    assert_eq!(session.document().pages, original.pages);
+}
