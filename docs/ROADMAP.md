@@ -4,9 +4,9 @@ Vekta is a local-first vector editor built around a Rust document engine, GPU an
 
 ## M02.5 — stabilization and open-source readiness
 
-**Status: in progress. M03 is blocked until every qualification gate is evidenced.**
+**Status: complete by documented waiver (2026-12-11). M03 is unblocked.**
 
-Public tracking: [M02.5 qualification gates #27](https://github.com/rockerrishabh/vekta/issues/27), with M02.5 and blocked M03 milestones.
+Public tracking: [M02.5 qualification gates #27](https://github.com/rockerrishabh/vekta/issues/27) (closed), with the M02.5 milestone closed and the M03 milestone open.
 
 Current work prioritizes:
 
@@ -17,11 +17,11 @@ Current work prioritizes:
 5. Renderer recovery and CPU fallback.
 6. Shared UI commands, accessible Layers workflows, and panel refinement.
 7. Reproducible performance baselines.
-8. Contributor documentation, community setup, CI hardening, and a qualified alpha.5 release.
+8. Contributor documentation, community setup, CI hardening, and qualified alpha.5/alpha.6 releases.
 
 Automated native qualification evidence now exists for layer dragging (sibling/gap reorder, reparenting with preserved world positions, multi-selection reparent in one revision, locked and descendant-cycle rejection), keyboard reorder with UIA-exposed tree items, GPU↔CPU renderer switching, forced adapter-failure fallback, and forced mid-session GPU device loss (fault-injection hook exercised in real Chrome and the native WebView2 build: first loss reattaches, second lands on CPU fallback with document/selection/camera/undo intact), external-file save conflicts, and crash recovery of unsaved work — see [`docs/testing/native-qualification-2026-12-10.md`](testing/native-qualification-2026-12-10.md). Those runs used OS-simulated pointer input, not a physical-human mouse. The installed alpha.5 release binary was also driven directly (draw, reorder, renderer toggle) with isolated app data.
 
-Still required before M02.5 can be declared complete: a physical-human mouse pass, a human Narrator speech pass, the published alpha.6 release with verified installer/SBOM/provenance evidence, and at least one passing external Windows tester report.
+Alpha.5 and alpha.6 are publicly released with installer/checksum/SBOM/provenance verification recorded. Two gates were waived on 2026-12-11 rather than evidenced by a human pass: physical-human mouse dragging (gate 3 — drag paths are qualified via OS-simulated native input, real-Chrome CDP input, and Chromium automation) and the external tester report (gate 12 — no external tester was available this cycle; the qualification template remains for future reports and must be revisited before any stable release). The human Narrator speech pass is likewise waived; the UIA tree itself was audited deeply. Full rationale is recorded on issue #27.
 
 ## Deferred until after M02.5
 
@@ -32,6 +32,6 @@ Still required before M02.5 can be declared complete: a physical-human mouse pas
 
 ## M03 decision
 
-M03 remains blocked until all twelve approved qualification gates are closed: milestone phases and blocker defects, physical and automated native dragging, validation regressions, recovery/save fault injection, GPU/CPU recovery, reproducible performance results, published community materials and sample, exact installer/checksum/SBOM/provenance/signing verification, public alpha.5 release, and at least one passing external Windows qualification report.
+M03 was blocked until all twelve approved qualification gates were closed. Ten gates are evidenced (milestone phases and blocker defects, automated native dragging, validation regressions, recovery/save fault injection, GPU/CPU recovery including forced device loss, reproducible performance results, published community materials and sample, exact installer/checksum/SBOM/provenance/signing verification for alpha.5 and alpha.6, and both public releases). Gates 3 (physical-human mouse) and 12 (external tester report) were waived on 2026-12-11 with documented rationale on issue #27, which unblocks M03. If an external tester later files a report, or field reports implicate input handling, those gates should be re-opened as follow-ups.
 
 See the release and testing notes in [`docs/testing/`](testing/) for evidence and outstanding limits.
