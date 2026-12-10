@@ -61,11 +61,11 @@ Command (release):
 and the 100k variant filtered separately. Fixtures: flat rects on one
 page, generated outside timed sections; 3 warm-up iterations each.
 
-| Workload | n | clone p50 / p95 | validate p50 / p95 | session apply (rename) p50 / p95 |
-| --- | --- | --- | --- | --- |
-| 1,000 nodes | 100 | 0.124 ms / 0.194 ms | 0.601 ms / 0.885 ms | 0.363 ms / 0.561 ms |
-| 10,000 nodes | 30 | 2.220 ms / 3.600 ms | 8.725 ms / 11.589 ms | 5.533 ms / 6.107 ms |
-| 99,999 rects + 1 page = 100,000 nodes | 5 | 32.1 ms / 34.1 ms | 154.0 ms / 165.6 ms | not measured |
+| Workload                              | n   | clone p50 / p95     | validate p50 / p95   | session apply (rename) p50 / p95 |
+| ------------------------------------- | --- | ------------------- | -------------------- | -------------------------------- |
+| 1,000 nodes                           | 100 | 0.124 ms / 0.194 ms | 0.601 ms / 0.885 ms  | 0.363 ms / 0.561 ms              |
+| 10,000 nodes                          | 30  | 2.220 ms / 3.600 ms | 8.725 ms / 11.589 ms | 5.533 ms / 6.107 ms              |
+| 99,999 rects + 1 page = 100,000 nodes | 5   | 32.1 ms / 34.1 ms   | 154.0 ms / 165.6 ms  | not measured                     |
 
 Notes and caveats:
 
@@ -169,14 +169,14 @@ nor refuted by this proxy.
 `RecoverySnapshot::validate()` wall time (release), formula
 `W = nodes × entries × 2` (cap 20,000,000):
 
-| Fixture | W | validate() |
-| --- | --- | --- |
-| R6 intermediate 5002 → final 2 nodes, 8 entries | 32 | 26.9 ms Ok |
-| R5 insert-5000 subtree + 5 renames | 60,024 | 57.2 ms Ok |
-| R1 1k nodes × 1,000 entries | 2,000,000 | 793 ms Ok |
-| R2 10k nodes × 100 entries | 2,000,000 | 1,313 ms Ok |
-| R3 100k nodes × 10 entries | 2,000,000 | 2,136 ms Ok |
-| R1 at cap: 1k nodes × 10,000 entries | 20,000,000 | 6,418 ms Ok |
+| Fixture                                         | W          | validate()  |
+| ----------------------------------------------- | ---------- | ----------- |
+| R6 intermediate 5002 → final 2 nodes, 8 entries | 32         | 26.9 ms Ok  |
+| R5 insert-5000 subtree + 5 renames              | 60,024     | 57.2 ms Ok  |
+| R1 1k nodes × 1,000 entries                     | 2,000,000  | 793 ms Ok   |
+| R2 10k nodes × 100 entries                      | 2,000,000  | 1,313 ms Ok |
+| R3 100k nodes × 10 entries                      | 2,000,000  | 2,136 ms Ok |
+| R1 at cap: 1k nodes × 10,000 entries            | 20,000,000 | 6,418 ms Ok |
 
 Identical W values cost 0.79 s / 1.31 s / 2.14 s, and the formula's own
 cap admits a 6.4 s replay — the proxy is not proportional to measured
@@ -298,7 +298,7 @@ Classification retained: provisional Tier A pending that demonstration.
   saved checkpoint/dirty state, and emits no recovery record.
 - Recovery compatibility: journal replay was already safe for valid
   records (`format.rs` checked `base+1 == resulting`; replay only
-  ever steps to `resulting ≤ MAX`). Snapshot *validation*
+  ever steps to `resulting ≤ MAX`). Snapshot _validation_
   reconstruction was the hazard: it walked history backwards from the
   live revision and required `MAX + steps` headroom. Reconstruction
   now uses synthetic revisions (comparisons already ignored revision
@@ -458,7 +458,7 @@ Classification retained: provisional Tier A pending that demonstration.
 - Root cause: `build_paste_commands`/`build_duplicate_commands`
   precompute every inserted root's local pose against the
   pre-transaction destination frame, but `apply_transaction_atomic`
-  drained deferred group refits *before each InsertSubtree*. The
+  drained deferred group refits _before each InsertSubtree_. The
   first insert into an expanding group triggered a refit that shifted
   the group origin; later inserts landed in the old basis
   (reproduced: intended world x=60 → actual x=10 after an x=−50
@@ -506,7 +506,7 @@ Classification retained: provisional Tier A pending that demonstration.
 - Enforcement points (authored/new geometry only): the shared
   `validate_rect_geometry` input check — covering CreateRectangle,
   CreateFrame, CreatePage, ResizePage, SetRectGeometry,
-  SetNodeTransform, MoveNodes *resulting* poses, and InsertSubtree
+  SetNodeTransform, MoveNodes _resulting_ poses, and InsertSubtree
   payload poses — plus derived group-frame bounds at CreateGroup
   (positions ≤ bound; spans ≤ 4× bound, covering two bounded
   positions + bounded size + rotation diagonal headroom).
@@ -537,13 +537,13 @@ Classification retained: provisional Tier A pending that demonstration.
 
 Linear stack (each branch based on its predecessor; review in order):
 
-| Order | Branch | Head | Contents |
-| --- | --- | --- | --- |
-| — | `main` | `7491fa9` | Evidence commits `86d10fe`, `7491fa9` |
-| 1 | `fix/s02-revision-history-atomicity` | `8e4399a` | PR2 `7d3ff9e` + ledger |
-| 2 | `fix/pr3a-intermediate-hierarchy-safety` | `d0345c3` | PR3A `ba5a2ff`, PR3B `6bd8af8`, ledger |
-| 3 | `fix/pr3c-authoritative-validation` | `dbaf0be` | PR3C `a44fde3` + ledger |
-| 4 | `fix/s06-multi-insert-placement` | this commit | S06 `0b5296f`, S05 `e57d2bf`, this ledger |
+| Order | Branch                                   | Head        | Contents                                  |
+| ----- | ---------------------------------------- | ----------- | ----------------------------------------- |
+| —     | `main`                                   | `7491fa9`   | Evidence commits `86d10fe`, `7491fa9`     |
+| 1     | `fix/s02-revision-history-atomicity`     | `8e4399a`   | PR2 `7d3ff9e` + ledger                    |
+| 2     | `fix/pr3a-intermediate-hierarchy-safety` | `d0345c3`   | PR3A `ba5a2ff`, PR3B `6bd8af8`, ledger    |
+| 3     | `fix/pr3c-authoritative-validation`      | `dbaf0be`   | PR3C `a44fde3` + ledger                   |
+| 4     | `fix/s06-multi-insert-placement`         | this commit | S06 `0b5296f`, S05 `e57d2bf`, this ledger |
 
 Independent (NOT an ancestor of the stack — integrate explicitly,
 do not omit): `fix/s01-unicode-hex-panic` at `8e48877` (fix + its
@@ -559,7 +559,7 @@ but must be checked at integration).
   clean. `cargo fmt --all -- --check`: clean.
 - `xtask check-schemas` / `check-versions`: pass.
 - `cargo check -p vekta-wasm --target wasm32-unknown-unknown
-  --locked`: passes. WASM *runtime* qualification still NOT RUN;
+  --locked`: passes. WASM _runtime_ qualification still NOT RUN;
   wasm32 compilation is not stack-safety evidence.
 - Remaining Tier A items after this stack: S13 (provisional),
   S14, S17, S16 local-build leak, PR 4B replay metering/atomicity,
@@ -572,17 +572,17 @@ but must be checked at integration).
   fail-closed `checked_add`, failed charges consume nothing, overflow
   is exhaustion — never acceptance). Charging points: journal parse
   bytes at 1/16 unit per byte; record validation 2/record + 4/command
-  + 2/InsertSubtree-node; snapshot validation = initial document pass
-  (nodes+edges+guides) + per-history-entry reservation (4× snapshot
-  units + command/payload/inverse work, charged in the metadata loop
-  before replay) + per-step growth delta (2× candidate units above
-  snapshot scale) during inverse/forward/redo reconstruction; journal
-  replay = candidate-clone admission (session work units) + per-record
-  reservation (2× initial units + selection size) + growth delta.
-  Hard caps (bytes, records, commands, nodes, depth) retained
-  independently. One cumulative meter spans snapshot validation +
-  journal replay within `from_recovery`; standalone
-  `validate()`/`replay_recovery_records` create their own.
+  - 2/InsertSubtree-node; snapshot validation = initial document pass
+    (nodes+edges+guides) + per-history-entry reservation (4× snapshot
+    units + command/payload/inverse work, charged in the metadata loop
+    before replay) + per-step growth delta (2× candidate units above
+    snapshot scale) during inverse/forward/redo reconstruction; journal
+    replay = candidate-clone admission (session work units) + per-record
+    reservation (2× initial units + selection size) + growth delta.
+    Hard caps (bytes, records, commands, nodes, depth) retained
+    independently. One cumulative meter spans snapshot validation +
+    journal replay within `from_recovery`; standalone
+    `validate()`/`replay_recovery_records` create their own.
 - Calibration (release, Ryzen 5 4600H, deterministic units):
   R1 (1k×1000) consumed 8,002,999 in 1.24–1.32 s (×3 identical);
   R2 (10k×100) 8,020,099 in 2.12 s (×2; metering overhead vs PR3C's
@@ -650,3 +650,66 @@ but must be checked at integration).
 - Remaining Tier A after PR4B: S13 (provisional), S14, S17, S16
   local-build leak, writer/reader lifecycle policy (above), PR 4C
   degraded recovery (design-gated). M03 remains NOT READY.
+
+## S13 — Recovery authorization (`0f95ef1`)
+
+- `recovery_check_pending` no longer inserts the snapshot's historical
+  `file_path` into the authorized-path set. Audit of all insertion
+  sites: open dialog, save dialog, and post-save re-authorization of an
+  already-verified path remain the only grants; save/open/reload verify
+  as before; canonicalization + `.vekta` extension checks unchanged.
+- Frontend separates informational from authorized paths: recovered
+  documents start with no save target (file autosave cannot target the
+  historical path; crash-recovery journaling unaffected), manual save
+  on access-denied falls back to the native dialog exactly once, and
+  snapshot/checkpoint metadata keeps the historical path for display.
+- Native unit tests: dialog-granted path verifies; metadata-only path
+  rejected; extension enforced on both grant and verify. End-to-end
+  IPC actor reachability: NOT RUN (requires a running Tauri/WebView2
+  harness) — recorded as such, per boundary-vs-evidence distinction.
+  Frontend typecheck/lint/format clean.
+
+## S14 — Asset staging crash consistency (`3aaceca`)
+
+- State machine (documented in code): loader resolves current →
+  newest valid backup → adopts newest valid completed staging →
+  explicit error if any generation exists but none validates →
+  legitimately empty only when nothing was ever staged. Empty staging
+  swaps through backup like the non-empty path; stale generations are
+  cleaned only after successful activation. Directory renames are
+  atomic on-volume; power-loss durability of contents on Windows is
+  explicitly not claimed.
+- Validation before payload access: canonical lowercase 64-hex digest
+  keys (traversal/non-canonical rejected before any path join),
+  bounded index read (16 MiB), per-asset bound (128 MiB), aggregate
+  bound (128 MiB), manifest sha/size agreement, regular-file-only
+  (symlink/junction rejected).
+- 9 fault-state storage tests pass (missing-current+backup recovery —
+  the previously silent-empty window — corrupt backup/staging
+  adoption, explicit error when expected assets are unrecoverable,
+  traversal/uppercase digests, oversized index, aggregate budget,
+  missing payload, incomplete staging, symlink, retirement). States
+  are constructed filesystem snapshots of each interruption point;
+  process-kill fault injection itself is NOT RUN.
+
+## PR 4C design gate + RLC-01 registration (this commit)
+
+- Design: `docs/testing/pr4c-degraded-recovery-design.md` — scene vs
+  history validation split, fresh-identity flow into a new recovery
+  generation with verified asset transfer and no inherited
+  authorization, mandatory Save As, hash-verified original-evidence
+  retirement only after independent durability + explicit user
+  confirmation, and the full acceptance-test list. No implementation.
+- **RLC-01 (P0/Tier A, PR 4D):** normal editing can grow snapshot
+  history past the reader's replay budget (~2,000 entries at 1k
+  nodes). PR 4C does not close it. Options compared in the design
+  doc §8 (bounded retention at checkpoint recommended as the PR 4D
+  direction, with a long-running-editing invariant test); simply
+  raising the budget is rejected without measured justification.
+- Manifest: stack now main (`7491fa9`) → S02 (`8e4399a`) → PR3A/3B
+  (`d0345c3`) → PR3C (`dbaf0be`) → S06/S05 (`045d890`) → PR4B
+  (`9096929`) → S13 (`0f95ef1`) → S14 (`3aaceca`) → PR4C design gate
+  (this commit). S01 (`8e48877`) remains independent.
+- Remaining Tier A: RLC-01/PR4D, PR 4C implementation, S17 preview
+  boundary, S16 local-build WASM leak, Ubuntu fuzz execution, WASM
+  runtime qualifications. M03 remains NOT READY.
