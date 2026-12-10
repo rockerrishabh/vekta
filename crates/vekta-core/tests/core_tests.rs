@@ -3264,3 +3264,49 @@ fn clipboard_preorder_and_delete_undo_ordering_preserved() {
     );
     assert_eq!(session.document().pages, original.pages);
 }
+
+#[test]
+fn dedup_selected_roots_large_selection_matches_scan_semantics() {
+    // Page with 20 flat rects + a frame holding 3 rects. Selection mixes
+    // ancestors, covered descendants, and a duplicate; length > 16 puts
+    // dedup on the parent-map path (PR3B), which must match scan semantics.
+    let mut doc = Document::new_default("pr3b-fixture");
+    let page_id = doc.pages[0];
+    let rects: Vec<NodeId> = (0..20).map(|_| NodeId::new()).collect();
+    let frame_id = NodeId::new();
+    let inner: Vec<NodeId> = (0..3).map(|_| NodeId::new()).collect();
+    for id in &rects {
+        doc.nodes.insert(*id, pr3a_rect(*id, "r"));
+    }
+    doc.nodes
+        .insert(frame_id, pr3a_frame(frame_id, inner.clone()));
+    for id in &inner {
+        doc.nodes.insert(*id, pr3a_rect(*id, "i"));
+    }
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.extend(rects.iter().copied());
+        page.children.push(frame_id);
+    }
+    assert!(doc.validate().is_ok());
+
+    let mut selection: Vec<NodeId> = rects.clone();
+    selection.push(frame_id);
+    selection.push(inner[0]); // covered by frame_id ancestor
+    selection.push(rects[0]); // duplicate
+    selection.push(inner[2]); // covered by frame_id ancestor
+    assert!(selection.len() > 16);
+
+    let mut expected: Vec<NodeId> = rects.clone();
+    expected.push(frame_id);
+    assert_eq!(doc.dedup_selected_roots(&selection), expected);
+
+    // Descendants of a selected ancestor are dropped regardless of input
+    // order; surviving roots keep first-seen input order in both directions.
+    let mut reversed = selection.clone();
+    reversed.reverse();
+    let got = doc.dedup_selected_roots(&reversed);
+    assert_eq!(got.first(), Some(&rects[0]));
+    assert_eq!(got.len(), expected.len());
+    assert!(got.contains(&frame_id));
+    assert!(!got.contains(&inner[0]) && !got.contains(&inner[2]));
+}
