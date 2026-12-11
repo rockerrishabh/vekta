@@ -1,7 +1,7 @@
 {
   "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
-  "binary_sha256": "fb960ca9730d88d7a300199a1072a8433dd8c7b8f642fb7e7585b64503b59307",
-  "peak_working_set_bytes": 167772160,
+  "binary_sha256": "6462f2a18e65178d4e9c768334e1801c1e90335c589539b48c96a2a1ccead5d1",
+  "peak_working_set_bytes": 171249664,
   "results": [
     {
       "id": "N0",
@@ -37,13 +37,13 @@
       "id": "A5",
       "name": "native Save As via file dialog",
       "status": "PASS",
-      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\docs\\native-save-test.vekta size=931"
+      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\docs\\native-save-test.vekta size=930"
     },
     {
       "id": "A6",
       "name": "Ctrl+S writes authorized file without dialog",
       "status": "PASS",
-      "evidence": "mtime 1796983179.7345774 -> 1796983181.3050618; layers_now=4"
+      "evidence": "mtime 1796984323.3543956 -> 1796984324.8714538; layers_now=4"
     },
     {
       "id": "A7",
@@ -61,25 +61,25 @@
       "id": "B0",
       "name": "fresh document for sustained phase",
       "status": "PASS",
-      "evidence": "boot=discarded-preexisting(ba87f2d7-4780-48cb-b596-c0f09f3ac344) clicked=True"
+      "evidence": "boot=discarded-preexisting(c745a81c-2b91-4d9f-8711-7f5678a0d73a) clicked=True"
     },
     {
       "id": "N1",
       "name": "sustained editing + checkpoint cadence",
       "status": "PASS",
-      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1310 persisted_undo=762 prune_observed=True peak_ws_mb=160.0"
+      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1180 persisted_undo=846 prune_observed=True peak_ws_mb=163.3"
     },
     {
       "id": "N1b",
       "name": "persisted-history pruning past retention boundary",
       "status": "PASS",
-      "evidence": "edits=1400; persisted_undo=762"
+      "evidence": "edits=1400; persisted_undo=846"
     },
     {
       "id": "N2",
       "name": "undo crossing retained boundary (checkpoint-first)",
       "status": "PASS",
-      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1310 -> 2800; persisted_undo=0 persisted_redo=1400"
+      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1180 -> 2600; persisted_undo=200 persisted_redo=1200"
     },
     {
       "id": "N3",
@@ -97,13 +97,13 @@
       "id": "N5",
       "name": "failed checkpoint admission (ACL deny) then recovery",
       "status": "PASS",
-      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\21a69ee5-f78b-4581-b1e7-301744281e54\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3580; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery synced'"
+      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\0722ce28-6be7-4ae4-b38e-4802c8f0cb2d\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3580; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery synced'"
     },
     {
       "id": "N6",
       "name": "stale generation + invalid admission rejected via IPC",
       "status": "PASS",
-      "evidence": "append_stale={'e': 'stale session generation for document 21a69ee5-f78b-4581-b1e7-301744281e54; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document 21a69ee5-f78b-4581-b1e7-301744281e54; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3580', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
+      "evidence": "append_stale={'e': 'stale session generation for document 0722ce28-6be7-4ae4-b38e-4802c8f0cb2d; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document 0722ce28-6be7-4ae4-b38e-4802c8f0cb2d; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3580', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
     },
     {
       "id": "N8",
@@ -127,7 +127,7 @@
       "id": "N10b",
       "name": "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
       "status": "PASS",
-      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; size=50625; prompt_seen=True; orig_sha_unchanged_at_prompt=True; wrong_sha_retire_rejected=True ({'e': 'recovery journal error: original recovery evidence changed since degraded preparation; refusing retirem); keep_clicked=True; orig_intact_after_keep=True"
+      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; size=50837; prompt_seen=True; orig_sha_unchanged_at_prompt=True; wrong_sha_retire_rejected=True ({'e': 'recovery journal error: original recovery evidence changed since degraded preparation; refusing retirem); keep_clicked=True; orig_intact_after_keep=True"
     },
     {
       "id": "N11",
@@ -157,7 +157,7 @@
       "id": "M1",
       "name": "peak memory sample",
       "status": "PASS",
-      "evidence": "peak working set=167772160 bytes (160.0 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
+      "evidence": "peak working set=171249664 bytes (163.3 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
     }
   ]
 }
