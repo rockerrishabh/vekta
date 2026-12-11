@@ -12,7 +12,9 @@ pub use clipboard::{
     build_duplicate_commands, build_paste_commands, copy_selection_to_clipboard,
     parse_clipboard_payload, remap_subtree_fresh_ids,
 };
-pub use command::{COMMAND_SCHEMA_VERSION, EditorCommand, Transaction, TransactionSummary};
+pub use command::{
+    COMMAND_SCHEMA_VERSION, EditorCommand, MIN_RECT_SIZE, Transaction, TransactionSummary,
+};
 pub use error::CoreError;
 pub use format::{
     AssetManifestEntry, HistoryEntry, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES,

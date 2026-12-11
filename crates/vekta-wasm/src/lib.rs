@@ -1675,6 +1675,16 @@ impl VektaWasmEngine {
         Ok(true)
     }
 
+    /// Allowlist + identifier/geometry validation for transient previews
+    /// (S17). Only the four variants `apply_preview_commands` implements
+    /// are accepted; structural/mutation commands are rejected before any
+    /// preview state is stored. Geometry must be finite, at least
+    /// `MIN_RECT_SIZE`, and within the supported magnitude envelope.
+    fn validate_preview_commands(&self, commands: &[EditorCommand]) -> Result<(), JsValue> {
+        vekta_core::ops::validate_preview_commands(self.session.document(), commands)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     /// Sets a transient Inspector transform preview for `node_id` and re-renders the canvas
     /// without mutating `Document`, `revision`, `undo_depth`, or `pending_journal`.
     pub fn preview_inspector_transform(
@@ -1702,6 +1712,7 @@ impl VektaWasmEngine {
             self.render()?;
             return Ok(false);
         }
+        self.validate_preview_commands(&commands)?;
         self.inspector_preview = Some(commands);
         self.render()?;
         Ok(true)
@@ -1713,8 +1724,11 @@ impl VektaWasmEngine {
         &mut self,
         commands_json: &str,
     ) -> Result<bool, JsValue> {
+        vekta_core::ops::check_preview_json_len(commands_json.len())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let commands: Vec<EditorCommand> = serde_json::from_str(commands_json)
             .map_err(|e| JsValue::from_str(&format!("invalid preview commands JSON: {e}")))?;
+        self.validate_preview_commands(&commands)?;
         if commands.is_empty() {
             self.inspector_preview = None;
             self.render()?;

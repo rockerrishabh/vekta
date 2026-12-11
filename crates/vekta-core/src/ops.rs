@@ -4,11 +4,12 @@ use kurbo::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{EditorCommand, MIN_RECT_SIZE};
+use crate::error::CoreError;
 use crate::math::{
     NodePose, normalize_angle_deg, recover_local_pose, resize_with_fixed_anchor, transformed_aabb,
     world_delta_to_local,
 };
-use crate::model::{Document, GuideAxis, Node, NodeId};
+use crate::model::{Document, GuideAxis, MAX_GEOMETRY_MAGNITUDE, Node, NodeId};
 
 /// Alignment options supported for two or more movable selected roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,6 +721,116 @@ pub fn build_rotate_nodes_commands(
         });
     }
     commands
+}
+
+/// Hard bounds for transient Inspector preview input (S17). The byte cap
+/// applies before parsing; the count cap after. Inspector previews are
+/// small by construction (one selection's fill/transform edits).
+pub const MAX_PREVIEW_COMMANDS_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PREVIEW_COMMANDS: usize = 256;
+
+/// Byte-length admission for preview JSON, checked before parsing.
+pub fn check_preview_json_len(len: usize) -> Result<(), CoreError> {
+    if len > MAX_PREVIEW_COMMANDS_JSON_BYTES {
+        return Err(CoreError::InvalidDocument(format!(
+            "preview commands JSON exceeds the maximum size of {MAX_PREVIEW_COMMANDS_JSON_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Allowlist + identifier/geometry validation for transient previews.
+/// Only the four variants `apply_preview_commands` implements are
+/// accepted; structural/mutation commands are rejected. Geometry must
+/// be finite, at least `MIN_RECT_SIZE`, and within the supported
+/// magnitude envelope. Pure and host-testable; the WASM boundary maps
+/// these typed errors to JS values.
+pub fn validate_preview_commands(
+    doc: &Document,
+    commands: &[EditorCommand],
+) -> Result<(), CoreError> {
+    if commands.len() > MAX_PREVIEW_COMMANDS {
+        return Err(CoreError::InvalidDocument(format!(
+            "preview command count {} exceeds the maximum of {MAX_PREVIEW_COMMANDS}",
+            commands.len()
+        )));
+    }
+    for command in commands {
+        match command {
+            EditorCommand::SetNodeTransform {
+                node_id,
+                x,
+                y,
+                width,
+                height,
+                rotation_deg,
+            } => {
+                if !doc.nodes.contains_key(node_id) {
+                    return Err(CoreError::NodeNotFound(*node_id));
+                }
+                if ![*x, *y, *width, *height, *rotation_deg]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *node_id,
+                        reason: "preview geometry must be finite".to_string(),
+                    });
+                }
+                if *width < MIN_RECT_SIZE || *height < MIN_RECT_SIZE {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *node_id,
+                        reason: "preview dimensions below minimum size".to_string(),
+                    });
+                }
+                if [*x, *y, *width, *height]
+                    .iter()
+                    .any(|v| v.abs() > MAX_GEOMETRY_MAGNITUDE)
+                {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *node_id,
+                        reason: "preview geometry exceeds supported magnitude".to_string(),
+                    });
+                }
+            }
+            EditorCommand::SetFill { node_ids, .. } | EditorCommand::ClearFill { node_ids } => {
+                for node_id in node_ids {
+                    if !doc.nodes.contains_key(node_id) {
+                        return Err(CoreError::NodeNotFound(*node_id));
+                    }
+                }
+            }
+            EditorCommand::ResizePage {
+                page_id,
+                width,
+                height,
+            } => {
+                if !matches!(doc.nodes.get(page_id), Some(Node::Page(_))) {
+                    return Err(CoreError::NotAPage(*page_id));
+                }
+                if !width.is_finite()
+                    || !height.is_finite()
+                    || *width < MIN_RECT_SIZE
+                    || *height < MIN_RECT_SIZE
+                    || width.abs() > MAX_GEOMETRY_MAGNITUDE
+                    || height.abs() > MAX_GEOMETRY_MAGNITUDE
+                {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *page_id,
+                        reason: "preview page dimensions invalid".to_string(),
+                    });
+                }
+            }
+            _ => {
+                return Err(CoreError::InvalidDocument(
+                    "preview command not allowed: only SetNodeTransform, SetFill, \
+                     ClearFill and ResizePage may be previewed"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Applies transient Inspector/interaction preview commands (`SetNodeTransform`, `SetFill`,
