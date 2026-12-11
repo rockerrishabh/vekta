@@ -294,6 +294,34 @@ export function EditorShell() {
     snapshotSha256: string;
     newDocumentId: string;
   } | null>(null);
+  // PR4D RLC-01 boundary tracking: acked depths mirror what snapshot+journal
+  // replay would reconstruct; checkpoint baselines record live-vs-retained
+  // depths at the last successful checkpoint. Undo/redo journal records are
+  // replay-safe only while live depth stays above the pruned-away count.
+  const ackedUndoDepthRef = useRef(0);
+  const ackedRedoDepthRef = useRef(0);
+  const checkpointLiveUndoRef = useRef(0);
+  const checkpointLiveRedoRef = useRef(0);
+  const checkpointRetainedUndoRef = useRef(0);
+  const checkpointRetainedRedoRef = useRef(0);
+
+  const recordCheckpointBaselines = useCallback(
+    (snapshotJson: string, liveUndoAtExport: number, liveRedoAtExport: number) => {
+      try {
+        const parsed = JSON.parse(snapshotJson) as {
+          undo_stack?: unknown[];
+          redo_stack?: unknown[];
+        };
+        checkpointRetainedUndoRef.current = parsed.undo_stack?.length ?? 0;
+        checkpointRetainedRedoRef.current = parsed.redo_stack?.length ?? 0;
+        checkpointLiveUndoRef.current = liveUndoAtExport;
+        checkpointLiveRedoRef.current = liveRedoAtExport;
+      } catch {
+        // Keep previous baselines; boundary forcing stays conservative.
+      }
+    },
+    [],
+  );
   const currentFileFingerprintRef = useRef<string | null>(null);
   const lastSaveConflictRef = useRef(false);
 
@@ -398,11 +426,10 @@ export function EditorShell() {
     return parsed;
   }, []);
 
-  const maybeCompactRecovery = useCallback(async () => {
+  const runRecoveryCompaction = useCallback(async (): Promise<boolean> => {
     const eng = engineRef.current;
-    if (!eng || !isTauriRuntime()) return;
-    if (recoveryCompactionRunningRef.current) return;
-    if (txSinceCheckpointRef.current < RECOVERY_COMPACTION_TX_INTERVAL) return;
+    if (!eng || !isTauriRuntime()) return false;
+    if (recoveryCompactionRunningRef.current) return false;
 
     recoveryCompactionRunningRef.current = true;
     const prevCount = txSinceCheckpointRef.current;
@@ -415,19 +442,29 @@ export function EditorShell() {
         currentFilePathRef.current ?? recoveredFilePathRef.current,
         createdAt !== null ? BigInt(createdAt) : null,
       );
+      const liveUndoAtExport = ackedUndoDepthRef.current;
+      const liveRedoAtExport = ackedRedoDepthRef.current;
       txSinceCheckpointRef.current = 0;
       await recoveryCompactCheckpointNative(generation, ckptRev, snapshotJson);
-      if (sessionGenerationRef.current !== generation || engineRef.current !== eng) return;
+      if (sessionGenerationRef.current !== generation || engineRef.current !== eng) return false;
+      recordCheckpointBaselines(snapshotJson, liveUndoAtExport, liveRedoAtExport);
       setRecoveryError(null);
+      return true;
     } catch (err) {
       if (sessionGenerationRef.current === generation && engineRef.current === eng) {
         txSinceCheckpointRef.current = Math.max(txSinceCheckpointRef.current, prevCount);
         setRecoveryError(err instanceof Error ? err.message : String(err));
       }
+      return false;
     } finally {
       recoveryCompactionRunningRef.current = false;
     }
-  }, []);
+  }, [recordCheckpointBaselines]);
+
+  const maybeCompactRecovery = useCallback(async () => {
+    if (txSinceCheckpointRef.current < RECOVERY_COMPACTION_TX_INTERVAL) return;
+    await runRecoveryCompaction();
+  }, [runRecoveryCompaction]);
 
   const flushRecoveryQueue = useCallback(async () => {
     const eng = engineRef.current;
@@ -438,12 +475,43 @@ export function EditorShell() {
     }
     recoveryQueueRunningRef.current = true;
     let activeGeneration: string | null = null;
+    let boundaryCrossed = false;
     try {
       do {
         recoveryFlushNeededRef.current = false;
         const recordsJson = eng.unacked_journal_records_json();
         const records = JSON.parse(recordsJson) as unknown[];
         if (records.length === 0) break;
+
+        // RLC-01 boundary simulation over this batch, from acked depths:
+        // an Undo/Redo record is replay-safe only while the simulated
+        // live depth stays above the count pruned away at checkpoint.
+        const droppedUndo = Math.max(
+          0,
+          checkpointLiveUndoRef.current - checkpointRetainedUndoRef.current,
+        );
+        const droppedRedo = Math.max(
+          0,
+          checkpointLiveRedoRef.current - checkpointRetainedRedoRef.current,
+        );
+        let simUndo = ackedUndoDepthRef.current;
+        let simRedo = ackedRedoDepthRef.current;
+        let crossedThisBatch = false;
+        for (const record of records as Array<{ action?: { kind?: string } }>) {
+          const kind = record.action?.kind ?? "apply_transaction";
+          if (kind === "undo") {
+            if (simUndo <= droppedUndo) crossedThisBatch = true;
+            simUndo = Math.max(0, simUndo - 1);
+            simRedo += 1;
+          } else if (kind === "redo") {
+            if (simRedo <= droppedRedo) crossedThisBatch = true;
+            simRedo = Math.max(0, simRedo - 1);
+            simUndo += 1;
+          } else {
+            simUndo += 1;
+            simRedo = 0;
+          }
+        }
 
         const targetDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
         const generation = sessionGenerationRef.current;
@@ -461,9 +529,19 @@ export function EditorShell() {
           continue;
         }
         eng.ack_journal_revision(targetDocId, BigInt(ackedRevision));
+        ackedUndoDepthRef.current = simUndo;
+        ackedRedoDepthRef.current = simRedo;
+        if (crossedThisBatch) boundaryCrossed = true;
         setRecoveryPendingCount(eng.pending_journal_count());
         setRecoveryError(null);
       } while (recoveryFlushNeededRef.current);
+      // RLC-01: if this flush crossed the retained-history boundary, establish
+      // a fresh compatible checkpoint immediately (queue is drained, so the
+      // snapshot covers exactly the acked state) instead of waiting for the
+      // periodic interval.
+      if (boundaryCrossed) {
+        await runRecoveryCompaction();
+      }
       await maybeCompactRecovery();
     } catch (err) {
       if (engineRef.current === eng && sessionGenerationRef.current === activeGeneration) {
@@ -474,7 +552,7 @@ export function EditorShell() {
     } finally {
       recoveryQueueRunningRef.current = false;
     }
-  }, [maybeCompactRecovery]);
+  }, [maybeCompactRecovery, runRecoveryCompaction]);
 
   const initNativeRecoverySnapshot = useCallback(
     async (
@@ -490,13 +568,18 @@ export function EditorShell() {
           createdAt !== null ? BigInt(createdAt) : null,
         );
         await recoveryInitSnapshotNative(snapshotJson, generation);
+        recordCheckpointBaselines(
+          snapshotJson,
+          ackedUndoDepthRef.current,
+          ackedRedoDepthRef.current,
+        );
         setRecoveryError(null);
       } catch (err) {
         setRecoveryError(err instanceof Error ? err.message : String(err));
         throw err;
       }
     },
-    [],
+    [recordCheckpointBaselines],
   );
 
   const activateNativeRecoverySession = useCallback(
@@ -894,6 +977,8 @@ export function EditorShell() {
       }
       setNativeSessionReady(false);
       eng.new_untitled();
+      ackedUndoDepthRef.current = 0;
+      ackedRedoDepthRef.current = 0;
       txSinceCheckpointRef.current = 0;
       lastRevisionTrackedRef.current = 0;
       createdAtUnixMsRef.current = null;
@@ -937,6 +1022,8 @@ export function EditorShell() {
       }
       setNativeSessionReady(false);
       eng.load_document_json(loaded.document_json, true);
+      ackedUndoDepthRef.current = 0;
+      ackedRedoDepthRef.current = 0;
       const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
       txSinceCheckpointRef.current = 0;
       lastRevisionTrackedRef.current = loadedDoc.revision ?? 0;
@@ -1040,6 +1127,8 @@ export function EditorShell() {
           }
           setNativeSessionReady(false);
           eng.load_document_json(loaded.document_json, true);
+          ackedUndoDepthRef.current = 0;
+          ackedRedoDepthRef.current = 0;
           const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
           txSinceCheckpointRef.current = 0;
           lastRevisionTrackedRef.current = loadedDocument.revision ?? 0;
@@ -1468,8 +1557,14 @@ export function EditorShell() {
       try {
         eng.load_recovery_json(bundle.bundle_json);
         const parsedBundle = JSON.parse(bundle.bundle_json) as {
-          snapshot?: { created_at_unix_ms?: number | null };
+          snapshot?: {
+            created_at_unix_ms?: number | null;
+            undo_stack?: unknown[];
+            redo_stack?: unknown[];
+          };
         };
+        ackedUndoDepthRef.current = parsedBundle.snapshot?.undo_stack?.length ?? 0;
+        ackedRedoDepthRef.current = parsedBundle.snapshot?.redo_stack?.length ?? 0;
         const recoveredPath = bundle.file_path;
         const recoveredCreatedAt = parsedBundle.snapshot?.created_at_unix_ms ?? null;
         // S13: the recovered path is informational metadata only. It must
@@ -1513,6 +1608,8 @@ export function EditorShell() {
         degradedOriginalRef.current = null;
         setPendingRecovery(null);
         txSinceCheckpointRef.current = 0;
+        ackedUndoDepthRef.current = 0;
+        ackedRedoDepthRef.current = 0;
         await activateNativeRecoverySession(eng, null, null);
         setNativeSessionReady(true);
       } catch (err) {
