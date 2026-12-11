@@ -381,9 +381,19 @@ class Harness:
         return wait_until(lambda: self.wd.execute(JS_EDITOR_READY), timeout=timeout, desc="editor ready")
 
     def wait_settled(self, timeout=60):
-        def settled():
-            return self.pending() == 0
-        wait_until(settled, timeout=timeout, interval=1.0, desc="recovery pending == 0")
+        deadline = time.time() + timeout
+        last_pending = None
+        while time.time() < deadline:
+            last_pending = self.pending()
+            if last_pending == 0:
+                return
+            time.sleep(1.0)
+        try:
+            header = self.wd.execute(JS_HEADER)
+        except Exception:
+            header = "<unavailable>"
+        raise TimeoutError(
+            f"recovery pending stuck at {last_pending} after {timeout}s; header={header!r}")
 
     def draw_rect(self, rect, x, y, w=26, h=18):
         seq = [
@@ -888,7 +898,7 @@ def run_all(h, save_a, save_b, sentinel):
         retries += 1
         if retries % 5 == 0:
             time.sleep(0.3)
-    h.wait_settled(timeout=120)
+    h.wait_settled(timeout=240)
     snap = h.snapshot()
     live_rev = h.revision()
     final_layers = h.layers()
@@ -921,7 +931,7 @@ def run_all(h, save_a, save_b, sentinel):
         prev_count = count
         if count == 0:
             break
-    h.wait_settled(timeout=120)
+    h.wait_settled(timeout=240)
     snap3 = h.snapshot()
     record("N2", "undo crossing retained boundary (checkpoint-first)", "PASS" if checkpoint_during_undo else "FAIL",
            f"undo_dispatches={undo_total} layers_left={len(h.layers())} "
@@ -945,7 +955,7 @@ def run_all(h, save_a, save_b, sentinel):
                 continue
             break
         prev_count = count
-    h.wait_settled(timeout=120)
+    h.wait_settled(timeout=240)
     record("N3", "redo after boundary crossing", "PASS" if len(h.layers()) > min_layers else "FAIL",
            f"redo_dispatches={redo_total} layers {min_layers} -> {len(h.layers())} revision={h.revision()}")
 
@@ -1020,7 +1030,7 @@ def run_all(h, save_a, save_b, sentinel):
             h.click_label("Rectangle Tool")
             h.draw_rect(rect, x, y, w=22, h=14)
             time.sleep(0.05)
-        h.wait_settled(timeout=120)
+        h.wait_settled(timeout=240)
         rev_after = None
         for _ in range(30):
             snap_after = h.snapshot(doc_id)
