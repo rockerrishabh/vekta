@@ -428,6 +428,12 @@ pub const MAX_RECOVERY_WORK_UNITS: u64 = 16_000_000;
 const RECOVERY_WORK_PER_RECORD: u64 = 2;
 const RECOVERY_WORK_PER_COMMAND: u64 = 4;
 const RECOVERY_WORK_PER_SUBTREE_NODE: u64 = 2;
+/// Per node-id charge for multi-node command handlers (SetFill,
+/// ClearFill, MoveNodes, DeleteNodes, ReparentNodes): each id drives
+/// dedup, locked/ancestor walks and world-transform lookups in the
+/// applier, which the per-command base charge alone would understate
+/// by orders of magnitude for selection-sized commands (PR4B review).
+const RECOVERY_WORK_PER_NODE_ID: u64 = 32;
 /// Journal bytes are charged at 1 unit per this many bytes: serde
 /// parsing throughput is far higher per byte than a node clone/validate
 /// step, and the 64 MiB journal cap then bounds parse charging to
@@ -509,10 +515,22 @@ pub(crate) fn transaction_work_units(tx: &Transaction) -> u64 {
     let mut units = 0u64;
     for command in &tx.commands {
         units = units.saturating_add(RECOVERY_WORK_PER_COMMAND);
-        if let EditorCommand::InsertSubtree { nodes, .. } = command {
-            units = units.saturating_add(
-                (nodes.len() as u64).saturating_mul(RECOVERY_WORK_PER_SUBTREE_NODE),
-            );
+        match command {
+            EditorCommand::InsertSubtree { nodes, .. } => {
+                units = units.saturating_add(
+                    (nodes.len() as u64).saturating_mul(RECOVERY_WORK_PER_SUBTREE_NODE),
+                );
+            }
+            EditorCommand::SetFill { node_ids, .. }
+            | EditorCommand::ClearFill { node_ids }
+            | EditorCommand::MoveNodes { node_ids, .. }
+            | EditorCommand::DeleteNodes { node_ids }
+            | EditorCommand::ReparentNodes { node_ids, .. } => {
+                units = units.saturating_add(
+                    (node_ids.len() as u64).saturating_mul(RECOVERY_WORK_PER_NODE_ID),
+                );
+            }
+            _ => {}
         }
     }
     units

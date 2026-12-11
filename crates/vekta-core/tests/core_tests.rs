@@ -4438,3 +4438,39 @@ fn journal_undo_replay_within_retained_history_ok_beyond_retained_fails() {
         "undo beyond retained boundary must fail replay, got {err:?}"
     );
 }
+
+#[test]
+fn recovery_meter_charges_per_node_id_for_multi_node_commands() {
+    // PR4B accounting review: a ReparentNodes record carrying 5,000 ids
+    // previously charged only the 4-unit base; handler work (dedup,
+    // locked/ancestor walks, world transforms per root) is per-id.
+    let (doc, _page, _rect) = s02_doc_at_revision(0);
+    let mut tx = Transaction::new(
+        0,
+        "reparent-many",
+        vec![EditorCommand::ReparentNodes {
+            node_ids: (0..5_000).map(|_| NodeId::new()).collect(),
+            new_parent_id: doc.pages[0],
+            index: None,
+        }],
+    );
+    tx.transaction_id = TransactionId::new();
+    let record = RecoveryRecord {
+        document_id: doc.id,
+        transaction_id: tx.transaction_id,
+        base_revision: 0,
+        resulting_revision: 1,
+        action: RecoveryRecordKind::ApplyTransaction { transaction: tx },
+    };
+    let mut meter = vekta_core::RecoveryWorkMeter::with_limit(100_000);
+    let err = vekta_core::validate_recovery_records(&[record], doc.id, 0, &mut meter).unwrap_err();
+    assert!(
+        matches!(err, CoreError::RecoveryBudgetExhausted { .. }),
+        "5000 node ids must charge 160,000+ units and fail closed, got {err:?}"
+    );
+    assert_eq!(
+        meter.consumed(),
+        2,
+        "record charge applied, command charge refused atomically"
+    );
+}
