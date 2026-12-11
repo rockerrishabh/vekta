@@ -228,6 +228,7 @@ export function EditorShell() {
   const [activeBackend, setActiveBackend] = useState<ActiveBackend>("initializing");
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
+  const [startupError, setStartupError] = useState<string | null>(null);
   const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
   // Informational historical path from recovery metadata. Deliberately NOT
   // an authorized save destination (S13): saving requires a fresh native
@@ -616,7 +617,16 @@ export function EditorShell() {
   useEffect(() => {
     let disposed = false;
     async function boot() {
-      await initWasm();
+      try {
+        await initWasm();
+      } catch (err) {
+        // Startup failure must surface explicitly (5.4): previously this
+        // rejection left the app on "Initializing…" forever.
+        if (!disposed) {
+          setStartupError(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
       if (disposed) return;
       const eng = new VektaWasmEngine();
       engineRef.current = eng;
@@ -1682,6 +1692,18 @@ export function EditorShell() {
     setRenderPref(nextPreference);
     setGpuManualRetrySignal((signal) => signal + 1);
   };
+
+  if (startupError) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-zinc-950 p-6 text-center text-sm text-zinc-300">
+        <h1 className="text-lg font-semibold text-white">Failed to start Vekta</h1>
+        <p className="max-w-lg text-zinc-400">{startupError}</p>
+        <Button variant="default" onClick={() => window.location.reload()}>
+          Reload
+        </Button>
+      </div>
+    );
+  }
 
   if (!engine || !view) {
     return (
