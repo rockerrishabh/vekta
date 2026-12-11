@@ -44,6 +44,13 @@ def record(sid, name, status, evidence):
     RESULTS.append({"id": sid, "name": name, "status": status,
                     "evidence": str(evidence)[:2000]})
     print(f"[{status}] {sid} {name}: {str(evidence)[:300]}", flush=True)
+    # Flush incrementally so a harness/host restart cannot lose completed
+    # scenario evidence (final write_results() overwrites with metadata).
+    try:
+        RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        RESULTS_PATH.write_text(json.dumps({"results": RESULTS}, indent=2), encoding="utf-8")
+    except Exception:
+        pass
     return status
 
 
@@ -586,7 +593,12 @@ def main():
         import traceback
         traceback.print_exc()
     finally:
-        cleanup(h, sentinel)
+        # Persist evidence before cleanup; cleanup must never lose results.
+        write_results(h, args)
+        try:
+            cleanup(h, sentinel)
+        except Exception:
+            pass
         write_results(h, args)
     failed = [r for r in RESULTS if r["status"] == "FAIL"]
     print(f"done: {len(RESULTS)} scenarios, {len(failed)} FAIL")
@@ -626,8 +638,11 @@ def cleanup(h, sentinel):
     for name in h.test_doc_dirs:
         d = h.rec_root / name
         if d.is_dir():
-            run(["powershell", "-NoProfile", "-Command",
-                 f"Remove-Item -LiteralPath '{d}' -Recurse -Force -ErrorAction SilentlyContinue"], timeout=60)
+            try:
+                run(["powershell", "-NoProfile", "-Command",
+                     f"Remove-Item -LiteralPath '{d}' -Recurse -Force -ErrorAction SilentlyContinue"], timeout=60)
+            except Exception:
+                pass
     meta = h.active_meta()
     if meta and meta.get("document_id") in h.test_doc_dirs:
         p = h.rec_root / "active.json"
