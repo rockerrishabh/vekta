@@ -174,3 +174,31 @@ retained and regression-tested).
 - [ ] Alpha entry criteria per runbook; beta/stable additionally
       require the qualifications listed there. No tag is created
       by this PR.
+
+## Post-merge status (2026-12-11)
+
+PR #33 was merged by merge commit (`gh pr merge --merge`, no
+branch deletion): **`49bbd2b401cb94b6b92ee3919517607f4333932875b9e253dfddd3cd4cac8ee6`**
+(tree identical to qualified head `1f09f65…`). Hosted CI executed
+and passed on PR and main: Windows Verify & Package, Rust MSRV
+(1.100.1), Bounded Rust Parser Fuzz (Ubuntu), Forced GPU Device
+Loss (Playwright). Three genuine hosted-only defects were fixed
+during verification with renewed checks on each resulting head:
+missing `tool:` input on the GPU workflow's wasm-pack install
+action; `Copy-Item` staging into the nonexistent gitignored
+`src/wasm-pkg/` directory; headless-shell WebGPU adapter absence
+resolved with env-gated SwiftShader launch flags in the GPU
+workflow only. Post-merge commits on `main` add the WASM
+runtime deep-hierarchy spot check
+(`tests/ui/deep-hierarchy-runtime.spec.ts`, PASSED) and these
+reconciliations. Remaining P1/P2 items persist as individually
+tracked maintenance work (see residual matrix release-impact
+classifications) — none marked fixed where they are not.
+Retained targeted qualifications: S14 timed interruption, S06
+historical replay compatibility, lifecycle concurrency, WASM
+runtime hierarchy/recovery spot checks. Optional Cargo.toml
+optimizations are deferred to a separate post-merge change.
+M03 entry gates are met and the five architecture rules adopted
+(`m03-architecture-preparation.md` status); M03 feature work
+awaits explicit maintainer authorization. No tags or releases
+were created; remote branches were not deleted.

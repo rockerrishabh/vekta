@@ -1076,3 +1076,35 @@ of `fb960ca9…59307`): **26/26 PASS**, peak working set 163.3 MiB.
 Final candidate: `integrate/pre-m03-remediation-candidate`.
 Hosted CI (Verify & Package, MSRV 1.100.1, Ubuntu fuzz smoke,
 GPU Qualification) remains to execute on push — maintainer-owned.
+
+## Post-merge addendum (PR #33, 2026-12-11)
+
+PR #33 merged via merge commit `49bbd2b` (tree identical to
+qualified head `1f09f65`). Repository object format verified
+SHA-256 on both sides (64-hex identifiers correct). Hosted CI
+executed and **PASS** on PR and main: Windows Verify & Package,
+Rust MSRV (1.100.1), Bounded Rust Parser Fuzz (Ubuntu), Forced
+GPU Device Loss (Playwright). Three genuine hosted-only defects
+were found and fixed during verification, each with renewed
+verification on the resulting head: (1) GPU workflow's
+wasm-pack install action missing its `tool:` input; (2) FI
+staging `Copy-Item` failing because gitignored `src/wasm-pkg/`
+does not exist on fresh checkout (now created explicitly);
+(3) headless shell exposing no WebGPU adapter (test skipped →
+hard-fail by design), fixed with env-gated SwiftShader launch
+flags set only by the GPU workflow (locally verified headless
+pass before push). Post-merge WASM runtime spot check executed:
+`tests/ui/deep-hierarchy-runtime.spec.ts` drives the shipping
+engine to the 256 depth limit in Chromium with atomic rejection
+and post-boundary responsiveness — **PASSED**. Retained tracked
+qualifications: S14 timed kill-during-save/asset-staging
+interruption, S06 historical-binary replay compatibility,
+lifecycle concurrency races, continued WASM runtime spot checks.
+Optional Cargo.toml optimizations (dev-profile graphics deps,
+default-members, release LTO/strip/wasm-release profile,
+dependency grouping) deferred to a separate post-merge change;
+uuid `js` feature verified already enabled at the `vekta-core`
+manifest level. M03 entry gates: **met** (see
+`m03-architecture-preparation.md` status). No tags/releases
+created; branches not auto-deleted; M03 feature work awaits
+explicit maintainer authorization.
