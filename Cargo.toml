@@ -23,7 +23,7 @@ thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
 vello_gpu = { version = "0.5.0", default-features = false, features = ["wgpu"] }
-wgpu = "30.0.2"
+wgpu = "31.0.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
