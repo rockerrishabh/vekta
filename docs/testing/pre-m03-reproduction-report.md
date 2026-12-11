@@ -1058,3 +1058,21 @@ blockers remain. `dd0f703` is preserved as the comparison
 candidate; native infrastructure commits sit on
 `test/native-runtime-qualification` above it. No merge, push,
 tag, or release was performed.
+
+**Final-head confirmation:** the complete local verification
+suite was re-executed on the exact integration candidate head
+(workspace tests, release core 82/82, clippy, fmt, schemas,
+versions, wasm32, cargo-deny, frontend typecheck/lint/format,
+Playwright 30 passed + 1 skipped, production WASM isolation
+scans clean, NSIS build clean). The retirement-prompt follow-up
+established that the prompt does appear after degraded Save As
+(the earlier harness searched for the substring "retire", which
+never occurs in the dialog text): original evidence stays
+byte-identical, wrong-digest retirement is rejected natively,
+Keep files preserves, and only explicit Remove deletes the
+original. The native harness was rerun against the final-head
+NSIS binary (SHA-256 `6462f2a1…ad5d1`, a source-identical rebuild
+of `fb960ca9…59307`): **26/26 PASS**, peak working set 163.3 MiB.
+Final candidate: `integrate/pre-m03-remediation-candidate`.
+Hosted CI (Verify & Package, MSRV 1.100.1, Ubuntu fuzz smoke,
+GPU Qualification) remains to execute on push — maintainer-owned.

@@ -33,9 +33,11 @@ Stack (oldest to newest; full hashes in `git log`):
   evidence only — zero production-code changes**
   (`tests/native/native_runtime_qualification.py`, results JSON,
   ledger + matrix updates, this manifest, native-qualification
-  instructions). The qualified binary is therefore byte-identical
-  in production code to the `dd0f703` binary
-  (SHA-256 `fb960ca9…59307`).
+  instructions). The qualified binary is therefore production-
+  identical to the `dd0f703` binary (SHA-256 `fb960ca9…59307`);
+  the final-head NSIS rebuild (`6462f2a1…ad5d1`, build-variance
+  bytes only) was re-qualified 26/26 against the exact candidate
+  binary before this manifest was finalized.
 
 Diff size at `dd0f703`: 88 files, +8,160/−360 vs `main`
 (46 commits). Native delta adds tests/docs only.
