@@ -1,0 +1,37 @@
+name: Setup pnpm
+description: Install the pinned pnpm from packageManager and expose its store path
+outputs:
+  store-path:
+    description: pnpm store path
+    value: ${{ steps.pnpm-setup.outputs.store-path }}
+runs:
+  using: composite
+  steps:
+    - name: Setup pnpm
+      id: pnpm-setup
+      shell: pwsh
+      run: |
+        $pkgMgr = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager
+        if ($pkgMgr -notmatch '^pnpm@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+.+)?$') {
+          throw "Unexpected packageManager '$pkgMgr' in package.json; expected pnpm@<version>."
+        }
+        $pnpmVer = $Matches[1]
+        npm install -g --no-audit --no-fund --allow-scripts=pnpm "pnpm@$pnpmVer"
+        if ($LASTEXITCODE -ne 0) {
+          throw "Failed to install pnpm@$pnpmVer via npm (exit code $LASTEXITCODE)."
+        }
+        $npmPrefix = (npm prefix -g).Trim()
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($npmPrefix)) {
+          throw "Failed to resolve npm global prefix."
+        }
+        $npmPrefix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $installedPnpm = Join-Path $npmPrefix "pnpm.cmd"
+        $actualVer = (& $installedPnpm --version).Trim()
+        if ($LASTEXITCODE -ne 0 -or $actualVer -cne $pnpmVer) {
+          throw "Expected pnpm $pnpmVer at '$installedPnpm', got '$actualVer'."
+        }
+        $storePath = (& $installedPnpm store path).Trim()
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storePath)) {
+          throw "Failed to resolve pnpm store path."
+        }
+        "store-path=$storePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
