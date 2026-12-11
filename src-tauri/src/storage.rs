@@ -325,6 +325,15 @@ pub fn save_vekta_file_with_assets_fenced(
 
     let (temp, saved) =
         prepare_vekta_archive(dest, document, app_version, existing_created_at, assets)?;
+    // 4.5: identity of the exact archive we are about to persist. The
+    // post-persist fingerprint must match THIS, never merely whatever a
+    // later external writer left at the destination.
+    let expected_fingerprint = fingerprint_file(temp.path())?.ok_or_else(|| {
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "prepared archive disappeared before persistence",
+        ))
+    })?;
     let current = fingerprint_file(dest)?;
     if current != observed {
         return Ok(FencedSaveResult::Conflict {
@@ -332,12 +341,22 @@ pub fn save_vekta_file_with_assets_fenced(
         });
     }
     let saved = persist_vekta_archive(dest, temp, saved)?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if FORCE_POST_PERSIST_REPLACEMENT.with(Cell::get) {
+        fs::write(dest, b"external replacement")?;
+    }
     let fingerprint = fingerprint_file(dest)?.ok_or_else(|| {
         StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "saved document disappeared before fingerprinting",
         ))
     })?;
+    if fingerprint != expected_fingerprint {
+        return Err(StorageError::Io(std::io::Error::other(format!(
+            "saved document changed during save: expected fingerprint {expected_fingerprint}, \
+             found {fingerprint}; the save is not confirmed and the document remains unsaved"
+        ))));
+    }
     Ok(FencedSaveResult::Saved { saved, fingerprint })
 }
 
@@ -419,6 +438,26 @@ where
     F: FnOnce() -> T,
 {
     FORCE_PERSIST_FAILURE.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static FORCE_POST_PERSIST_REPLACEMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with an external replacement of the destination injected
+/// immediately after persist (4.5 fault state), then restores the flag.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn with_forced_post_persist_replacement<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    FORCE_POST_PERSIST_REPLACEMENT.with(|flag| {
         let previous = flag.replace(true);
         let result = f();
         flag.set(previous);

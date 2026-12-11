@@ -11,7 +11,7 @@ use vekta_core::{
 use vekta_desktop_lib::storage::{
     FencedSaveResult, RecoveryStore, StorageError, fingerprint_file, open_vekta_file,
     save_vekta_file, save_vekta_file_with_assets, save_vekta_file_with_assets_fenced,
-    with_forced_persist_failure,
+    with_forced_persist_failure, with_forced_post_persist_replacement,
 };
 
 const TEST_GENERATION: &str = "test-generation";
@@ -2463,4 +2463,74 @@ fn pr4d1_failed_checkpoint_preserves_previous_snapshot_and_journal() {
         fs::read(doc_dir.join("journal.jsonl")).unwrap_or_default(),
         journal_before
     );
+}
+
+// ---------------------------------------------------------- 4.5 save fingerprint identity
+
+#[test]
+fn fenced_save_fingerprint_identifies_exact_archive_and_rejects_external_replacement() {
+    let dir = TempDir::new().unwrap();
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "create",
+            vec![EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let document = session.document().clone();
+
+    // Happy path: returned fingerprint is the destination's actual hash.
+    let dest = dir.path().join("saved.vekta");
+    let result = save_vekta_file_with_assets_fenced(
+        &dest,
+        document.clone(),
+        "0.1.0",
+        None,
+        BTreeMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    let FencedSaveResult::Saved {
+        fingerprint,
+        saved: _,
+    } = result
+    else {
+        panic!("expected Saved");
+    };
+    assert_eq!(Some(fingerprint.clone()), fingerprint_file(&dest).unwrap());
+    assert_eq!(fingerprint, sha256_hex(&fs::read(&dest).unwrap()));
+
+    // Fault state: external replacement lands between persist and
+    // post-save verification. The save must fail loudly — never Saved
+    // with the external file's fingerprint.
+    let dest2 = dir.path().join("replaced.vekta");
+    let err = with_forced_post_persist_replacement(|| {
+        save_vekta_file_with_assets_fenced(
+            &dest2,
+            document.clone(),
+            "0.1.0",
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+        )
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("changed during save"),
+        "expected fingerprint-mismatch error, got {err:?}"
+    );
+    assert_eq!(fs::read(&dest2).unwrap(), b"external replacement");
 }
