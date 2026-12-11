@@ -38,6 +38,7 @@ enum ActiveTool {
     Select,
     Rectangle,
     Frame,
+    Hand,
 }
 
 #[derive(Debug, Clone)]
@@ -565,6 +566,7 @@ impl VektaWasmEngine {
         self.tool = match tool {
             "rectangle" => ActiveTool::Rectangle,
             "frame" => ActiveTool::Frame,
+            "hand" => ActiveTool::Hand,
             _ => ActiveTool::Select,
         };
         self.gesture = GestureState::Idle;
@@ -592,7 +594,9 @@ impl VektaWasmEngine {
         click_count: u32,
     ) -> Result<String, JsValue> {
         let _ = alt;
-        if button == 1 || (button == 0 && self.space_pan) {
+        if button == 1
+            || (button == 0 && (self.space_pan || matches!(self.tool, ActiveTool::Hand)))
+        {
             self.gesture = GestureState::Panning {
                 last_css: Point::new(css_x, css_y),
             };
@@ -631,6 +635,14 @@ impl VektaWasmEngine {
                     is_frame: true,
                 };
                 cursor = "crosshair";
+            }
+            ActiveTool::Hand => {
+                // Normally handled by the early pan branch above; kept
+                // exhaustive and harmless if reached.
+                self.gesture = GestureState::Panning {
+                    last_css: Point::new(css_x, css_y),
+                };
+                cursor = "grabbing";
             }
             ActiveTool::Select => {
                 if let Some(control) = self.hit_test_selection_controls(doc_pt) {
@@ -1469,6 +1481,7 @@ impl VektaWasmEngine {
             ActiveTool::Select => "select",
             ActiveTool::Rectangle => "rectangle",
             ActiveTool::Frame => "frame",
+            ActiveTool::Hand => "hand",
         };
         if let Some(mutation) = committed_mutation {
             self.finalize_committed_mutation(mutation);
@@ -1530,6 +1543,7 @@ impl VektaWasmEngine {
         let (kind, angle_deg, css_cursor): (&'static str, f64, String) = match &self.gesture {
             GestureState::Panning { .. } => ("hand_closed", 0.0, "grabbing".to_string()),
             _ if self.space_pan => ("hand_open", 0.0, "grab".to_string()),
+            _ if matches!(self.tool, ActiveTool::Hand) => ("hand_open", 0.0, "grab".to_string()),
             GestureState::CreatingShape { .. } | GestureState::Marquee { .. } => {
                 ("crosshair", 0.0, "crosshair".to_string())
             }
