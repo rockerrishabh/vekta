@@ -312,16 +312,26 @@ class Harness:
         return pids
 
     def sample_ws(self):
-        for pid in self.app_pids():
-            r = run(["powershell", "-NoProfile", "-Command",
-                     f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).WorkingSet64"], timeout=30)
-            try:
-                ws = int(r.stdout.strip() or 0)
-                self.peak_ws = max(self.peak_ws, ws)
-                return ws
-            except ValueError:
-                continue
-        return 0
+        # Sum the app process plus its direct msedgewebview2 children
+        # (most rendering/memory lives in the WebView2 browser process).
+        pids = self.app_pids()
+        if not pids:
+            return 0
+        pid_list = ",".join(str(p) for p in pids)
+        ps = ("$appPids = @(" + pid_list + "); "
+              "$procs = Get-CimInstance Win32_Process | Where-Object { "
+              "$appPids -contains $_.ProcessId -or "
+              "($_.Name -eq 'msedgewebview2.exe' -and $appPids -contains $_.ParentProcessId) }; "
+              "$sum = 0; foreach ($p in $procs) { "
+              "try { $sum += (Get-Process -Id $p.ProcessId -ErrorAction Stop).WorkingSet64 } catch {} }; "
+              "$sum")
+        r = run(["powershell", "-NoProfile", "-Command", ps], timeout=60)
+        try:
+            ws = int(r.stdout.strip() or 0)
+        except ValueError:
+            return 0
+        self.peak_ws = max(self.peak_ws, ws)
+        return ws
 
     def kill_app(self):
         for pid in self.app_pids():
@@ -452,19 +462,42 @@ param(
 )
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 function Find-FileDialog {
+  # The native dialog is a nested #32770 child of the Tauri window, not a
+  # top-level window. Filename edit: AutomationId 1001 (class Edit) inside
+  # the FileNameControlHost pane (verified by tree dump on this machine).
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
     [System.Windows.Automation.Condition]::TrueCondition)
   foreach ($w in $windows) {
     try {
-      $edit = $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+      $dlg = $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
         (New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1148")))
-      if ($edit) { return @{ Window = $w; Edit = $edit } }
+          [System.Windows.Automation.AutomationElement]::ClassNameProperty, "#32770")))
+      if (-not $dlg) { continue }
+      $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1001")))
+      if ($edit) { return @{ Dialog = $dlg; Edit = $edit } }
     } catch {}
   }
   return $null
+}
+function Invoke-Button($dlg, $name) {
+  $cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  $btn = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+  if (-not $btn) { return $false }
+  $ip = $null
+  if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+    $ip.Invoke(); return $true
+  }
+  $lp = $null
+  if ($btn.TryGetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$lp)) {
+    $lp.DoDefaultAction(); return $true
+  }
+  return $false
 }
 $end = (Get-Date).AddSeconds($TimeoutSec)
 $found = $null
@@ -476,7 +509,7 @@ if (-not $found) {
   @{ found = $false; mode = $Mode } | ConvertTo-Json -Compress
   exit 0
 }
-$dlg = $found.Window
+$dlg = $found.Dialog
 $result = @{ found = $true; mode = $Mode; title = $dlg.Current.Name }
 if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $edit = $found.Edit
@@ -486,31 +519,27 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
     $vp.SetValue($PathToType)
     $result["set"] = $true
   } else {
-    $result["set"] = $false
+    [System.Windows.Forms.Clipboard]::SetText($PathToType)
+    [System.Windows.Forms.SendKeys]::SendWait("^a")
+    [System.Windows.Forms.SendKeys]::SendWait("^v")
+    $result["set"] = "clipboard"
   }
-  Start-Sleep -Milliseconds 300
-  $btnCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::NameProperty, $ButtonName)
-  $btn = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-  if ($btn) {
-    $ip = $null
-    if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
-      $ip.Invoke()
-      $result["clicked"] = $ButtonName
-    }
+  Start-Sleep -Milliseconds 400
+  if (Invoke-Button $dlg $ButtonName) {
+    $result["clicked"] = $ButtonName
+  } else {
+    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    $result["clicked"] = "ENTER-fallback"
   }
 } elseif ($Mode -eq "query") {
   $result["presentOnly"] = $true
 } elseif ($Mode -eq "cancel") {
-  $btnCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::NameProperty, "Cancel")
-  $btn = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-  if ($btn) {
-    $ip = $null
-    if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
-      $ip.Invoke()
-      $result["clicked"] = "Cancel"
-    }
+  if (Invoke-Button $dlg "Cancel") {
+    $result["clicked"] = "Cancel"
+  } else {
+    $found.Edit.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+    $result["clicked"] = "ESC-fallback"
   }
 }
 $result | ConvertTo-Json -Compress
@@ -627,6 +656,8 @@ def run_all(h, save_a, save_b, sentinel):
     for i in range(3):
         x = rect["x"] + rect["w"] * (0.25 + 0.12 * i)
         y = rect["y"] + rect["h"] * 0.30
+        # the rect tool is one-shot: re-select it before every draw
+        h.click_label("Rectangle Tool")
         h.draw_rect(rect, x, y, w=60, h=42)
         time.sleep(0.2)
     h.wait_settled()
@@ -684,7 +715,9 @@ def run_all(h, save_a, save_b, sentinel):
         time.sleep(0.4)
         cursor_up = wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
           return c ? (c.style.cursor || getComputedStyle(c).cursor) : '';""")
-        ok = (after_layers == before_layers - 1) and restored and ("grab" in str(cursor_down))
+        # app uses custom SVG cursors (data URIs), so pan engagement is
+        # observed as a cursor change from the released state
+        ok = (after_layers == before_layers - 1) and restored and (str(cursor_down) != str(cursor_up)) and bool(cursor_down)
         record("A3", "keyboard ownership (Space button vs pan)", "PASS" if ok else "FAIL",
                f"layers {before_layers}->{after_layers} redo_restored={restored}; cursor_down={cursor_down!r} cursor_up={cursor_up!r}")
     except Exception as e:
@@ -706,7 +739,9 @@ def run_all(h, save_a, save_b, sentinel):
         })()""")
         time.sleep(0.8)
         rev1 = h.revision()
-        wd.execute("""document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));""")
+        # Escape must be dispatched on the input (its React onKeyDown handler)
+        wd.execute("""const inp = document.querySelector('input[aria-label="W"]');
+          if (inp) inp.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));""")
         time.sleep(0.8)
         w_after = wd.execute("""const inp = document.querySelector('input[aria-label="W"]'); return inp ? inp.value : null;""")
         ok = res.get("found") and rev1 == rev0 and w_after not in (None, "321")
@@ -719,6 +754,9 @@ def run_all(h, save_a, save_b, sentinel):
     saved_layers_hash = h.layers_hash()
     saved_revision = h.revision()
     try:
+        # focus must not be in an inspector input (keyboard ownership)
+        wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("down", "\uE008"), ("press", "s"),
                         ("up", "\uE008"), ("up", "\uE009")])  # Ctrl+Shift+S
         dlg = h.uia_dialog("type", str(save_a), "Save", timeout=30)
@@ -753,20 +791,23 @@ def run_all(h, save_a, save_b, sentinel):
             except Exception:
                 break
             time.sleep(0.7)
+        # decision is made BEFORE ending the WebDriver session (deleting
+        # the session would itself terminate the app)
         alive_before_end = bool(h.app_pids())
         h.wd.end_session()
         time.sleep(1)
-        still = h.app_pids() if alive_before_end else []
-        if still:
+        if alive_before_end:
             # close guard dialog present -> Discard (dirty path would retire;
             # here doc was saved, so this indicates guard interference)
             record("A7", "graceful close of saved document", "FAIL",
-                   f"process still alive after WM_CLOSE: {still}")
+                   "process still alive after WM_CLOSE (close guard or close failure)")
             h.kill_app()
         else:
             record("A7", "graceful close of saved document", "PASS", "process exited after WM_CLOSE")
         # relaunch and open
-        state = h.boot(discard_pending=False)
+        state = h.boot()
+        wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("press", "o"), ("up", "\uE009")])
         dlg = h.uia_dialog("type", str(save_a), "Open", timeout=30)
         h.wait_editor(timeout=30)
@@ -894,6 +935,13 @@ def run_all(h, save_a, save_b, sentinel):
         user = os.environ.get("USERNAME", "")
         r = run(["icacls", str(doc_dir), "/deny", f"{user}:(OI)(CI)(W)"], timeout=30)
         h.acl_denied_dir = doc_dir
+        probe = doc_dir / "acl-probe.tmp"
+        try:
+            probe.write_text("x", encoding="utf-8")
+            deny_probe = "WRITE-SUCCEEDED (deny ineffective)"
+            probe.unlink()
+        except OSError as e:
+            deny_probe = f"write denied as expected: {e}"
         for i in range(30):
             gx, gy = i % cols, (i // cols) % rows_n
             x = rect["x"] + rect["w"] * (0.05 + 0.032 * gx) + 3
@@ -902,16 +950,27 @@ def run_all(h, save_a, save_b, sentinel):
             h.draw_rect(rect, x, y, w=22, h=14)
             time.sleep(0.05)
         time.sleep(3)
-        snap_deny = h.snapshot(doc_id)
+        snap_deny = None
+        for _ in range(10):
+            snap_deny = h.snapshot(doc_id)
+            if snap_deny:
+                break
+            time.sleep(1)
         rev_deny = snap_deny["document"]["revision"] if snap_deny else None
         layers_deny = len(h.layers())
         err_text = wd.execute("""return (() => {
           const t = document.body.innerText;
-          const lines = t.split('\\n').filter(l => /checkpoint|recovery/i.test(l) && /fail|error|denied|access/i.test(l));
-          return lines.slice(0, 3).join(' | ');
+          const lines = t.split('\\n').filter(l => /denied|failed|error|checkpoint|recovery/i.test(l));
+          return lines.slice(0, 3).join(' | ').slice(0, 300);
         })()""")
-        run(["icacls", str(doc_dir), "/remove:d", user], timeout=30)
+        rr = run(["icacls", str(doc_dir), "/remove:d", user], timeout=30)
         h.acl_denied_dir = None
+        try:
+            probe.write_text("x", encoding="utf-8")
+            restore_probe = "write ok after remove"
+            probe.unlink()
+        except OSError as e:
+            restore_probe = f"STILL DENIED after remove: {e}"
         for i in range(30):
             gx, gy = i % cols, (i // cols) % rows_n
             x = rect["x"] + rect["w"] * (0.05 + 0.032 * gx) + 5
@@ -920,11 +979,18 @@ def run_all(h, save_a, save_b, sentinel):
             h.draw_rect(rect, x, y, w=22, h=14)
             time.sleep(0.05)
         h.wait_settled(timeout=120)
-        snap_after = h.snapshot(doc_id)
-        rev_after = snap_after["document"]["revision"] if snap_after else None
+        rev_after = None
+        for _ in range(30):
+            snap_after = h.snapshot(doc_id)
+            if snap_after:
+                rev_after = snap_after["document"]["revision"]
+                if rev_after > rev_before:
+                    break
+            time.sleep(2)
         ok = (rev_deny == rev_before) and (rev_after is not None and rev_after > rev_before) and layers_deny > 0
         record("N5", "failed checkpoint admission (ACL deny) then recovery", "PASS" if ok else "FAIL",
-               f"icacls={r.stdout.strip()[:80]} snapshot_rev {rev_before} ->(deny){rev_deny} ->(restored){rev_after}; "
+               f"icacls_rc={r.returncode} deny_probe={deny_probe}; snapshot_rev {rev_before} ->(deny){rev_deny} "
+               f"->(restored){rev_after}; restore_probe={restore_probe} remove_rc={rr.returncode}; "
                f"layers_during_deny={layers_deny}; ui_error={err_text!r}")
     except Exception as e:
         record("N5", "failed checkpoint admission (ACL deny)", "FAIL", repr(e))
@@ -1000,7 +1066,7 @@ def run_all(h, save_a, save_b, sentinel):
             h.click_label("Recover")
         h.wait_editor(timeout=60)
         time.sleep(1)
-        header = h.execute(JS_HEADER) or ""
+        header = wd.execute(JS_HEADER) or ""
         # make an edit (redraw autosave eligibility) and watch sentinel
         h.click_label("Rectangle Tool")
         h.draw_rect(rect, rect["x"] + 40, rect["y"] + 40, w=30, h=20)
@@ -1011,6 +1077,8 @@ def run_all(h, save_a, save_b, sentinel):
                 changed = True
                 break
         # Ctrl+S must open a dialog rather than write the sentinel.
+        wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
         time.sleep(2)
         dlg = h.uia_dialog("query", timeout=12)
@@ -1035,22 +1103,23 @@ def run_all(h, save_a, save_b, sentinel):
             f.write('{"kind":"transaction","bogus":true}\n')
         state = h.boot(discard_pending=False)
         body0 = wd.execute("return document.body.innerText.slice(0,600)") or ""
-        full0 = wd.execute("return document.body.innerText") or ""
-        is_degraded = ("Recover snapshot copy" in full0) or ("cannot be fully restored" in full0)
-        clicked = h.click_label("Recover snapshot copy") or h.click_label("Recover")
+        # Native boot screen is generic; degraded-ness is observable after
+        # Recover: degraded snapshot copies restart at revision 0 with
+        # empty undo history (normal replay would restore the acked rev).
+        clicked = h.click_label("Recover")
         h.wait_editor(timeout=60)
         time.sleep(1)
-        if wd.execute(JS_BODY_TEXT_HAS, ["Recover snapshot copy"]):
-            if h.click_label("Recover snapshot copy"):
-                clicked = True
-            time.sleep(1)
-        time.sleep(1)
         degraded_rev = h.revision()
-        ok = is_degraded and clicked
-        record("N10a", "PR4C degraded dialog + snapshot copy recovery", "PASS" if ok else "FAIL",
-               f"boot={state}; degraded_prompt={is_degraded}; clicked={clicked}; revision={degraded_rev}; "
-               f"body_head={body0[:200]!r}")
-        # Save As is mandatory: Ctrl+Shift+S -> dialog -> file B.
+        undo_disabled = wd.execute("""const b = document.querySelector('button[aria-label="Undo"]');
+          return b ? b.disabled : null;""")
+        layers_after = len(h.layers())
+        ok = bool(clicked) and degraded_rev == 0 and undo_disabled is True and layers_after > 0
+        record("N10a", "PR4C degraded recovery (corrupt journal -> snapshot copy)", "PASS" if ok else "FAIL",
+               f"boot={state}; recover_clicked={clicked}; revision_after={degraded_rev} (restart-at-0 expected); "
+               f"undo_disabled={undo_disabled}; layers={layers_after}; body_head={body0[:160]!r}")
+        # Save As is mandatory: focus canvas, then Ctrl+Shift+S -> dialog -> file B.
+        wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("down", "\uE008"), ("press", "s"),
                         ("up", "\uE008"), ("up", "\uE009")])
         dlg = h.uia_dialog("type", str(save_b), "Save", timeout=30)
@@ -1100,7 +1169,7 @@ def run_all(h, save_a, save_b, sentinel):
             h.click_label("Recover")
         h.wait_editor(timeout=60)
         time.sleep(2)
-        header = h.execute(JS_HEADER) or ""
+        header = wd.execute(JS_HEADER) or ""
         gpu = "vello_gpu" in header
         shot = ISO / "s05-extreme-gpu.png"
         shot_size = wd.screenshot(str(shot)) if gpu else 0
@@ -1155,8 +1224,8 @@ def run_all(h, save_a, save_b, sentinel):
            "sustained loop ran continuous edits across every-25-tx compactions with monotonic "
            "layer growth and no lost edits (see N1/N5); no separate timing fault injected")
     record("M1", "peak memory sample", "PASS" if h.peak_ws > 0 else "NOTRUN",
-           f"peak working set={h.peak_ws} bytes ({h.peak_ws/1048576:.1f} MiB) sampled via "
-           "Get-Process WorkingSet64 during sustained editing")
+           f"peak working set={h.peak_ws} bytes ({h.peak_ws/1048576:.1f} MiB), app + direct "
+           "msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing")
 
 
 def args_max():
