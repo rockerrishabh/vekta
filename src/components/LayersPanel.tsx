@@ -75,6 +75,12 @@ export function LayersPanel({
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
   const [activeLayerId, setActiveLayerId] = useState<string | null>(null);
 
+  const lastFocusedLayerRef = useRef<{
+    id: string;
+    parentId: string | null;
+    indexInParent: number;
+  } | null>(null);
+
   const layersById = useMemo(() => {
     const map = new Map<string, LayerItemView>();
     for (const layer of layers) {
@@ -82,6 +88,27 @@ export function LayersPanel({
     }
     return map;
   }, [layers]);
+
+  // Focus restoration: if the focused row was deleted, move focus to the
+  // nearest surviving sibling (or parent, or first row) instead of body.
+  useEffect(() => {
+    const last = lastFocusedLayerRef.current;
+    if (!last || layersById.has(last.id)) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return;
+    const siblings = layers
+      .filter((layer) => layer.parent_id === last.parentId)
+      .sort((a, b) => a.index_in_parent - b.index_in_parent);
+    const target =
+      siblings[Math.min(last.indexInParent, siblings.length - 1)] ??
+      (last.parentId ? layersById.get(last.parentId) : undefined) ??
+      layers[0];
+    if (!target) return;
+    setActiveLayerId(target.id);
+    requestAnimationFrame(() => {
+      document.getElementById(`layer-row-${target.id}`)?.focus();
+    });
+  }, [layers, layersById]);
 
   const visibleRows = useMemo(() => {
     const out: LayerItemView[] = [];
@@ -447,7 +474,14 @@ export function LayersPanel({
                     setDraggedIds([]);
                     setDropHint(null);
                   }}
-                  onFocus={() => setActiveLayerId(layer.id)}
+                  onFocus={() => {
+                    setActiveLayerId(layer.id);
+                    lastFocusedLayerRef.current = {
+                      id: layer.id,
+                      parentId: layer.parent_id,
+                      indexInParent: layer.index_in_parent,
+                    };
+                  }}
                   onKeyDown={(event) => handleLayerKeyDown(event, layer, rowIndex)}
                   style={{ paddingLeft: `${4 + layer.depth * 12}px` }}
                   className={`group relative flex items-center gap-1 rounded pr-1.5 py-1 text-xs transition-colors ${

@@ -1369,6 +1369,13 @@ export function EditorShell() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Escape closes the canvas context menu even when focus is outside it
+      // (the guard below would otherwise swallow the key entirely).
+      if (e.key === "Escape" && document.querySelector("[data-editor-context-menu]")) {
+        e.preventDefault();
+        setContextMenuPosition(null);
+        return;
+      }
       if (
         !nativeSessionReady ||
         dirtyGuardIntent !== null ||
@@ -1405,7 +1412,15 @@ export function EditorShell() {
       // Let focused text/number inputs handle their own undo/redo, copy/paste, and editing keys.
       if (isEditingInput) return;
 
-      if (e.code === "Space" && !mod && !e.altKey) {
+      // Space-pan ownership: never hijack Space from interactive elements
+      // (buttons, tree items, menu items, tabs, summaries...), where Space
+      // is the native activation key. Canvas/body keep space-pan.
+      const isInteractiveTarget =
+        target?.closest?.(
+          'button, a[href], input, select, textarea, [contenteditable="true"], [role="button"], [role="treeitem"], [role="menuitem"], [role="menuitemradio"], [role="tab"], [role="option"], summary',
+        ) != null;
+
+      if (e.code === "Space" && !mod && !e.altKey && !isInteractiveTarget) {
         e.preventDefault();
         if (!e.repeat) {
           setSpacePressed(true);
@@ -2210,13 +2225,42 @@ export function EditorShell() {
                 role="menu"
                 aria-label="Object context menu"
                 data-editor-context-menu
+                ref={(el) => {
+                  if (el) {
+                    el.querySelector<HTMLButtonElement>(
+                      '[role="menuitem"]:not(:disabled)',
+                    )?.focus();
+                  }
+                }}
                 className="fixed z-50 min-w-44 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
                 style={{ left: contextMenuPosition.x, top: contextMenuPosition.y }}
                 onKeyDown={(event) => {
+                  const items = Array.from(
+                    event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                      '[role="menuitem"]:not(:disabled)',
+                    ),
+                  );
+                  const currentIndex = items.indexOf(event.target as HTMLButtonElement);
                   if (event.key === "Escape") {
                     event.preventDefault();
                     event.stopPropagation();
                     setContextMenuPosition(null);
+                  } else if (event.key === "ArrowDown" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[(currentIndex + 1) % items.length]?.focus();
+                  } else if (event.key === "ArrowUp" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[(currentIndex - 1 + items.length) % items.length]?.focus();
+                  } else if (event.key === "Home" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[0]?.focus();
+                  } else if (event.key === "End" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[items.length - 1]?.focus();
                   }
                 }}
               >

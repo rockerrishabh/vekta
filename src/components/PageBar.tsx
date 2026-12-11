@@ -139,7 +139,7 @@ export function PageBar({
                     ? "Cannot delete the last remaining page"
                     : `Delete ${page.name}`
                 }
-                className={`rounded p-0.5 transition-opacity ${
+                className={`rounded p-0.5 transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                   pages.length <= 1
                     ? "opacity-20 cursor-not-allowed text-zinc-600"
                     : "opacity-0 group-hover:opacity-100 text-zinc-500 hover:text-red-400 cursor-pointer"
