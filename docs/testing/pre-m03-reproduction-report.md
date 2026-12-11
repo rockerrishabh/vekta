@@ -1108,3 +1108,35 @@ manifest level. M03 entry gates: **met** (see
 `m03-architecture-preparation.md` status). No tags/releases
 created; branches not auto-deleted; M03 feature work awaits
 explicit maintainer authorization.
+
+## Phase −1 dependency consolidation (2026-12-11)
+
+Dependabot PRs #34–#42 resolved in controlled sequence against
+current main, each updated to the then-current base with fresh
+CI before merge: actions (#35 `3062c867`, #34 `a0c42049`,
+#39 `ea007ad3`, #36 `a8e0e958` — single-line SHA bumps, inputs/
+outputs reviewed incl. attest v4 wrappers preserving
+`subject-path`/`sbom-path`/`bundle-path` and download-artifact
+v8 content-type unzip + digest-error defaults) and frontend
+(#40 vite 8.4.2 `cb235a04`, #37 lucide-react 1.89.0 `692af799`,
+#41 react-router 1.171.0 `2046d254`, #42 oxlint 1.97.0
+`e1957e20`). PR #38 (wgpu 31.0.1) **closed-deferred**: vello_gpu
+0.5.0 (latest) requires wgpu ^30.0.0; dual-major graph fails
+E0308/E0063 in `vekta-render/src/gpu.rs` (Verify + MSRV red);
+retain wgpu 30.0.2 behind a Dependabot semver-major ignore until
+vello_gpu targets wgpu 31. Cargo maintenance (#43, merge
+`717d897`): dev-profile `opt-level = 2` for
+vello_cpu/vello_gpu/wgpu/kurbo/peniko measured (clean 5-package
+89.1s→30.9s, incremental 3.6s→1.5s, render tests 16.3s→12.7s,
+single-run, no regression observed), grouped
+`workspace.dependencies`, wgpu ignore; default-members, release
+LTO/strip and custom wasm profile remain deferred; uuid `js`
+verified already enabled (`vekta-core` manifest). Consolidated
+baseline local verification on main: workspace tests PASS
+(core 82, storage 39), clippy/fmt/schemas/versions/wasm32 PASS,
+cargo-deny PASS, frontend typecheck/lint/format PASS, Playwright
+31 passed + 1 skipped, WASM isolation scans clean, NSIS build
+clean, native harness **26/26 PASS** on binary `0BDDD64D…`
+(peak 159.9 MiB). Qualified baseline commit recorded separately
+in the Phase −1 completion report; hosted CI/GPU/NSIS-packaging
+execution on the final head recorded there as well.
