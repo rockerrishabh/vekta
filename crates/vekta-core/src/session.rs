@@ -268,6 +268,61 @@ fn documents_match_ignoring_revision(left: &Document, right: &Document) -> bool 
     left == right
 }
 
+/// Persisted-history target: half the reader budget. The other half is
+/// reserved for journal replay after the checkpoint (one cumulative
+/// meter spans snapshot validation + journal replay in `from_recovery`),
+/// so a checkpoint at the full limit would leave no journal headroom.
+const SNAPSHOT_HISTORY_TARGET_UNITS: u64 = crate::format::MAX_RECOVERY_WORK_UNITS / 2;
+
+/// Computes the persisted (pruned) history stacks for a recovery
+/// snapshot: drops oldest undo entries first (then oldest redo) until
+/// the reader reservation — initial document pass plus per-entry
+/// clone+validate reservation at snapshot scale plus command/payload/
+/// inverse work, mirroring the PR4B meter charges — fits the target.
+/// Returns adjusted saved depth (`None` when the saved position itself
+/// was pruned away).
+fn pruned_history_stacks(
+    session: &EditorSession,
+) -> (Vec<HistoryEntry>, Vec<HistoryEntry>, Option<usize>) {
+    let doc_units = doc_work_units(&session.document);
+    let entry_cost = |entry: &HistoryEntry| {
+        doc_units
+            .saturating_mul(4)
+            .saturating_add(transaction_work_units(&entry.forward))
+            .saturating_add(entry.inverse.len() as u64)
+    };
+    let undo_costs: Vec<u64> = session.undo_stack.iter().map(&entry_cost).collect();
+    let redo_costs: Vec<u64> = session.redo_stack.iter().map(&entry_cost).collect();
+    let mut total = doc_units;
+    for cost in undo_costs.iter().chain(&redo_costs) {
+        total = total.saturating_add(*cost);
+    }
+
+    let mut undo_drop = 0usize;
+    let mut redo_drop = 0usize;
+    while total > SNAPSHOT_HISTORY_TARGET_UNITS {
+        if undo_drop < undo_costs.len() {
+            total = total.saturating_sub(undo_costs[undo_drop]);
+            undo_drop += 1;
+        } else if redo_drop < redo_costs.len() {
+            total = total.saturating_sub(redo_costs[redo_drop]);
+            redo_drop += 1;
+        } else {
+            break;
+        }
+    }
+
+    let saved_undo_depth = match session.saved_undo_depth {
+        Some(depth) if depth > undo_drop => Some(depth - undo_drop),
+        _ => None,
+    };
+    (
+        session.undo_stack[undo_drop..].to_vec(),
+        session.redo_stack[redo_drop..].to_vec(),
+        saved_undo_depth,
+    )
+}
+
 /// Admission charge for cloning a whole session as a replay candidate:
 /// the document pass plus every history entry's command/inverse volume.
 fn session_work_units(session: &EditorSession) -> u64 {
@@ -600,21 +655,32 @@ impl EditorSession {
     }
 
     /// Captures a serializable snapshot for crash recovery or untitled persistence.
+    ///
+    /// RLC-01 lifecycle policy: the *persisted* history copy is pruned
+    /// (oldest undo entries first, then oldest redo entries) until its
+    /// projected reader reservation fits `MAX_RECOVERY_WORK_UNITS`, so a
+    /// checkpoint written by supported editing always remains readable by
+    /// the bounded recovery reader. The live session's stacks are never
+    /// touched. If pruning discards the saved checkpoint position, the
+    /// snapshot's `saved_undo_depth` becomes `None` (dirty) rather than a
+    /// manufactured clean marker. Document edits are never pruned — only
+    /// historical undo/redo reconstruction entries.
     #[must_use]
     pub fn to_recovery_snapshot(
         &self,
         file_path: Option<String>,
         created_at_unix_ms: Option<u64>,
     ) -> RecoverySnapshot {
+        let (undo_stack, redo_stack, saved_undo_depth) = pruned_history_stacks(self);
         RecoverySnapshot {
             document_id: self.document.id,
             file_path,
             created_at_unix_ms,
             active_page: Some(self.active_page),
             document: self.document.clone(),
-            undo_stack: self.undo_stack.clone(),
-            redo_stack: self.redo_stack.clone(),
-            saved_undo_depth: self.saved_undo_depth,
+            undo_stack,
+            redo_stack,
+            saved_undo_depth,
         }
     }
 

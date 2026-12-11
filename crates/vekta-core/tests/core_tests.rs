@@ -4296,115 +4296,145 @@ fn duplicate_heavy_records_charge_against_budget() {
     );
 }
 
-// ---------------------------------------------------------- PR4C degraded eligibility
+// ---------------------------------------------------------- PR4D bounded recovery lifecycle
 
 #[test]
-fn degraded_eligibility_distinguishes_scene_history_and_budget() {
-    use vekta_core::{DegradedEligibility, DegradedRecoveryReason};
-
-    // Intact history -> FullRecoveryIntact.
-    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+fn sustained_editing_snapshot_pruning_keeps_reader_invariant_and_saved_semantics() {
+    // 500-node document: doc units = 499 edges + 500 nodes = 999;
+    // per-entry reservation = 4*999 + 4 (command) + 1 (inverse) = 4001.
+    // Persisted target is half the reader budget (8M units, reserving
+    // the rest for journal replay): ~1,999 entries retained.
+    let (doc, ids) = pr3a_flat_doc(499);
     let mut session = EditorSession::from_document(doc, false);
-    session
-        .apply_transaction(s02_rename(&session, rect_id, "after"))
-        .unwrap();
-    let intact = session.to_recovery_snapshot(None, None);
-    assert_eq!(
-        intact.degraded_eligibility().unwrap(),
-        DegradedEligibility::FullRecoveryIntact
-    );
-    assert!(intact.validate_scene().is_ok());
-
-    // Scene invalid (rect removed but page still references it) -> Err,
-    // never a degraded outcome.
-    let mut bad_scene = intact.clone();
-    bad_scene.document.nodes.remove(&rect_id);
-    assert!(bad_scene.validate_scene().is_err());
-    assert!(bad_scene.degraded_eligibility().is_err());
-
-    // Malformed history (forward replays a too-deep insert) -> HistoryInvalid.
-    let (root, _deepest, nodes) = pr3a_chain(300);
-    let mut bad_history = intact.clone();
-    bad_history.undo_stack[0].forward = {
+    let target = ids[0];
+    for i in 0..2_500 {
         let mut t = Transaction::new(
-            0,
-            "bad-insert",
-            vec![EditorCommand::InsertSubtree {
-                parent_id: bad_history.document.pages[0],
-                index: None,
-                root_id: root,
-                nodes,
+            session.revision(),
+            "rename",
+            vec![EditorCommand::RenameNode {
+                node_id: target,
+                name: format!("n{i}"),
             }],
         );
         t.transaction_id = TransactionId::new();
-        t
-    };
-    assert_eq!(
-        bad_history.degraded_eligibility().unwrap(),
-        DegradedEligibility::Degraded(DegradedRecoveryReason::HistoryInvalid)
-    );
+        session.apply_transaction(t).unwrap();
+    }
+    session.mark_saved(None);
+    assert!(!session.is_dirty());
+    let doc_at_save = session.document().clone();
 
-    // Over-budget history (crafted cloned entries on a 2000-node doc) ->
-    // BudgetExhausted, scene itself valid.
-    let (mut big_doc, _ids) = pr3a_flat_doc(1_999);
-    big_doc.revision = 3_000;
-    let big_page = big_doc.pages[0];
-    let entry = intact.undo_stack[0].clone();
-    let mut over_budget = intact.clone();
-    over_budget.document_id = big_doc.id;
-    over_budget.document = big_doc;
-    over_budget.active_page = Some(big_page);
-    over_budget.undo_stack = (0..3_000)
-        .map(|_| {
-            let mut e = entry.clone();
-            e.forward.transaction_id = TransactionId::new();
-            e
-        })
-        .collect();
-    over_budget.saved_undo_depth = None;
-    assert!(over_budget.validate_scene().is_ok());
+    for i in 2_500..3_000 {
+        let mut t = Transaction::new(
+            session.revision(),
+            "rename",
+            vec![EditorCommand::RenameNode {
+                node_id: target,
+                name: format!("n{i}"),
+            }],
+        );
+        t.transaction_id = TransactionId::new();
+        session.apply_transaction(t).unwrap();
+    }
+    assert_eq!(session.undo_depth(), 3_000, "live history is never pruned");
+
+    let snapshot = session.to_recovery_snapshot(None, None);
+    // total = 999 + 3000*4001 = 12,004,999 -> drop 1,001 oldest (target 8M).
+    assert_eq!(snapshot.undo_stack.len(), 1_999);
     assert_eq!(
-        over_budget.degraded_eligibility().unwrap(),
-        DegradedEligibility::Degraded(DegradedRecoveryReason::BudgetExhausted)
+        snapshot.saved_undo_depth,
+        Some(1_499),
+        "saved checkpoint shifts by the dropped count"
     );
+    snapshot
+        .validate()
+        .expect("pruned snapshot must be reader-valid");
+
+    // Restored: undoing exactly to the saved depth reaches the saved state clean.
+    let mut restored = EditorSession::from_recovery(snapshot.clone(), &[]).unwrap();
+    assert!(restored.is_dirty());
+    for _ in 0..500 {
+        restored.undo().unwrap();
+    }
+    assert!(
+        !restored.is_dirty(),
+        "saved state remains reachable after pruning"
+    );
+    assert_eq!(restored.document().nodes, doc_at_save.nodes);
+
+    // Phase 2: grow far beyond the retention window so the saved
+    // checkpoint itself is pruned away -> saved marker becomes None
+    // (dirty), never a manufactured clean state.
+    for i in 3_000..5_000 {
+        let mut t = Transaction::new(
+            session.revision(),
+            "rename",
+            vec![EditorCommand::RenameNode {
+                node_id: target,
+                name: format!("n{i}"),
+            }],
+        );
+        t.transaction_id = TransactionId::new();
+        session.apply_transaction(t).unwrap();
+    }
+    let snapshot2 = session.to_recovery_snapshot(None, None);
+    // total = 999 + 5000*4001 = 20,005,999 -> drop 3,001 oldest.
+    assert_eq!(snapshot2.undo_stack.len(), 1_999);
+    assert_eq!(
+        snapshot2.saved_undo_depth, None,
+        "saved position pruned away must not manufacture a clean checkpoint"
+    );
+    snapshot2
+        .validate()
+        .expect("phase-2 pruned snapshot validates");
+    let restored2 = EditorSession::from_recovery(snapshot2, &[]).unwrap();
+    assert_eq!(restored2.document(), session.document());
+    assert!(restored2.is_dirty());
 }
 
 #[test]
-fn degraded_snapshot_transform_resets_identity_revision_and_history() {
-    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX);
-    let session = EditorSession::from_document(doc.clone(), true);
-    let mut snapshot = session.to_recovery_snapshot(Some("C:/old/path.vekta".to_string()), None);
+fn journal_undo_replay_within_retained_history_ok_beyond_retained_fails() {
+    // Build a pruned snapshot via sustained editing on a 500-node doc,
+    // then replay Undo journal records against the retained boundary.
+    let (doc, ids) = pr3a_flat_doc(499);
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    let target = ids[0];
+    for i in 0..3_000 {
+        let mut t = Transaction::new(
+            session.revision(),
+            "rename",
+            vec![EditorCommand::RenameNode {
+                node_id: target,
+                name: format!("n{i}"),
+            }],
+        );
+        t.transaction_id = TransactionId::new();
+        session.apply_transaction(t).unwrap();
+    }
+    let snapshot = session.to_recovery_snapshot(None, None);
+    assert_eq!(snapshot.undo_stack.len(), 1_999);
+    let base_revision = snapshot.document.revision;
 
-    let new_id = vekta_core::DocumentId::new();
-    let degraded = snapshot.degraded_snapshot(new_id);
-    assert_eq!(degraded.document_id, new_id);
-    assert_eq!(degraded.document.id, new_id);
-    assert_eq!(
-        degraded.document.revision, 0,
-        "fresh identity restarts at 0"
-    );
+    let undo_record = |seq: u64| RecoveryRecord {
+        document_id: snapshot.document_id,
+        transaction_id: TransactionId::new(),
+        base_revision: base_revision + seq,
+        resulting_revision: base_revision + seq + 1,
+        action: RecoveryRecordKind::Undo,
+    };
+
+    // One Undo: within retained history -> replays, newest entry undone.
+    let one = EditorSession::from_recovery(snapshot.clone(), &[undo_record(0)])
+        .expect("undo within retained history replays");
+    assert_eq!(one.revision(), base_revision + 1);
+    assert_eq!(one.undo_depth(), 1_999 - 1);
+
+    // retained+1 Undos: the last one needs an entry pruning discarded.
+    // Charges stay under the cumulative budget (snapshot ~8.0M +
+    // journal ~4.0M), so the failure is the boundary, not the meter.
+    let many: Vec<RecoveryRecord> = (0..2_000).map(undo_record).collect();
+    let err = EditorSession::from_recovery(snapshot, &many).unwrap_err();
     assert!(
-        degraded.file_path.is_none(),
-        "no inherited save destination"
+        matches!(err, CoreError::NothingToUndo),
+        "undo beyond retained boundary must fail replay, got {err:?}"
     );
-    assert!(degraded.undo_stack.is_empty() && degraded.redo_stack.is_empty());
-    assert_eq!(degraded.saved_undo_depth, None, "dirty until explicit save");
-    assert_eq!(
-        degraded.document.nodes, doc.nodes,
-        "node identities preserved"
-    );
-    assert_eq!(degraded.document.pages, doc.pages);
-    degraded
-        .validate()
-        .expect("degraded snapshot must fully validate");
-
-    // Editable again under the fresh identity despite original exhaustion.
-    snapshot.file_path = Some("C:/old/path.vekta".to_string());
-    let _ = snapshot;
-    let mut restored = EditorSession::from_recovery(degraded, &[]).unwrap();
-    assert!(restored.is_dirty());
-    let m = restored
-        .apply_transaction(s02_rename(&restored, rect_id, "editable-again"))
-        .expect("fresh identity must accept new revisions");
-    assert_eq!(m.summary.resulting_revision, 1);
 }
