@@ -101,8 +101,13 @@ class WD:
             self.driver = None
 
     def new_session(self):
+        # tauri-driver converts W3C alwaysMatch["tauri:options"] where the
+        # binary field is named "application" (not "binary"); on failure
+        # it silently falls back to a plain Edge session. Verified against
+        # the v2.2.0 server source (map_capabilities / TauriOptions).
         code, body = self.req("POST", "/session", {"capabilities": {"alwaysMatch": {
-            "tauri:options": {"binary": self.binary}}}}, timeout=90)
+            "browserName": "tauri",
+            "tauri:options": {"application": self.binary}}}}, timeout=90)
         self.sid = body.get("value", {}).get("sessionId") or body.get("sessionId")
         if self.sid:
             self.req("POST", f"/session/{self.sid}/timeouts",
