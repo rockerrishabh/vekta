@@ -8,6 +8,7 @@
 node_modules/
 /dist/
 /src/wasm-pkg/
+/src/wasm-pkg-fault-injection/
 .pnpm-store/
 *.tsbuildinfo
 

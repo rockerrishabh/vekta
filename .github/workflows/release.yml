@@ -260,6 +260,16 @@ jobs:
       - name: Build WASM engine
         run: pnpm run wasm:build:release
 
+      - name: Verify production WASM has no fault-injection exports
+        shell: pwsh
+        run: |
+          foreach ($f in @("src/wasm-pkg/vekta_wasm.d.ts", "src/wasm-pkg/vekta_wasm.js")) {
+            if (Select-String -Path $f -Pattern "force_device_loss" -Quiet) {
+              throw "fault-injection export leaked into production WASM: $f"
+            }
+          }
+          Write-Host "Production WASM isolation verified: no force_device_loss exports."
+
       - name: Clear stale cached NSIS installers
         shell: pwsh
         run: |

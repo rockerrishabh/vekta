@@ -177,16 +177,38 @@ jobs:
       - name: Install Playwright Chromium
         run: pnpm exec playwright install chromium
 
-      # The device-loss test needs the fault-injection WASM feature; rebuild
-      # the engine and frontend with it for the UI suite only.
+      # The device-loss test needs the fault-injection WASM feature; build it
+      # into its separate directory (never the production src/wasm-pkg), stage
+      # it over src/wasm-pkg only for the UI suite, then rebuild production
+      # WASM and verify no fault-injection exports remain (S16).
       - name: Build fault-injection WASM engine for UI tests
         run: pnpm run wasm:build:fault-injection
 
+      - name: Stage fault-injection WASM for UI tests
+        shell: pwsh
+        run: |
+          Copy-Item -Path "src/wasm-pkg-fault-injection/*" -Destination "src/wasm-pkg/" -Recurse -Force
+
       - name: Rebuild frontend with fault-injection engine
-        run: pnpm run build
+        shell: pwsh
+        run: |
+          $env:VITE_FAULT_INJECTION = "1"
+          pnpm run build
 
       - name: UI Playwright tests
         run: pnpm run test:ui
+
+      - name: Rebuild production WASM and verify isolation
+        shell: pwsh
+        run: |
+          pnpm run wasm:build:release
+          if ($LASTEXITCODE -ne 0) { throw "production WASM build failed" }
+          foreach ($f in @("src/wasm-pkg/vekta_wasm.d.ts", "src/wasm-pkg/vekta_wasm.js")) {
+            if (Select-String -Path $f -Pattern "force_device_loss" -Quiet) {
+              throw "fault-injection export leaked into production WASM: $f"
+            }
+          }
+          Write-Host "Production WASM isolation verified: no force_device_loss exports."
 
       - name: Upload Playwright failure artifacts
         if: failure()

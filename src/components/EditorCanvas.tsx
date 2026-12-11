@@ -242,9 +242,11 @@ export function EditorCanvas({
   }, [refreshCanvasCursor, tool]);
 
   useEffect(() => {
-    // Fault-injection trigger (M02.5 gate 7): only present when the WASM
-    // engine was built with the `fault-injection` feature; a no-op in
-    // release builds, where the method does not exist.
+    // Fault-injection triggers (M02.5 gate 7) exist only in builds made
+    // with VITE_FAULT_INJECTION=1 (CI UI-test staging); production builds
+    // dead-code-eliminate them entirely (S16). The WASM method itself is
+    // additionally feature-gated inside the engine.
+    if (!import.meta.env.VITE_FAULT_INJECTION) return;
     const onFaultInjectionKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey && e.altKey && e.shiftKey) || e.code !== "KeyL") return;
       const inject = (engine as unknown as { force_device_loss?: () => boolean }).force_device_loss;
@@ -264,6 +266,7 @@ export function EditorCanvas({
   // Fires twice, spaced past the 500ms loss poll + reattach, so the second
   // loss exhausts bounded recovery and lands on the CPU fallback.
   useEffect(() => {
+    if (!import.meta.env.VITE_FAULT_INJECTION) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get("inject-device-loss") !== "1") return;
     const inject = (engine as unknown as { force_device_loss?: () => boolean }).force_device_loss;
