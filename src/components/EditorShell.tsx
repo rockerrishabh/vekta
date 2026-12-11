@@ -64,6 +64,7 @@ import {
   recoveryCompactCheckpointNative,
   recoveryInitSnapshotNative,
   recoveryRetireDocumentNative,
+  retireOriginalRecoveryNative,
   saveVektaDocumentNative,
   setWindowTitleNative,
 } from "@/lib/tauri-bridge";
@@ -231,6 +232,7 @@ export function EditorShell() {
   // an authorized save destination (S13): saving requires a fresh native
   // dialog selection, which is the only path that grants authorization.
   const [recoveredFilePath, setRecoveredFilePath] = useState<string | null>(null);
+  const [showRetireOriginalPrompt, setShowRetireOriginalPrompt] = useState(false);
   const [currentFileFingerprint, setCurrentFileFingerprint] = useState<string | null>(null);
   const [createdAtUnixMs, setCreatedAtUnixMs] = useState<number | null>(null);
   const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
@@ -287,6 +289,11 @@ export function EditorShell() {
   const sessionGenerationRef = useRef("");
   const currentFilePathRef = useRef<string | null>(null);
   const recoveredFilePathRef = useRef<string | null>(null);
+  const degradedOriginalRef = useRef<{
+    originalDocumentId: string;
+    snapshotSha256: string;
+    newDocumentId: string;
+  } | null>(null);
   const currentFileFingerprintRef = useRef<string | null>(null);
   const lastSaveConflictRef = useRef(false);
 
@@ -669,6 +676,9 @@ export function EditorShell() {
           setCreatedAtUnixMs(saved.saved.created_at_unix_ms);
           setPendingFileConflict(null);
           setConfirmConflictReload(false);
+          if (degradedOriginalRef.current) {
+            setShowRetireOriginalPrompt(true);
+          }
           syncViewFromEngine(eng);
           return true;
         } catch (err) {
@@ -892,6 +902,7 @@ export function EditorShell() {
       setCurrentFilePath(null);
       setCurrentFileFingerprint(null);
       setRecoveredFilePath(null);
+      degradedOriginalRef.current = null;
       setCreatedAtUnixMs(null);
       setStatusError(null);
       await activateNativeRecoverySession(eng, null, null);
@@ -935,6 +946,7 @@ export function EditorShell() {
       setCurrentFilePath(loaded.path);
       setCurrentFileFingerprint(loaded.file_fingerprint);
       setRecoveredFilePath(null);
+      degradedOriginalRef.current = null;
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
       await activateNativeRecoverySession(
@@ -1037,6 +1049,7 @@ export function EditorShell() {
           setCurrentFilePath(loaded.path);
           setCurrentFileFingerprint(loaded.file_fingerprint);
           setRecoveredFilePath(null);
+          degradedOriginalRef.current = null;
           setCreatedAtUnixMs(loaded.created_at_unix_ms);
           await activateNativeRecoverySession(
             eng,
@@ -1464,6 +1477,17 @@ export function EditorShell() {
         // picks (and thereby authorizes) a destination via the native
         // dialog on first save. Crash-recovery journaling is unaffected.
         setRecoveredFilePath(bundle.file_path);
+        if (
+          bundle.kind === "degraded" &&
+          bundle.original_snapshot_sha256 &&
+          bundle.original_document_id
+        ) {
+          degradedOriginalRef.current = {
+            originalDocumentId: bundle.original_document_id,
+            snapshotSha256: bundle.original_snapshot_sha256,
+            newDocumentId: bundle.document_id,
+          };
+        }
         createdAtUnixMsRef.current = recoveredCreatedAt;
         setCreatedAtUnixMs(recoveredCreatedAt);
         const recoveredView = syncViewFromEngine(eng);
@@ -1486,6 +1510,7 @@ export function EditorShell() {
         sessionGenerationRef.current = discardGeneration;
         await recoveryRetireDocumentNative(bundle.document_id, discardGeneration);
         setRecoveredFilePath(null);
+        degradedOriginalRef.current = null;
         setPendingRecovery(null);
         txSinceCheckpointRef.current = 0;
         await activateNativeRecoverySession(eng, null, null);
@@ -2291,11 +2316,37 @@ export function EditorShell() {
       <Dialog open={pendingRecovery !== null}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Recover unsaved work?</DialogTitle>
+            <DialogTitle>
+              {pendingRecovery?.kind === "degraded"
+                ? "Recover snapshot copy?"
+                : "Recover unsaved work?"}
+            </DialogTitle>
             <DialogDescription>
-              Vekta found an unretired recovery journal from a previous session
-              {pendingRecovery?.file_path ? ` (${pendingRecovery.file_path})` : " (Untitled)"}.
-              Restore your uncommitted changes or discard them?
+              {pendingRecovery?.kind === "degraded" ? (
+                <>
+                  Vekta found a recovery snapshot
+                  {pendingRecovery?.file_path
+                    ? ` (${pendingRecovery.file_path})`
+                    : " (Untitled)"}{" "}
+                  that cannot be fully restored (
+                  {pendingRecovery.degraded_reason === "budget_exhausted"
+                    ? "its history exceeds the supported recovery budget"
+                    : pendingRecovery.degraded_reason === "history_invalid"
+                      ? "its undo history is invalid"
+                      : "its recovery journal is invalid"}
+                  ). Restoring it opens the last valid snapshot (revision{" "}
+                  {pendingRecovery.original_revision ?? "?"}) as a separate document: journal
+                  changes after that revision may be missing, undo history will start empty, and
+                  saving requires choosing a destination with Save As. The original recovery files
+                  are preserved.
+                </>
+              ) : (
+                <>
+                  Vekta found an unretired recovery journal from a previous session
+                  {pendingRecovery?.file_path ? ` (${pendingRecovery.file_path})` : " (Untitled)"}.
+                  Restore your uncommitted changes or discard them?
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2303,7 +2354,53 @@ export function EditorShell() {
               Discard
             </Button>
             <Button variant="default" onClick={() => void handleRecoverSession(true)}>
-              Recover
+              {pendingRecovery?.kind === "degraded" ? "Recover snapshot copy" : "Recover"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Original-evidence retirement prompt (after first save of a degraded recovery) */}
+      <Dialog open={showRetireOriginalPrompt}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Remove original recovery files?</DialogTitle>
+            <DialogDescription>
+              The recovered document is saved. The original pre-recovery files are no longer needed
+              and can be removed. Keeping them is always safe.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setShowRetireOriginalPrompt(false);
+                degradedOriginalRef.current = null;
+              }}
+            >
+              Keep files
+            </Button>
+            <Button
+              variant="default"
+              onClick={() => {
+                const degraded = degradedOriginalRef.current;
+                setShowRetireOriginalPrompt(false);
+                if (!degraded) return;
+                void (async () => {
+                  try {
+                    await retireOriginalRecoveryNative({
+                      documentId: degraded.originalDocumentId,
+                      snapshotSha256: degraded.snapshotSha256,
+                      newDocumentId: degraded.newDocumentId,
+                    });
+                    degradedOriginalRef.current = null;
+                  } catch (err) {
+                    setStatusError(err instanceof Error ? err.message : String(err));
+                  }
+                })();
+              }}
+            >
+              Remove original files
             </Button>
           </DialogFooter>
         </DialogContent>

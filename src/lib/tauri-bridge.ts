@@ -33,6 +33,24 @@ export interface PendingRecoveryPayload {
   document_id: string;
   file_path: string | null;
   bundle_json: string;
+  kind: "full" | "degraded";
+  degraded_reason: string | null;
+  original_document_id: string | null;
+  original_revision: number | null;
+  original_snapshot_sha256: string | null;
+}
+
+export async function retireOriginalRecoveryNative(params: {
+  documentId: string;
+  snapshotSha256: string;
+  newDocumentId: string;
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("recovery_retire_original", {
+    documentId: params.documentId,
+    snapshotSha256: params.snapshotSha256,
+    newDocumentId: params.newDocumentId,
+  });
 }
 
 export function isTauriRuntime(): boolean {
