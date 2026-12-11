@@ -594,8 +594,7 @@ impl VektaWasmEngine {
         click_count: u32,
     ) -> Result<String, JsValue> {
         let _ = alt;
-        if button == 1
-            || (button == 0 && (self.space_pan || matches!(self.tool, ActiveTool::Hand)))
+        if button == 1 || (button == 0 && (self.space_pan || matches!(self.tool, ActiveTool::Hand)))
         {
             self.gesture = GestureState::Panning {
                 last_css: Point::new(css_x, css_y),

@@ -43,7 +43,7 @@ export function PageBar({
         <Button
           variant="ghost"
           size="icon"
-          className="h-5 w-5 text-zinc-400 hover:text-zinc-100"
+          className="h-5 w-5 text-muted-foreground hover:text-foreground"
           onClick={onCreatePage}
           title="Add Page"
           aria-label="Add Page"
@@ -52,7 +52,21 @@ export function PageBar({
         </Button>
       </div>
 
-      <div className="max-h-28 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
+      <div
+        className="max-h-28 space-y-0.5 overflow-y-auto px-1.5 pb-1.5"
+        onKeyDown={(e) => {
+          if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+          const rows = [...e.currentTarget.querySelectorAll<HTMLElement>("[data-page-id]")];
+          const current = rows.findIndex((row) => row.contains(document.activeElement));
+          if (current < 0) return;
+          e.preventDefault();
+          const next =
+            e.key === "ArrowDown"
+              ? Math.min(rows.length - 1, current + 1)
+              : Math.max(0, current - 1);
+          rows[next]?.querySelector<HTMLButtonElement>("button")?.focus();
+        }}
+      >
         {pages.map((page, idx) => {
           const isActive = page.id === activePageId;
           const isEditing = editingPageId === page.id;
@@ -61,6 +75,7 @@ export function PageBar({
           return (
             <div
               key={page.id}
+              data-page-id={page.id}
               draggable={!isEditing}
               onDragStart={(e) => {
                 setDraggedPageId(page.id);
@@ -93,11 +108,11 @@ export function PageBar({
                 isDropTarget ? "ring-1 ring-primary" : ""
               } ${
                 isActive
-                  ? "bg-primary/20 font-medium text-zinc-100"
-                  : "text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200"
+                  ? "bg-primary/20 font-medium text-foreground"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
               }`}
             >
-              <FileText className="size-3 shrink-0 text-zinc-500" />
+              <FileText className="size-3 shrink-0 text-muted-foreground" />
               {isEditing ? (
                 <input
                   type="text"
@@ -109,7 +124,7 @@ export function PageBar({
                     if (e.key === "Enter") commitRename(page);
                     if (e.key === "Escape") setEditingPageId(null);
                   }}
-                  className="h-5 min-w-0 flex-1 rounded border border-primary bg-zinc-900 px-1 text-xs text-zinc-100 outline-none"
+                  className="h-5 min-w-0 flex-1 rounded border border-primary bg-background px-1 text-xs text-foreground outline-none"
                 />
               ) : (
                 <button
@@ -132,6 +147,16 @@ export function PageBar({
                 onClick={(e) => {
                   e.stopPropagation();
                   onDeletePage(page.id);
+                  // Restoration: focus the surviving page at the same
+                  // index (or the last one) once the row is removed.
+                  requestAnimationFrame(() => {
+                    const rows = document.querySelectorAll("[data-page-id]");
+                    const target =
+                      rows[Math.min(idx, rows.length - 1)]?.querySelector<HTMLButtonElement>(
+                        "button",
+                      );
+                    target?.focus();
+                  });
                 }}
                 aria-label={`Delete ${page.name}`}
                 title={
@@ -141,8 +166,8 @@ export function PageBar({
                 }
                 className={`rounded p-0.5 transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                   pages.length <= 1
-                    ? "opacity-20 cursor-not-allowed text-zinc-600"
-                    : "opacity-0 group-hover:opacity-100 text-zinc-500 hover:text-red-400 cursor-pointer"
+                    ? "opacity-20 cursor-not-allowed text-muted-foreground/60"
+                    : "opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive cursor-pointer"
                 }`}
               >
                 <X className="size-3" />

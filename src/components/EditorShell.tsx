@@ -3,11 +3,11 @@ import {
   ChevronRight,
   Clock,
   Cpu,
-  Frame,
   Gpu,
-  MousePointer2,
+  Monitor,
+  Moon,
   Redo2,
-  Square,
+  Sun,
   Undo2,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -23,6 +23,7 @@ import { InspectorPanel, type InspectorTransformPatch } from "@/components/Inspe
 import { LayersPanel } from "@/components/LayersPanel";
 import { PageBar } from "@/components/PageBar";
 import { PanelResizeHandle } from "@/components/PanelResizeHandle";
+import { ToolDock } from "@/components/ToolDock";
 import { VektaMark } from "@/components/VektaMark";
 import { Button } from "@/components/ui/button";
 import {
@@ -69,6 +70,13 @@ import {
   setWindowTitleNative,
 } from "@/lib/tauri-bridge";
 import { simulateJournalBatch } from "@/lib/recovery-boundary";
+import {
+  applyTheme,
+  loadThemePreference,
+  nextThemePreference,
+  saveThemePreference,
+  type ThemePreference,
+} from "@/lib/theme";
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
 type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
@@ -104,6 +112,7 @@ type EditorAction =
   | "fit-page"
   | "toggle-guides"
   | "tool-select"
+  | "tool-hand"
   | "tool-rectangle"
   | "tool-frame";
 
@@ -173,7 +182,7 @@ function EditorMenu({
     <details ref={detailsRef} className="relative" onKeyDown={handleKeyDown}>
       <summary
         aria-haspopup="menu"
-        className="list-none rounded px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer"
+        className="list-none rounded px-2 py-1 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer"
       >
         {label}
       </summary>
@@ -220,6 +229,20 @@ export function EditorShell() {
   const [view, setView] = useState<EditorViewState | null>(null);
   const [nativeSessionReady, setNativeSessionReady] = useState(() => !isTauriRuntime());
   const [tool, setTool] = useState<CanvasTool>("select");
+  const [themePreference, setThemePreference] = useState<ThemePreference>(loadThemePreference);
+
+  useEffect(() => {
+    applyTheme(themePreference);
+    saveThemePreference(themePreference);
+  }, [themePreference]);
+
+  useEffect(() => {
+    if (themePreference !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => applyTheme("system");
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [themePreference]);
   const [renderPref, setRenderPref] = useState<RendererPreference>(
     resolveInitialRendererPreference,
   );
@@ -1339,6 +1362,9 @@ export function EditorShell() {
         case "tool-select":
           handleSelectTool("select");
           break;
+        case "tool-hand":
+          handleSelectTool("hand");
+          break;
         case "tool-rectangle":
           handleSelectTool("rectangle");
           break;
@@ -1513,6 +1539,8 @@ export function EditorShell() {
         runEditorAction("tool-rectangle");
       } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
         runEditorAction("tool-frame");
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "h") {
+        runEditorAction("tool-hand");
       } else if (e.key === "Escape") {
         const canceled = engineRef.current?.cancel_gesture() ?? false;
         if (!canceled) {
@@ -1695,9 +1723,9 @@ export function EditorShell() {
 
   if (startupError) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-zinc-950 p-6 text-center text-sm text-zinc-300">
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-background p-6 text-center text-sm text-foreground">
         <h1 className="text-lg font-semibold text-white">Failed to start Vekta</h1>
-        <p className="max-w-lg text-zinc-400">{startupError}</p>
+        <p className="max-w-lg text-muted-foreground">{startupError}</p>
         <Button variant="default" onClick={() => window.location.reload()}>
           Reload
         </Button>
@@ -1707,7 +1735,7 @@ export function EditorShell() {
 
   if (!engine || !view) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-zinc-950 text-xs text-zinc-400">
+      <div className="flex h-screen w-screen items-center justify-center bg-background text-xs text-muted-foreground">
         Initializing Vekta engine...
       </div>
     );
@@ -1715,11 +1743,11 @@ export function EditorShell() {
 
   if (!nativeSessionReady) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-zinc-950 p-6 text-center text-sm text-zinc-300">
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-background p-6 text-center text-sm text-foreground">
         {pendingRecovery ? (
           <>
             <h1 className="text-lg font-semibold text-white">Recover unsaved work?</h1>
-            <p className="max-w-lg text-zinc-400">
+            <p className="max-w-lg text-muted-foreground">
               Vekta found an unretired recovery journal
               {pendingRecovery.file_path
                 ? ` for ${pendingRecovery.file_path}`
@@ -1962,20 +1990,43 @@ export function EditorShell() {
 
           {/* Center Document Title & Dirty Marker */}
           <div className="flex items-center gap-2 text-xs">
-            <span className="font-medium text-zinc-200">{view.title}</span>
+            <span className="font-medium text-foreground">{view.title}</span>
             {view.dirty && (
               <span
                 className="inline-block h-2 w-2 rounded-full bg-amber-400"
                 title="Unsaved changes"
               />
             )}
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+            <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
               r{view.revision}
             </span>
           </div>
 
-          {/* Right Status: Autosave + Recovery Status + Renderer Backend */}
+          {/* Right Status: Theme + Autosave + Recovery Status + Renderer Backend */}
           <div className="flex items-center gap-2">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setThemePreference(nextThemePreference(themePreference))}
+                  aria-label={`Theme: ${themePreference}. Click to change.`}
+                >
+                  {themePreference === "light" ? (
+                    <Sun />
+                  ) : themePreference === "dark" ? (
+                    <Moon />
+                  ) : (
+                    <Monitor />
+                  )}
+                  <span className="capitalize">{themePreference}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                Theme: {themePreference}. Click to cycle system, light, dark.
+              </TooltipContent>
+            </Tooltip>
+
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -2005,7 +2056,7 @@ export function EditorShell() {
                 Recovery pending ({recoveryPendingCount})
               </span>
             ) : (
-              <span className="text-[11px] text-zinc-500">Recovery synced</span>
+              <span className="text-[11px] text-muted-foreground">Recovery synced</span>
             )}
 
             <Tooltip>
@@ -2043,51 +2094,6 @@ export function EditorShell() {
 
         {/* Main Studio Workspace */}
         <div ref={setWorkspaceEl} className="flex min-h-0 flex-1">
-          {/* Minimal M01 Tool Strip */}
-          <aside className="flex w-11 shrink-0 flex-col items-center gap-1.5 border-r border-border bg-card py-2">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant={tool === "select" ? "activeTool" : "ghost"}
-                  size="icon"
-                  onClick={() => handleSelectTool("select")}
-                  aria-label="Select Tool"
-                >
-                  <MousePointer2 />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Select (V)</TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant={tool === "rectangle" ? "activeTool" : "ghost"}
-                  size="icon"
-                  onClick={() => handleSelectTool("rectangle")}
-                  aria-label="Rectangle Tool"
-                >
-                  <Square />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Rectangle (R)</TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant={tool === "frame" ? "activeTool" : "ghost"}
-                  size="icon"
-                  onClick={() => handleSelectTool("frame")}
-                  aria-label="Frame Tool"
-                >
-                  <Frame />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Frame (F)</TooltipContent>
-            </Tooltip>
-          </aside>
-
           {/* Left Structure & Layers Sidebar */}
           <aside
             data-panel="layers"
@@ -2242,6 +2248,7 @@ export function EditorShell() {
               onViewStateSync={refreshViewState}
               onTransactionCommitted={handleTransactionCommitted}
             />
+            <ToolDock tool={tool} onSelectTool={handleSelectTool} />
             {contextMenuPosition && (
               <div
                 role="menu"
