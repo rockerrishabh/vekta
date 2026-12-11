@@ -75,6 +75,7 @@ export function EditorCanvas({
 
   const cursorCssRef = useRef<{ x: number; y: number } | null>(null);
   const activeGestureRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
   const pageDimsRef = useRef({ width: pageWidth, height: pageHeight });
   useEffect(() => {
     pageDimsRef.current = { width: pageWidth, height: pageHeight };
@@ -207,6 +208,7 @@ export function EditorCanvas({
   const cancelActiveGesture = useCallback(() => {
     if (!activeGestureRef.current) return;
     activeGestureRef.current = false;
+    activePointerIdRef.current = null;
     try {
       engine.cancel_gesture();
     } catch (err) {
@@ -525,7 +527,9 @@ export function EditorCanvas({
     e: React.PointerEvent<HTMLCanvasElement>,
   ) => {
     if (e.button !== 0) return;
+    if (activePointerIdRef.current !== null) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
     activeGestureRef.current = true;
     try {
@@ -550,6 +554,7 @@ export function EditorCanvas({
   const handleRulerPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!activeGestureRef.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
     activeGestureRef.current = false;
+    activePointerIdRef.current = null;
     e.currentTarget.releasePointerCapture(e.pointerId);
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
     let committed: boolean;
@@ -583,12 +588,16 @@ export function EditorCanvas({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
+    // Multi-pointer safety: a second pointer must not overwrite the
+    // in-flight gesture state (3.4).
+    if (activePointerIdRef.current !== null) return;
     if (e.button === 1) {
       // Suppress Chromium/WebView2 middle-click autoscroll indicator.
       e.preventDefault();
     }
     e.currentTarget.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
     engine.set_space_pan(spacePressed);
@@ -621,6 +630,7 @@ export function EditorCanvas({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activeGestureRef.current && e.pointerId !== activePointerIdRef.current) return;
     // Runs directly in WASM with zero Tauri IPC calls during pointer moves/drags.
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
@@ -631,7 +641,9 @@ export function EditorCanvas({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!activeGestureRef.current) return;
+    if (e.pointerId !== activePointerIdRef.current) return;
     activeGestureRef.current = false;
+    activePointerIdRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
