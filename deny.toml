@@ -12,20 +12,20 @@
 # copyleft exceptions documented here deliberately; anything new must be
 # added consciously with its provenance, not by blanket-allowlisting.
 allow = [
-    "MIT",
-    "MIT-0",
-    "Apache-2.0",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "ISC",
-    "Zlib",
-    "Unlicense",
-    "CC0-1.0",
-    "0BSD",
-    "Unicode-3.0",
-    "MPL-2.0",
-    "LGPL-2.1-or-later",
-    "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unlicense",
+  "CC0-1.0",
+  "0BSD",
+  "Unicode-3.0",
+  "MPL-2.0",
+  "LGPL-2.1-or-later",
+  "Apache-2.0 WITH LLVM-exception",
 ]
 
 [bans]
