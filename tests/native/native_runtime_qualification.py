@@ -1140,6 +1140,8 @@ def run_all(h, save_a, save_b, sentinel):
         h.kill_app()
         meta = h.active_meta()
         ddoc = meta["document_id"]
+        orig_snap_path = h.rec_root / ddoc / "snapshot.json"
+        orig_sha = hashlib.sha256(orig_snap_path.read_bytes()).hexdigest()
         jpath = h.rec_root / ddoc / "journal.jsonl"
         with open(jpath, "a", encoding="utf-8") as f:
             f.write('{"kind":"transaction","bogus":true}\n')
@@ -1166,16 +1168,30 @@ def run_all(h, save_a, save_b, sentinel):
                         ("up", "\uE008"), ("up", "\uE009")])
         dlg = h.uia_dialog("type", str(save_b), "Save", timeout=30)
         exists = wait_until(lambda: save_b.exists(), timeout=20, interval=0.5, desc="degraded saved file")
+        # Original-evidence retirement prompt appears after the first save
+        # of a degraded recovery. Its title/buttons contain "Remove
+        # original recovery files" / "Keep files" / "Remove original
+        # files" (the word "retire" never appears — search accordingly).
+        prompt_seen = bool(wait_until(
+            lambda: wd.execute("return document.body.innerText.includes('Remove original recovery files')"),
+            timeout=25, interval=0.7, desc="retirement prompt"))
+        sha_unchanged = orig_snap_path.exists() and \
+            hashlib.sha256(orig_snap_path.read_bytes()).hexdigest() == orig_sha
+        new_id = h.current_doc_id()
+        wrong = h._invoke_async("recovery_retire_original", {
+            "documentId": ddoc, "snapshotSha256": "0" * 64, "newDocumentId": new_id})
+        wrong_rejected = isinstance(wrong, dict) and wrong.get("ok") is False
+        kept = h.click_label("Keep files")
         time.sleep(1.5)
-        body1 = wd.execute("return document.body.innerText") or ""
-        retire_prompt = "retire" in body1.lower()
-        record("N10b", "degraded Save As creates destination file", "PASS" if exists else "FAIL",
-               f"uia={dlg}; size={save_b.stat().st_size if save_b.exists() else 0}; retirement_prompt_seen={retire_prompt}")
-        if retire_prompt:
-            for lbl in ("Retire original", "Retire", "Dismiss", "Keep"):
-                if h.click_label(lbl):
-                    break
-            time.sleep(1)
+        intact_after_keep = orig_snap_path.exists() and \
+            hashlib.sha256(orig_snap_path.read_bytes()).hexdigest() == orig_sha
+        ok_b = bool(exists) and prompt_seen and sha_unchanged and wrong_rejected and kept and intact_after_keep
+        record("N10b", "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
+               "PASS" if ok_b else "FAIL",
+               f"uia={dlg}; size={save_b.stat().st_size if save_b.exists() else 0}; "
+               f"prompt_seen={prompt_seen}; orig_sha_unchanged_at_prompt={sha_unchanged}; "
+               f"wrong_sha_retire_rejected={wrong_rejected} ({str(wrong)[:110]}); "
+               f"keep_clicked={kept}; orig_intact_after_keep={intact_after_keep}")
     except Exception as e:
         record("N10", "PR4C degraded recovery", "FAIL", repr(e))
 
