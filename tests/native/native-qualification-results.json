@@ -1,13 +1,13 @@
 {
   "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
   "binary_sha256": "fb960ca9730d88d7a300199a1072a8433dd8c7b8f642fb7e7585b64503b59307",
-  "peak_working_set_bytes": 167223296,
+  "peak_working_set_bytes": 167772160,
   "results": [
     {
       "id": "N0",
       "name": "session boot + pre-existing recovery handling",
       "status": "PASS",
-      "evidence": "boot_state=discarded-preexisting(ac5c4c96-6964-40c3-86ec-729f51237442) clicked=True; __TAURI_INTERNALS__=object; cargo crates=\"msedgedriver-tool 0.2.2 (git+https://github.com/chippers/msedgedriver-tool#8c4b34f51b45f5cf08013366d703de464ab871d1)\" = [\"msedgedriver-tool.exe\"]\n\"tauri-driver"
+      "evidence": "boot_state=editor; __TAURI_INTERNALS__=object; cargo crates=\"msedgedriver-tool 0.2.2 (git+https://github.com/chippers/msedgedriver-tool#8c4b34f51b45f5cf08013366d703de464ab871d1)\" = [\"msedgedriver-tool.exe\"]\n\"tauri-driver"
     },
     {
       "id": "A1",
@@ -37,13 +37,13 @@
       "id": "A5",
       "name": "native Save As via file dialog",
       "status": "PASS",
-      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\docs\\native-save-test.vekta size=932"
+      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\docs\\native-save-test.vekta size=931"
     },
     {
       "id": "A6",
       "name": "Ctrl+S writes authorized file without dialog",
       "status": "PASS",
-      "evidence": "mtime 1796981458.8251455 -> 1796981460.4460957; layers_now=4"
+      "evidence": "mtime 1796983179.7345774 -> 1796983181.3050618; layers_now=4"
     },
     {
       "id": "A7",
@@ -61,25 +61,25 @@
       "id": "B0",
       "name": "fresh document for sustained phase",
       "status": "PASS",
-      "evidence": "boot=discarded-preexisting(334b7077-44d2-4094-afa1-8c5ad9ceca85) clicked=True"
+      "evidence": "boot=discarded-preexisting(ba87f2d7-4780-48cb-b596-c0f09f3ac344) clicked=True"
     },
     {
       "id": "N1",
       "name": "sustained editing + checkpoint cadence",
       "status": "PASS",
-      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1080 persisted_undo=924 prune_observed=True peak_ws_mb=159.5"
+      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1310 persisted_undo=762 prune_observed=True peak_ws_mb=160.0"
     },
     {
       "id": "N1b",
       "name": "persisted-history pruning past retention boundary",
       "status": "PASS",
-      "evidence": "edits=1400; persisted_undo=924"
+      "evidence": "edits=1400; persisted_undo=762"
     },
     {
       "id": "N2",
       "name": "undo crossing retained boundary (checkpoint-first)",
       "status": "PASS",
-      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1080 -> 2275; persisted_undo=525 persisted_redo=875"
+      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1310 -> 2800; persisted_undo=0 persisted_redo=1400"
     },
     {
       "id": "N3",
@@ -97,13 +97,13 @@
       "id": "N5",
       "name": "failed checkpoint admission (ACL deny) then recovery",
       "status": "PASS",
-      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\a12c48ec-6c1d-43a5-86b2-390fc8b24b95\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3580; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery synced'"
+      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\21a69ee5-f78b-4581-b1e7-301744281e54\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3580; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery synced'"
     },
     {
       "id": "N6",
       "name": "stale generation + invalid admission rejected via IPC",
       "status": "PASS",
-      "evidence": "append_stale={'e': 'stale session generation for document a12c48ec-6c1d-43a5-86b2-390fc8b24b95; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document a12c48ec-6c1d-43a5-86b2-390fc8b24b95; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3580', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
+      "evidence": "append_stale={'e': 'stale session generation for document 21a69ee5-f78b-4581-b1e7-301744281e54; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document 21a69ee5-f78b-4581-b1e7-301744281e54; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3580', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
     },
     {
       "id": "N8",
@@ -125,15 +125,15 @@
     },
     {
       "id": "N10b",
-      "name": "degraded Save As creates destination file",
+      "name": "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
       "status": "PASS",
-      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; size=50773; retirement_prompt_seen=False"
+      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; size=50625; prompt_seen=True; orig_sha_unchanged_at_prompt=True; wrong_sha_retire_rejected=True ({'e': 'recovery journal error: original recovery evidence changed since degraded preparation; refusing retirem); keep_clicked=True; orig_intact_after_keep=True"
     },
     {
       "id": "N11",
       "name": "S05 legacy extreme geometry (1.7e308) loads on GPU",
       "status": "PASS",
-      "evidence": "planted=node.x; boot=dialog; header_gpu=True; screenshot_bytes=91154; layers=810"
+      "evidence": "planted=node.x; boot=dialog; header_gpu=True; screenshot_bytes=91310; layers=810"
     },
     {
       "id": "N12",
@@ -157,7 +157,7 @@
       "id": "M1",
       "name": "peak memory sample",
       "status": "PASS",
-      "evidence": "peak working set=167223296 bytes (159.5 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
+      "evidence": "peak working set=167772160 bytes (160.0 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
     }
   ]
 }
