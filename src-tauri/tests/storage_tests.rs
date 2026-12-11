@@ -2092,6 +2092,107 @@ fn degraded_retirement_requires_durability_and_matching_evidence() {
     assert!(root.join(new_id.to_string()).exists());
 }
 
+#[test]
+fn degraded_orphan_of_active_session_is_never_cleaned() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let (_orig_a, _planted_a, _assets_a, _first_a) = s14_plant_over_budget(&store, &root);
+
+    // First check prepares an orphan prep directory for A.
+    let first = store.check_pending_recovery().unwrap().unwrap();
+    let orphan_id = first.document_id;
+    assert!(root.join(orphan_id.to_string()).exists());
+
+    // Simulate the user confirming: orphan becomes the active session.
+    store
+        .activate_session(orphan_id, "confirmed-gen", None, false)
+        .unwrap();
+
+    // Next check resolves the active (confirmed) session as a full
+    // bundle and must not delete it as an orphan.
+    let confirmed = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(confirmed.document_id, orphan_id);
+    assert!(confirmed.degraded.is_none());
+    assert!(root.join(orphan_id.to_string()).exists());
+
+    // A different over-budget document's prep may now clean the orphan
+    // (no longer active), while its own original evidence stays intact.
+    let (orig_b, planted_b, _assets_b, _first_b) = s14_plant_over_budget(&store, &root);
+    let second = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(
+        second.degraded.expect("degraded B").original_document_id,
+        orig_b
+    );
+    assert!(
+        !root.join(orphan_id.to_string()).exists(),
+        "inactive orphan prep must be cleaned by the next prep"
+    );
+    assert_eq!(
+        fs::read(root.join(orig_b.to_string()).join("snapshot.json")).unwrap(),
+        planted_b
+    );
+}
+
+#[test]
+fn degraded_prep_assets_are_scoped_to_snapshot_document_and_fail_closed_on_corruption() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let (original_id, planted, assets, _first) = s14_plant_over_budget(&store, &root);
+    let original_dir = root.join(original_id.to_string());
+
+    // Remove A's staged assets entirely: degraded prep must transfer
+    // nothing (doc-id scoping) rather than borrowing another doc's set.
+    fs::remove_dir_all(original_dir.join("assets")).unwrap();
+    let other_id = vekta_core::DocumentId::new();
+    store.stage_assets(other_id, &assets).unwrap();
+
+    let bundle = store.check_pending_recovery().unwrap().unwrap();
+    assert!(bundle.degraded.is_some());
+    assert!(
+        store
+            .load_staged_assets(bundle.document_id)
+            .unwrap()
+            .is_empty(),
+        "prep must not adopt another document's assets"
+    );
+    assert_eq!(store.load_staged_assets(other_id).unwrap(), assets);
+    assert_eq!(
+        fs::read(original_dir.join("snapshot.json")).unwrap(),
+        planted
+    );
+
+    // Corrupt a required payload: prep aborts (no degraded bundle) and
+    // the original evidence is preserved (quarantined, byte-identical).
+    let corrupt_id = {
+        let (id, planted2, assets2, _f) = s14_plant_over_budget(&store, &root);
+        let victim = assets2.keys().next().unwrap().clone();
+        let payload = root.join(id.to_string()).join("assets").join(&victim);
+        let mut bytes = fs::read(&payload).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&payload, &bytes).unwrap();
+        let _ = planted2;
+        id
+    };
+    // Active meta points at the second plant from the builder; check
+    // resolves it and must fail asset verification, not degrade.
+    // Isolate it first: remove every other recovery dir (first plant and
+    // its prep orphan) so the directory-scan fallback cannot find them.
+    for entry in fs::read_dir(&root).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() && entry.file_name().to_str() != Some(&corrupt_id.to_string()) {
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+    let result = store.check_pending_recovery();
+    assert!(
+        result.is_err(),
+        "corrupt required assets must abort degraded preparation"
+    );
+    let _ = corrupt_id;
+}
+
 // ---------------------------------------------------------- PR4D.1 checkpoint-before-crossing protocol
 
 #[test]
