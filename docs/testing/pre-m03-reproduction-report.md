@@ -880,3 +880,79 @@ M03 remains NOT READY.
   9.2 M03 architecture entry criteria. Everything else is P1/P2,
   maintainer-owned repository operations, or outstanding external
   qualification (Ubuntu fuzz, WASM runtime stack, human testers).
+
+## Residual remediation + final integration candidate
+
+Branch `fix/residual-remediation` (based on `6a83951`) closed the
+remaining code-level Tier A items in focused commits: 4.2 compaction
+revision binding (`5a6f7d3`), 3.2 bounded ordered outcome/journal
+queues (`da217d3`), 4.5 prepared-archive fingerprint (`979c510`),
+1.5b/1.5c frame-traversing proportional resize + manifested-entry
+enumeration (`1b3ffe0`), RLC-01 production boundary module with
+Playwright coverage (`5f42f75`), 5.3 keyboard P0s (`f3f749d`),
+1.5e/1.5j/4.4 no-op semantics + validation ordering + bounded
+active-meta reads (`69f94a0`), 3.4 active-pointer guard (`a3fb09a`),
+5.2 preview-then-commit color editing + DPR clamp (`380ee24`),
+6.3/6.4/7.1/7.2 CI/toolchain/licensing/icons (`1780b74`), 8.1
+release-channel classification (`83cdcd8`), 5.4 startup-failure
+state (`0cd9855`), and 8.3/9.2 runbook + M03 architecture
+preparation (`57389bc`), followed by an oxfmt formatting pass over
+the config/seed files those commits touched (whitespace/key-order
+only; YAML and JSON re-validated after formatting) and this ledger
+update. Declared MSRV was corrected from the never-verified 1.94 to
+1.100.1 at maintainer direction; the local stable toolchain is
+exactly rustc 1.100.1 and every run below executed on it. Other
+versioned toolchains were uninstalled per maintainer instruction;
+nightly is retained for fuzz use only.
+
+Verification executed on the residual code head (plus the
+formatting-only changes above): `cargo test --workspace --locked`
+PASS (core 82, storage 39, incl. sustained PR4D tests);
+`cargo test -p vekta-core --release --locked` PASS (82/82);
+fault-injection host tests PASS (incl.
+`force_device_loss_without_gpu_backend_is_a_noop`); clippy
+`-D warnings` PASS; `cargo fmt --check` PASS; schema drift PASS;
+version alignment PASS (0.2.0-alpha.6); wasm32 check PASS;
+`cargo deny check advisories licenses sources --deny yanked` PASS
+(advisories ok, licenses ok, sources ok); frontend typecheck PASS,
+lint PASS, format check PASS after the formatting pass (the initial
+run flagged 6 files, all normalized without semantic change).
+Production WASM release build followed by contamination scans:
+`force_device_loss` absent from `vekta_wasm.d.ts`, `vekta_wasm.js`,
+the `.wasm` binary, and `dist/` (0 hits). Production-build
+Playwright suite: 30 passed, 1 skipped (headless device-loss —
+correctly skips without a WebGPU adapter). Headed Chromium
+forced GPU device-loss with the fault-injection build staged per
+CI procedure: PASSED (real adapter, repeated loss → CPU fallback,
+state preserved); production WASM/frontend were then rebuilt and
+re-scanned clean. NSIS bundle built from the final head (3.49 MiB
+installer); app-binary and installer scans find 0
+`force_device_loss` hits. Final-head installer smoke: silent
+install exit 0, launch verified (window "Untitled - Vekta"),
+graceful close intercepted by the close guard and force-killed
+(identical behavior to the prior qualified head), silent uninstall
+exit 0, install directory removed.
+
+Final integration candidate: branch
+`integrate/pre-m03-remediation-final` containing the full stack
+(`main` `7491fa9` → … → `integrate/pre-m03-remediation` `6a83951`
+→ residual commits through this ledger update). No merge to
+`main`, push, tag, or release was performed; those remain
+maintainer-owned.
+
+Final M03 verdict: **NOT READY** — narrowed to a single Tier A
+blocker. Every confirmed code-level Tier A defect is now fixed and
+verified above. Outstanding and explicitly NOT RUN: RLC-01 native
+IPC runtime qualification (no tauri-driver harness on this
+machine); hosted CI execution of the new MSRV job, decoupled NSIS
+cadence, GPU qualification workflow, and Ubuntu fuzz smoke
+(pending a maintainer push); S13 end-to-end IPC actor reachability;
+S14 process-kill interruption; WASM runtime stack/recovery
+qualification in browser beyond the headed device-loss pass;
+GPU/driver-reset (TDR) qualification; and the human qualifications
+waived under M02.5 (Narrator speech, physical mouse, external
+tester), which remain outstanding and must not be fabricated.
+Remaining matrix items are P1/P2 hardening (1.1-r, 1.5d/g/k/l/m,
+2.1/2.3/2.4, 3.3 remainder, 4.3 kill tests, 4.6, 5.3 remainder,
+5.4 remainder, 5.5, 6.5 corpus breadth) or maintainer-owned
+repository operations (7.3, branch protection, merges, releases).
