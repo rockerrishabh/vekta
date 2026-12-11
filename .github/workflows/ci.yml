@@ -149,6 +149,21 @@ jobs:
       - name: Cargo workspace tests
         run: cargo test --workspace
 
+      # S15: the fault-injection feature tests must actually execute, not
+      # silently compile to zero tests. On this host-only job they exercise
+      # the no-GPU-backend noop path; real device-loss qualification is the
+      # separate GPU Qualification workflow (and the UI device-loss test
+      # below). A zero-test run here fails the step via cargo's own output
+      # check in the following guard would hide it, so assert test count.
+      - name: Fault-injection feature tests (host)
+        shell: pwsh
+        run: |
+          $out = cargo test -p vekta-wasm --features fault-injection --locked -- --list 2>&1
+          if ($out -notcontains "force_device_loss_without_gpu_backend_is_a_noop: test") {
+            throw "fault-injection test not discovered with --features fault-injection"
+          }
+          cargo test -p vekta-wasm --features fault-injection --locked
+
       - name: Build WASM engine
         run: pnpm run wasm:build
 

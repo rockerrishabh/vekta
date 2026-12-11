@@ -1,0 +1,129 @@
+name: GPU Qualification
+
+# S15: dedicated device-loss qualification, run manually or weekly.
+# This job MUST fail if the forced-device-loss test is skipped, is not
+# discovered, or fails. It is not part of the required-checks path for
+# ordinary pushes, and its hosted-runner adapter is software-rendered:
+# a pass here is injected device-loss integration coverage, NOT physical
+# GPU/driver-reset qualification (recorded as such in the ledger).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+
+jobs:
+  gpu-device-loss:
+    name: Forced GPU Device Loss (Playwright)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "26"
+
+      - name: Setup pnpm
+        id: pnpm-setup
+        shell: pwsh
+        run: |
+          $pkgMgr = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager
+          if ($pkgMgr -notmatch '^pnpm@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+.+)?$') {
+            throw "Unexpected packageManager '$pkgMgr' in package.json; expected pnpm@<version>."
+          }
+          $pnpmVer = $Matches[1]
+          npm install -g --no-audit --no-fund --allow-scripts=pnpm "pnpm@$pnpmVer"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install pnpm@$pnpmVer via npm (exit code $LASTEXITCODE)."
+          }
+          $npmPrefix = (npm prefix -g).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($npmPrefix)) {
+            throw "Failed to resolve npm global prefix."
+          }
+          $npmPrefix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $installedPnpm = Join-Path $npmPrefix "pnpm.cmd"
+          $actualVer = (& $installedPnpm --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualVer -cne $pnpmVer) {
+            throw "Expected pnpm $pnpmVer at '$installedPnpm', got '$actualVer'."
+          }
+          $storePath = (& $installedPnpm store path).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storePath)) {
+            throw "Failed to resolve pnpm store path."
+          }
+          "store-path=$storePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Restore pnpm store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.pnpm-setup.outputs.store-path }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-deps-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-v2-
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build fault-injection WASM engine (separate directory)
+        run: pnpm run wasm:build:fault-injection
+
+      - name: Stage fault-injection WASM for UI tests
+        shell: pwsh
+        run: |
+          Copy-Item -Path "src/wasm-pkg-fault-injection/*" -Destination "src/wasm-pkg/" -Recurse -Force
+
+      - name: Build frontend with fault-injection triggers
+        shell: pwsh
+        run: |
+          $env:VITE_FAULT_INJECTION = "1"
+          pnpm run build
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium
+
+      - name: Run forced GPU device-loss qualification
+        shell: pwsh
+        run: |
+          $out = pnpm exec playwright test -g "forced GPU device loss" 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "1 passed") {
+            throw "GPU qualification test did not pass (skipped, undiscovered, or failed)"
+          }
+          Write-Host "GPU qualification PASSED: forced device-loss recovery executed."
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gpu-qualification-failure-artifacts
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
