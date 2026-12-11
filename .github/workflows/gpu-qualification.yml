@@ -106,7 +106,12 @@ jobs:
 
       - name: Stage fault-injection WASM for UI tests
         shell: pwsh
+        # src/wasm-pkg is gitignored/generated and may not exist on a
+        # fresh checkout (ci.yml only works because it builds the
+        # production WASM package earlier in the job). Create it first,
+        # otherwise Copy-Item fails with "directory name is invalid".
         run: |
+          New-Item -ItemType Directory -Force -Path "src/wasm-pkg" | Out-Null
           Copy-Item -Path "src/wasm-pkg-fault-injection/*" -Destination "src/wasm-pkg/" -Recurse -Force
 
       - name: Build frontend with fault-injection triggers
