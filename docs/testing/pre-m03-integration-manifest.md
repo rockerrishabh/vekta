@@ -4,8 +4,11 @@ Candidate branch: **`integrate/pre-m03-remediation-candidate`**
 (this manifest is contained in the candidate; the exact head SHA
 is the branch tip at push time and is reported to the maintainer
 alongside this document — `dd0f703` remains in history as the
-comparison baseline). Nothing in this stack has been merged,
-pushed, tagged, or released by the agent.
+comparison baseline). Repository object format verified
+**SHA-256** (`git rev-parse --show-object-format`; local and
+remote HEAD are both 64-hex), so full commit identifiers are 64
+characters by design. Nothing in this stack has been merged,
+tagged, or released by the agent.
 
 ## Integration manifest
 
@@ -145,8 +148,11 @@ retained and regression-tested).
 - [ ] **Rust MSRV (1.100.1)** job green.
 - [ ] **Fuzz smoke** (Ubuntu) green — executes the corpus seeds
       that cannot run under Windows ASan locally.
-- [ ] **GPU Qualification** workflow dispatched manually;
-      must not skip (hard-fails on missing adapter).
+- [ ] **GPU Qualification** green on the PR (`workflow_dispatch`
+      requires the workflow on `main`, so the workflow carries a
+      PR trigger scoped by job condition to this candidate head
+      branch only; manual/weekly after merge). Must not skip
+      (hard-fails on missing adapter).
 - [ ] Fault-injection host tests executed with discovery
       assertion (part of Verify job).
 
