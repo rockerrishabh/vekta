@@ -68,6 +68,7 @@ import {
   saveVektaDocumentNative,
   setWindowTitleNative,
 } from "@/lib/tauri-bridge";
+import { simulateJournalBatch } from "@/lib/recovery-boundary";
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
 type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
@@ -493,24 +494,16 @@ export function EditorShell() {
           0,
           checkpointLiveRedoRef.current - checkpointRetainedRedoRef.current,
         );
-        let simUndo = ackedUndoDepthRef.current;
-        let simRedo = ackedRedoDepthRef.current;
-        let crossedThisBatch = false;
-        for (const record of records as Array<{ action?: { kind?: string } }>) {
-          const kind = record.action?.kind ?? "apply_transaction";
-          if (kind === "undo") {
-            if (simUndo <= droppedUndo) crossedThisBatch = true;
-            simUndo = Math.max(0, simUndo - 1);
-            simRedo += 1;
-          } else if (kind === "redo") {
-            if (simRedo <= droppedRedo) crossedThisBatch = true;
-            simRedo = Math.max(0, simRedo - 1);
-            simUndo += 1;
-          } else {
-            simUndo += 1;
-            simRedo = 0;
-          }
-        }
+        const simulation = simulateJournalBatch(
+          ackedUndoDepthRef.current,
+          ackedRedoDepthRef.current,
+          droppedUndo,
+          droppedRedo,
+          (records as Array<{ action?: { kind?: string } }>).map(
+            (record) => record.action?.kind ?? "apply_transaction",
+          ),
+        );
+        const crossedThisBatch = simulation.crossed;
 
         const targetDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
         const generation = sessionGenerationRef.current;
@@ -556,8 +549,8 @@ export function EditorShell() {
           continue;
         }
         eng.ack_journal_revision(targetDocId, BigInt(ackedRevision));
-        ackedUndoDepthRef.current = simUndo;
-        ackedRedoDepthRef.current = simRedo;
+        ackedUndoDepthRef.current = simulation.undoAfter;
+        ackedRedoDepthRef.current = simulation.redoAfter;
         setRecoveryPendingCount(eng.pending_journal_count());
         setRecoveryError(null);
       } while (recoveryFlushNeededRef.current);
