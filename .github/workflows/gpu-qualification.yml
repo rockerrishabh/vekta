@@ -95,6 +95,8 @@ jobs:
 
       - name: Install wasm-pack
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: wasm-pack
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
