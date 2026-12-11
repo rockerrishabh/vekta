@@ -2426,7 +2426,11 @@ impl VektaWasmEngine {
             recovery_record,
             view,
         } = mutation;
-        self.pending_journal.push_back(recovery_record.clone());
+        // No-op commits (resulting == base) carry a placeholder record that
+        // must never enter the journal pipeline (1.5e).
+        if recovery_record.resulting_revision != recovery_record.base_revision {
+            self.pending_journal.push_back(recovery_record.clone());
+        }
         // Bounded queues (S17/3.2): the journal queue is acked promptly by
         // the native host; overflowing it with warnings beats unbounded
         // growth. The outcome queue dropping its oldest entry loses only
@@ -3079,6 +3083,52 @@ mod validation_tests {
             }
         }
         assert!(last_error.is_some(), "overflow must be visibly warned");
+    }
+
+    #[test]
+    fn noop_mutation_enqueues_no_journal_record() {
+        let mut engine = VektaWasmEngine::new();
+        let page_id = engine.session.active_page();
+        let rect_id = NodeId::new();
+        let mutation = engine
+            .session
+            .apply_transaction(Transaction::new(
+                engine.session.revision(),
+                "create",
+                vec![EditorCommand::CreateRectangle {
+                    id: rect_id,
+                    page_id,
+                    name: Some("before".to_string()),
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                }],
+            ))
+            .unwrap();
+        engine.finalize_committed_mutation_with(mutation, |_| Ok(()));
+        assert_eq!(engine.pending_journal_count(), 1);
+        let _ = engine.take_mutation_outcome_json().unwrap();
+
+        // Same-name rename is a no-op: no revision, no journal record.
+        let noop = engine
+            .session
+            .apply_transaction(Transaction::new(
+                engine.session.revision(),
+                "rename-same",
+                vec![EditorCommand::RenameNode {
+                    node_id: rect_id,
+                    name: "before".to_string(),
+                }],
+            ))
+            .unwrap();
+        assert_eq!(noop.summary.resulting_revision, noop.summary.base_revision);
+        engine.finalize_committed_mutation_with(noop, |_| Ok(()));
+        assert_eq!(engine.pending_journal_count(), 1, "no-op must not enqueue");
+        let outcome: serde_json::Value =
+            serde_json::from_str(&engine.take_mutation_outcome_json().unwrap().unwrap()).unwrap();
+        assert_eq!(outcome["view"]["revision"], 1);
     }
 
     #[test]

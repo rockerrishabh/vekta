@@ -22,6 +22,9 @@ use vekta_core::{
 /// this admits far more assets than any realistic document embeds while
 /// keeping index parsing memory-bounded independently of payload sizes.
 const MAX_RECOVERY_ASSET_INDEX_BYTES: usize = 16 * 1024 * 1024;
+/// Bound for `active.json` reads (4.4): the meta file is a few hundred
+/// bytes of JSON; anything larger is corrupt or hostile.
+const MAX_RECOVERY_ACTIVE_META_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -568,7 +571,11 @@ impl RecoveryStore {
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(path)?;
+        let bytes = read_bounded(
+            &path,
+            MAX_RECOVERY_ACTIVE_META_BYTES,
+            "active recovery metadata",
+        )?;
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
@@ -915,7 +922,11 @@ impl RecoveryStore {
         }
         let active_path = self.active_meta_path();
         if active_path.exists()
-            && let Ok(bytes) = fs::read(&active_path)
+            && let Ok(bytes) = read_bounded(
+                &active_path,
+                MAX_RECOVERY_ACTIVE_META_BYTES,
+                "active recovery metadata",
+            )
             && let Ok(meta) = serde_json::from_slice::<ActiveRecoveryMeta>(&bytes)
             && meta.document_id == doc_id
         {
@@ -1360,11 +1371,14 @@ impl RecoveryStore {
         let mut first_corrupt_error = None;
         let active_path = self.active_meta_path();
         if active_path.exists() {
-            match fs::read(&active_path)
-                .map_err(StorageError::from)
-                .and_then(|bytes| {
-                    serde_json::from_slice::<ActiveRecoveryMeta>(&bytes).map_err(StorageError::from)
-                }) {
+            match read_bounded(
+                &active_path,
+                MAX_RECOVERY_ACTIVE_META_BYTES,
+                "active recovery metadata",
+            )
+            .and_then(|bytes| {
+                serde_json::from_slice::<ActiveRecoveryMeta>(&bytes).map_err(StorageError::from)
+            }) {
                 Ok(meta) => match self.load_bundle_for_doc(meta.document_id) {
                     Ok(Some(bundle)) => return Ok(Some(bundle)),
                     Ok(None) => {}

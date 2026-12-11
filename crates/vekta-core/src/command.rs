@@ -1427,6 +1427,24 @@ pub(crate) fn apply_transaction_atomic(
     // and the caller's document, history, and journal are untouched.
     next.validate()?;
 
+    // No-op semantics (1.5e): a transaction that leaves the document
+    // unchanged (same-value rename/fill, zero move, ...) must not advance
+    // the revision or enter history/journal. `next.revision` still equals
+    // the base here, so equality is exact. Callers detect the no-op via
+    // `summary.resulting_revision == summary.base_revision`.
+    if next == *doc {
+        let summary = TransactionSummary {
+            transaction_id: tx.transaction_id,
+            base_revision: tx.base_revision,
+            resulting_revision: tx.base_revision,
+            label: tx.label.clone(),
+            created_nodes: Vec::new(),
+            modified_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+        };
+        return Ok((next, Vec::new(), summary));
+    }
+
     next.revision = resulting_revision;
     let summary = TransactionSummary {
         transaction_id: tx.transaction_id,

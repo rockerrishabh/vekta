@@ -4514,6 +4514,88 @@ fn recovery_meter_charges_per_node_id_for_multi_node_commands() {
     );
 }
 
+// ---------------------------------------------------------- 1.5e no-op semantics + 1.5j mark_saved
+
+#[test]
+fn noop_transactions_do_not_advance_revision_history_or_redo() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc.clone(), false);
+    let dirty_before = session.is_dirty();
+
+    // Same-name rename: no-op.
+    let m = session
+        .apply_transaction(s02_rename(&session, rect_id, "before"))
+        .unwrap();
+    assert_eq!(m.summary.resulting_revision, m.summary.base_revision);
+    assert_eq!(session.revision(), 0);
+    assert_eq!(session.undo_depth(), 0);
+    assert_eq!(session.document(), &doc);
+    assert_eq!(session.is_dirty(), dirty_before);
+
+    // Same fill: no-op.
+    let mut t = Transaction::new(
+        session.revision(),
+        "same-fill",
+        vec![EditorCommand::SetFill {
+            node_ids: vec![rect_id],
+            fill: RgbaColor::DEFAULT_RECT_FILL,
+        }],
+    );
+    t.transaction_id = TransactionId::new();
+    let m = session.apply_transaction(t).unwrap();
+    assert_eq!(m.summary.resulting_revision, 0);
+    assert_eq!(session.undo_depth(), 0);
+
+    // Zero move: no-op.
+    let mut t = Transaction::new(
+        session.revision(),
+        "zero-move",
+        vec![EditorCommand::MoveNodes {
+            node_ids: vec![rect_id],
+            dx: 0.0,
+            dy: 0.0,
+        }],
+    );
+    t.transaction_id = TransactionId::new();
+    let m = session.apply_transaction(t).unwrap();
+    assert_eq!(m.summary.resulting_revision, 0);
+    assert_eq!(session.document(), &doc);
+
+    // Real edit still advances and becomes undoable; a subsequent no-op
+    // does not clear the redo stack produced by undoing it.
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    assert_eq!(session.revision(), 1);
+    session.undo().unwrap();
+    assert!(session.view_state().can_redo);
+    let m = session
+        .apply_transaction(s02_rename(&session, rect_id, "before"))
+        .unwrap();
+    assert_eq!(
+        m.summary.resulting_revision, m.summary.base_revision,
+        "rename to current name after undo is a no-op"
+    );
+    assert!(session.view_state().can_redo, "no-op must not clear redo");
+    session.redo().unwrap();
+    assert_eq!(session.revision(), 3);
+}
+
+#[test]
+fn mark_saved_with_stale_revision_does_not_mutate_title_or_checkpoint() {
+    let (doc, _page, _rect) = s02_doc_at_revision(7);
+    let mut session = EditorSession::from_document(doc, false);
+    let title_before = session.document().title.clone();
+
+    session.mark_saved_at_revision(999, Some("Stale Title".to_string()));
+    assert_eq!(session.document().title, title_before);
+    assert!(session.is_dirty());
+
+    session.mark_saved_at_revision(7, Some("New Title".to_string()));
+    assert_eq!(session.document().title, "New Title");
+    assert!(!session.is_dirty());
+}
+
 // ---------------------------------------------------------- 1.5b proportional resize through frames
 
 #[test]

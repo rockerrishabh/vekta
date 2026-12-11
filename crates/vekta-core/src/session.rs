@@ -644,10 +644,12 @@ impl EditorSession {
     /// Marks the current undo depth as saved only if the live document revision still matches
     /// `saved_revision` (preventing edits committed during an async save from appearing clean).
     pub fn mark_saved_at_revision(&mut self, saved_revision: u64, new_title: Option<String>) {
-        if let Some(title) = new_title {
-            self.document.title = title;
-        }
+        // Validate first: a stale saved_revision must not mutate the
+        // document (title included) on its way to marking unsaved.
         if self.document.revision == saved_revision {
+            if let Some(title) = new_title {
+                self.document.title = title;
+            }
             self.saved_undo_depth = Some(self.undo_stack.len());
         } else {
             self.saved_undo_depth = None;
@@ -693,6 +695,26 @@ impl EditorSession {
     /// recovery journal record.
     pub fn apply_transaction(&mut self, tx: Transaction) -> Result<CommittedMutation, CoreError> {
         let (next_doc, inverse, summary) = apply_transaction_atomic(&self.document, &tx)?;
+
+        // No-op transaction (1.5e): resulting == base means the document is
+        // unchanged. Push no history, clear no redo, emit no journal record
+        // (the returned record is a placeholder with base == resulting that
+        // the WASM finalize path refuses to enqueue). Session state,
+        // selection, and dirty markers are all preserved exactly.
+        if summary.resulting_revision == summary.base_revision {
+            let recovery_record = RecoveryRecord {
+                document_id: self.document.id,
+                transaction_id: summary.transaction_id,
+                base_revision: summary.base_revision,
+                resulting_revision: summary.resulting_revision,
+                action: RecoveryRecordKind::ApplyTransaction { transaction: tx },
+            };
+            return Ok(CommittedMutation {
+                summary,
+                recovery_record,
+                view: self.view_state(),
+            });
+        }
 
         if let Some(saved_depth) = self.saved_undo_depth
             && self.undo_stack.len() < saved_depth
@@ -811,6 +833,25 @@ impl EditorSession {
         let mut forward = entry.forward.clone();
         forward.base_revision = self.document.revision;
         let (next_doc, inverse, mut summary) = apply_transaction_atomic(&self.document, &forward)?;
+
+        // No-op redo (forward already reflected in the document): consume
+        // the redo entry, push no undo entry, emit no journal record.
+        if summary.resulting_revision == summary.base_revision {
+            let popped = self.redo_stack.pop();
+            debug_assert!(popped.is_some());
+            let recovery_record = RecoveryRecord {
+                document_id: self.document.id,
+                transaction_id: summary.transaction_id,
+                base_revision: summary.base_revision,
+                resulting_revision: summary.resulting_revision,
+                action: RecoveryRecordKind::Redo,
+            };
+            return Ok(CommittedMutation {
+                summary,
+                recovery_record,
+                view: self.view_state(),
+            });
+        }
 
         let tx_id = TransactionId::new();
         summary.transaction_id = tx_id;
