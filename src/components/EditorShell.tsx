@@ -845,30 +845,40 @@ export function EditorShell() {
   const handleTransactionCommitted = useCallback(
     (operationError?: string) => {
       const eng = engineRef.current;
-      const outcomeJson = eng?.take_mutation_outcome_json();
-      const outcome = outcomeJson
-        ? (JSON.parse(outcomeJson) as {
+      // Drain every queued outcome in commit order (3.2): the engine queue
+      // is bounded and ordered; a single take could strand earlier ones.
+      const outcomes: Array<{ view: { revision: number }; render_error: string | null }> = [];
+      let outcomeJson = eng?.take_mutation_outcome_json();
+      while (outcomeJson) {
+        outcomes.push(
+          JSON.parse(outcomeJson) as {
             view: { revision: number };
             render_error: string | null;
-          })
-        : null;
-      if (!outcome) {
+          },
+        );
+        outcomeJson = eng?.take_mutation_outcome_json();
+      }
+      if (outcomes.length === 0) {
         if (operationError?.includes("GPU_RECOVERY_REQUIRED:")) {
           setGpuRecoverySignal((signal) => signal + 1);
         }
         if (operationError) setStatusError(operationError);
         return false;
       }
+      const outcome = outcomes[outcomes.length - 1];
 
       const nextView = refreshViewState();
       lastCommittedAtMsRef.current = Date.now();
-      if (nextView && nextView.revision !== lastRevisionTrackedRef.current) {
-        lastRevisionTrackedRef.current = nextView.revision;
-        txSinceCheckpointRef.current += 1;
+      for (const drained of outcomes) {
+        if (nextView && drained.view.revision !== lastRevisionTrackedRef.current) {
+          lastRevisionTrackedRef.current = drained.view.revision;
+          txSinceCheckpointRef.current += 1;
+        }
       }
       scheduleAutosaveIfEligible();
       void flushRecoveryQueue();
-      const renderError = outcome.render_error ?? operationError;
+      const renderError =
+        [...outcomes].reverse().find((o) => o.render_error)?.render_error ?? operationError;
       if (renderError?.includes("GPU_RECOVERY_REQUIRED:")) {
         setGpuRecoverySignal((signal) => signal + 1);
       }

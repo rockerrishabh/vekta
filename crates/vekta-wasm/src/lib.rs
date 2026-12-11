@@ -282,6 +282,12 @@ struct RecoveryBundleInput {
 
 /// Interactive Rust/WASM editor engine embedded in the Tauri webview.
 /// All pointer hover, drag, hit-testing, and rendering happen directly here without desktop IPC.
+/// Bounds for undrained mutation outcomes and unacked journal records
+/// (3.2). The host drains/acks after every commit in normal flow, so
+/// these only bind pathological accumulation.
+const MAX_PENDING_JOURNAL_RECORDS: usize = 4096;
+const MAX_PENDING_MUTATION_OUTCOMES: usize = 1024;
+
 #[wasm_bindgen]
 pub struct VektaWasmEngine {
     session: EditorSession,
@@ -296,7 +302,7 @@ pub struct VektaWasmEngine {
     backend: RenderBackend,
     cpu_renderer: CpuRenderer,
     pending_journal: VecDeque<RecoveryRecord>,
-    last_mutation_outcome: Option<MutationOutcome>,
+    pending_mutation_outcomes: VecDeque<MutationOutcome>,
     internal_clipboard: Option<VektaClipboardPayload>,
     last_paste_signature: Option<(String, NodeId, usize)>,
 }
@@ -313,8 +319,8 @@ impl std::fmt::Debug for VektaWasmEngine {
             .field("revision", &self.session.revision())
             .field("pending_journal", &self.pending_journal.len())
             .field(
-                "has_last_mutation_outcome",
-                &self.last_mutation_outcome.is_some(),
+                "pending_mutation_outcomes",
+                &self.pending_mutation_outcomes.len(),
             )
             .finish()
     }
@@ -342,7 +348,7 @@ impl VektaWasmEngine {
             backend: RenderBackend::None,
             cpu_renderer: CpuRenderer::new(1, 1),
             pending_journal: VecDeque::new(),
-            last_mutation_outcome: None,
+            pending_mutation_outcomes: VecDeque::new(),
             internal_clipboard: None,
             last_paste_signature: None,
         }
@@ -2043,10 +2049,13 @@ impl VektaWasmEngine {
             .session
             .apply_transaction(tx)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        // Finalize (journal + outcome) BEFORE the fallible navigation:
+        // a switch failure must never strand a committed mutation
+        // without its recovery record (3.2).
+        self.finalize_committed_mutation(res);
         self.session
             .switch_page(page_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.finalize_committed_mutation(res);
         Ok(page_id.to_string())
     }
 
@@ -2224,13 +2233,15 @@ impl VektaWasmEngine {
     }
 
     pub fn take_mutation_outcome_json(&mut self) -> Result<Option<String>, JsValue> {
-        self.last_mutation_outcome
-            .take()
-            .map(|outcome| {
-                serde_json::to_string(&outcome)
-                    .map_err(|error| JsValue::from_str(&error.to_string()))
-            })
-            .transpose()
+        // Serialize by reference first; pop only on success so a
+        // serialization failure can never silently consume an outcome.
+        let Some(front) = self.pending_mutation_outcomes.front() else {
+            return Ok(None);
+        };
+        let json =
+            serde_json::to_string(front).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        self.pending_mutation_outcomes.pop_front();
+        Ok(Some(json))
     }
 
     pub fn export_document_json(&self) -> Result<String, JsValue> {
@@ -2272,7 +2283,7 @@ impl VektaWasmEngine {
         self.gesture = GestureState::Idle;
         self.inspector_preview = None;
         self.pending_journal.clear();
-        self.last_mutation_outcome = None;
+        self.pending_mutation_outcomes.clear();
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
         self.render()
@@ -2416,9 +2427,29 @@ impl VektaWasmEngine {
             view,
         } = mutation;
         self.pending_journal.push_back(recovery_record.clone());
+        // Bounded queues (S17/3.2): the journal queue is acked promptly by
+        // the native host; overflowing it with warnings beats unbounded
+        // growth. The outcome queue dropping its oldest entry loses only
+        // a diagnostic (its journal record stays queued above).
+        let mut queue_warning: Option<String> = None;
+        if self.pending_journal.len() > MAX_PENDING_JOURNAL_RECORDS {
+            self.pending_journal.pop_front();
+            queue_warning = Some(
+                "recovery journal queue full; oldest unacked record discarded \
+                 (native ack/flush is failing or browser mode has no durable sink)"
+                    .to_string(),
+            );
+        }
+        if self.pending_mutation_outcomes.len() >= MAX_PENDING_MUTATION_OUTCOMES {
+            self.pending_mutation_outcomes.pop_front();
+        }
         self.sync_page_camera();
-        let render_error = render(self).err();
-        self.last_mutation_outcome = Some(MutationOutcome {
+        let render_error = match (render(self).err(), queue_warning) {
+            (Some(render_err), Some(warning)) => Some(format!("{render_err}; {warning}")),
+            (Some(render_err), None) => Some(render_err),
+            (None, warning) => warning,
+        };
+        self.pending_mutation_outcomes.push_back(MutationOutcome {
             summary,
             view,
             recovery_record,
@@ -2443,7 +2474,7 @@ impl VektaWasmEngine {
         self.gesture = GestureState::Idle;
         self.inspector_preview = None;
         self.pending_journal.clear();
-        self.last_mutation_outcome = None;
+        self.pending_mutation_outcomes.clear();
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
         Ok(())
@@ -2468,7 +2499,7 @@ impl VektaWasmEngine {
         self.gesture = GestureState::Idle;
         self.inspector_preview = None;
         self.pending_journal.clear();
-        self.last_mutation_outcome = None;
+        self.pending_mutation_outcomes.clear();
         self.last_paste_signature = None;
         self.reset_cameras_for_session();
         Ok(())
@@ -2956,6 +2987,98 @@ mod validation_tests {
         assert_eq!(engine.session.revision(), 2);
         assert_eq!(engine.session.undo_depth(), 0);
         assert_eq!(engine.pending_journal_count(), 2);
+    }
+
+    #[test]
+    fn consecutive_undrained_outcomes_are_queued_in_order() {
+        let mut engine = VektaWasmEngine::new();
+        let page_id = engine.session.active_page();
+        let rect_id = NodeId::new();
+        for (label, commands) in [
+            (
+                "create",
+                vec![EditorCommand::CreateRectangle {
+                    id: rect_id,
+                    page_id,
+                    name: None,
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                }],
+            ),
+            (
+                "rename",
+                vec![EditorCommand::RenameNode {
+                    node_id: rect_id,
+                    name: "second".to_string(),
+                }],
+            ),
+        ] {
+            let mutation = engine
+                .session
+                .apply_transaction(Transaction::new(engine.session.revision(), label, commands))
+                .unwrap();
+            engine.finalize_committed_mutation_with(mutation, |_| Ok(()));
+        }
+        assert_eq!(engine.pending_journal_count(), 2);
+
+        let first: serde_json::Value =
+            serde_json::from_str(&engine.take_mutation_outcome_json().unwrap().unwrap()).unwrap();
+        assert_eq!(first["view"]["revision"], 1);
+        let second: serde_json::Value =
+            serde_json::from_str(&engine.take_mutation_outcome_json().unwrap().unwrap()).unwrap();
+        assert_eq!(second["view"]["revision"], 2);
+        assert!(engine.take_mutation_outcome_json().unwrap().is_none());
+        // Journal records survive outcome draining until acked.
+        assert_eq!(engine.pending_journal_count(), 2);
+    }
+
+    #[test]
+    fn journal_queue_overflow_is_bounded_and_warns() {
+        let mut engine = VektaWasmEngine::new();
+        let page_id = engine.session.active_page();
+        let rect_id = NodeId::new();
+        let base = engine
+            .session
+            .apply_transaction(Transaction::new(
+                engine.session.revision(),
+                "create",
+                vec![EditorCommand::CreateRectangle {
+                    id: rect_id,
+                    page_id,
+                    name: None,
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                }],
+            ))
+            .unwrap();
+
+        for i in 0..(MAX_PENDING_JOURNAL_RECORDS + 8) {
+            let mut mutation = base.clone();
+            mutation.recovery_record.resulting_revision = 100 + i as u64;
+            mutation.summary.resulting_revision = 100 + i as u64;
+            engine.finalize_committed_mutation_with(mutation, |_| Ok(()));
+        }
+        assert_eq!(engine.pending_journal_count(), MAX_PENDING_JOURNAL_RECORDS);
+        assert_eq!(
+            engine.pending_mutation_outcomes.len(),
+            MAX_PENDING_MUTATION_OUTCOMES
+        );
+
+        let mut last_error = None;
+        while let Some(json) = engine.take_mutation_outcome_json().unwrap() {
+            let outcome: serde_json::Value = serde_json::from_str(&json).unwrap();
+            if let Some(render_error) = outcome["render_error"].as_str() {
+                assert!(render_error.contains("queue full"), "got {render_error}");
+                last_error = Some(render_error.to_string());
+            }
+        }
+        assert!(last_error.is_some(), "overflow must be visibly warned");
     }
 
     #[test]
