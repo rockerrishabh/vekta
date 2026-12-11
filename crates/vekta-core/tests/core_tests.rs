@@ -4295,3 +4295,116 @@ fn duplicate_heavy_records_charge_against_budget() {
         "100 duplicate records charge 200 units before dedup, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------- PR4C degraded eligibility
+
+#[test]
+fn degraded_eligibility_distinguishes_scene_history_and_budget() {
+    use vekta_core::{DegradedEligibility, DegradedRecoveryReason};
+
+    // Intact history -> FullRecoveryIntact.
+    let (doc, _page, rect_id) = s02_doc_at_revision(0);
+    let mut session = EditorSession::from_document(doc, false);
+    session
+        .apply_transaction(s02_rename(&session, rect_id, "after"))
+        .unwrap();
+    let intact = session.to_recovery_snapshot(None, None);
+    assert_eq!(
+        intact.degraded_eligibility().unwrap(),
+        DegradedEligibility::FullRecoveryIntact
+    );
+    assert!(intact.validate_scene().is_ok());
+
+    // Scene invalid (rect removed but page still references it) -> Err,
+    // never a degraded outcome.
+    let mut bad_scene = intact.clone();
+    bad_scene.document.nodes.remove(&rect_id);
+    assert!(bad_scene.validate_scene().is_err());
+    assert!(bad_scene.degraded_eligibility().is_err());
+
+    // Malformed history (forward replays a too-deep insert) -> HistoryInvalid.
+    let (root, _deepest, nodes) = pr3a_chain(300);
+    let mut bad_history = intact.clone();
+    bad_history.undo_stack[0].forward = {
+        let mut t = Transaction::new(
+            0,
+            "bad-insert",
+            vec![EditorCommand::InsertSubtree {
+                parent_id: bad_history.document.pages[0],
+                index: None,
+                root_id: root,
+                nodes,
+            }],
+        );
+        t.transaction_id = TransactionId::new();
+        t
+    };
+    assert_eq!(
+        bad_history.degraded_eligibility().unwrap(),
+        DegradedEligibility::Degraded(DegradedRecoveryReason::HistoryInvalid)
+    );
+
+    // Over-budget history (crafted cloned entries on a 2000-node doc) ->
+    // BudgetExhausted, scene itself valid.
+    let (mut big_doc, _ids) = pr3a_flat_doc(1_999);
+    big_doc.revision = 3_000;
+    let big_page = big_doc.pages[0];
+    let entry = intact.undo_stack[0].clone();
+    let mut over_budget = intact.clone();
+    over_budget.document_id = big_doc.id;
+    over_budget.document = big_doc;
+    over_budget.active_page = Some(big_page);
+    over_budget.undo_stack = (0..3_000)
+        .map(|_| {
+            let mut e = entry.clone();
+            e.forward.transaction_id = TransactionId::new();
+            e
+        })
+        .collect();
+    over_budget.saved_undo_depth = None;
+    assert!(over_budget.validate_scene().is_ok());
+    assert_eq!(
+        over_budget.degraded_eligibility().unwrap(),
+        DegradedEligibility::Degraded(DegradedRecoveryReason::BudgetExhausted)
+    );
+}
+
+#[test]
+fn degraded_snapshot_transform_resets_identity_revision_and_history() {
+    let (doc, _page, rect_id) = s02_doc_at_revision(u64::MAX);
+    let session = EditorSession::from_document(doc.clone(), true);
+    let mut snapshot = session.to_recovery_snapshot(Some("C:/old/path.vekta".to_string()), None);
+
+    let new_id = vekta_core::DocumentId::new();
+    let degraded = snapshot.degraded_snapshot(new_id);
+    assert_eq!(degraded.document_id, new_id);
+    assert_eq!(degraded.document.id, new_id);
+    assert_eq!(
+        degraded.document.revision, 0,
+        "fresh identity restarts at 0"
+    );
+    assert!(
+        degraded.file_path.is_none(),
+        "no inherited save destination"
+    );
+    assert!(degraded.undo_stack.is_empty() && degraded.redo_stack.is_empty());
+    assert_eq!(degraded.saved_undo_depth, None, "dirty until explicit save");
+    assert_eq!(
+        degraded.document.nodes, doc.nodes,
+        "node identities preserved"
+    );
+    assert_eq!(degraded.document.pages, doc.pages);
+    degraded
+        .validate()
+        .expect("degraded snapshot must fully validate");
+
+    // Editable again under the fresh identity despite original exhaustion.
+    snapshot.file_path = Some("C:/old/path.vekta".to_string());
+    let _ = snapshot;
+    let mut restored = EditorSession::from_recovery(degraded, &[]).unwrap();
+    assert!(restored.is_dirty());
+    let m = restored
+        .apply_transaction(s02_rename(&restored, rect_id, "editable-again"))
+        .expect("fresh identity must accept new revisions");
+    assert_eq!(m.summary.resulting_revision, 1);
+}

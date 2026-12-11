@@ -596,7 +596,7 @@ fn corrupt_recovery_directory_is_quarantined_without_blocking_healthy_recovery()
 }
 
 #[test]
-fn invalid_recovery_history_is_reported_and_preserved_for_inspection() {
+fn invalid_recovery_history_yields_degraded_bundle_and_preserves_original() {
     let dir = TempDir::new().unwrap();
     let rec_root = dir.path().join("recovery");
     let store = RecoveryStore::new(rec_root.clone()).unwrap();
@@ -634,23 +634,28 @@ fn invalid_recovery_history_is_reported_and_preserved_for_inspection() {
     )
     .unwrap();
 
-    let error = store
+    // PR 4C: a scene-valid snapshot with corrupt history surfaces as a
+    // degraded (snapshot-only) bundle, never silently as "no recovery",
+    // and the original evidence stays byte-identical in place.
+    let bundle = store
         .check_pending_recovery()
-        .expect_err("invalid history must be surfaced instead of treated as no recovery");
-    assert!(matches!(error, StorageError::Core(_)));
-    assert!(!error.to_string().is_empty());
-
-    let preserved_snapshot = fs::read_dir(&rec_root)
         .unwrap()
-        .flatten()
-        .find_map(|entry| {
-            let name = entry.file_name();
-            name.to_str()
-                .filter(|name| name.starts_with(&format!("corrupt-{}-", session.document().id)))
-                .map(|_| entry.path().join("snapshot.json"))
-        })
-        .expect("invalid recovery directory should be quarantined");
-    assert_eq!(fs::read(preserved_snapshot).unwrap(), invalid_bytes);
+        .expect("degraded bundle expected for invalid history");
+    let info = bundle.degraded.expect("degraded info");
+    assert_eq!(
+        info.reason,
+        vekta_core::DegradedRecoveryReason::HistoryInvalid
+    );
+    assert_eq!(info.original_document_id, session.document().id);
+    assert_ne!(bundle.document_id, session.document().id);
+    assert_eq!(bundle.snapshot.document.nodes, session.document().nodes);
+    assert_eq!(bundle.snapshot.document.pages, session.document().pages);
+    assert!(bundle.snapshot.undo_stack.is_empty());
+
+    let original_snapshot = rec_root
+        .join(session.document().id.to_string())
+        .join("snapshot.json");
+    assert_eq!(fs::read(original_snapshot).unwrap(), invalid_bytes);
 }
 
 #[test]
@@ -1433,7 +1438,7 @@ fn discard_drops_unsaved_edits_since_last_vekta_write_while_forced_exit_restores
 }
 
 #[test]
-fn over_budget_recovery_rejection_preserves_planted_evidence_in_place() {
+fn over_budget_recovery_yields_degraded_bundle_and_preserves_evidence() {
     // Plant a snapshot whose history reservation exceeds the default
     // recovery work budget (2000-node doc, 3000 cloned rename entries).
     // Files are planted directly because write_snapshot validates on
@@ -1526,16 +1531,19 @@ fn over_budget_recovery_rejection_preserves_planted_evidence_in_place() {
     fs::write(doc_dir.join("snapshot.json"), &planted_snapshot).unwrap();
     fs::write(doc_dir.join("journal.jsonl"), &planted_journal).unwrap();
 
-    let err = store.check_pending_recovery().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            StorageError::Core(CoreError::RecoveryBudgetExhausted { .. })
-        ),
-        "expected typed budget exhaustion, got {err:?}"
+    // PR 4C: over-budget history now surfaces as a degraded
+    // (snapshot-only) bundle instead of a hard error, and the original
+    // evidence stays byte-identical in place (not quarantined away).
+    let bundle = store
+        .check_pending_recovery()
+        .unwrap()
+        .expect("degraded bundle expected");
+    let info = bundle.degraded.expect("degraded info");
+    assert_eq!(
+        info.reason,
+        vekta_core::DegradedRecoveryReason::BudgetExhausted
     );
-    // Budget exhaustion is not corruption: evidence stays in place,
-    // byte-identical, and is not quarantined away.
+    assert_eq!(info.original_snapshot_sha256, sha256_hex(&planted_snapshot));
     assert_eq!(
         fs::read(doc_dir.join("snapshot.json")).unwrap(),
         planted_snapshot
@@ -1833,4 +1841,253 @@ fn s14_retired_document_assets_load_legitimately_empty() {
         loaded.is_empty(),
         "retired generations have no expected assets"
     );
+}
+
+// ---------------------------------------------------------- PR4C degraded preparation
+
+/// (original_id, planted_snapshot_bytes, assets, first_rect_id)
+type S14PlantedOverBudget = (
+    vekta_core::DocumentId,
+    Vec<u8>,
+    BTreeMap<String, (String, Vec<u8>)>,
+    NodeId,
+);
+
+fn s14_plant_over_budget(store: &RecoveryStore, root: &std::path::Path) -> S14PlantedOverBudget {
+    let mut doc = vekta_core::Document::new_default("planted-over-budget");
+    let page_id = doc.pages[0];
+    let mut first_rect = None;
+    for _ in 0..1_999 {
+        let id = NodeId::new();
+        if first_rect.is_none() {
+            first_rect = Some(id);
+        }
+        doc.nodes.insert(
+            id,
+            Node::Rect(vekta_core::RectNode {
+                id,
+                name: "r".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                rotation_deg: 0.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+                visible: true,
+                locked: false,
+            }),
+        );
+        if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+            page.children.push(id);
+        }
+    }
+    doc.revision = 3_000;
+
+    let mut temp = EditorSession::new_untitled();
+    let temp_page = temp.active_page();
+    let temp_rect = NodeId::new();
+    temp.apply_transaction(Transaction::new(
+        temp.revision(),
+        "create",
+        vec![EditorCommand::CreateRectangle {
+            id: temp_rect,
+            page_id: temp_page,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            fill: RgbaColor::DEFAULT_RECT_FILL,
+        }],
+    ))
+    .unwrap();
+    let mut rename = Transaction::new(
+        temp.revision(),
+        "rename",
+        vec![EditorCommand::RenameNode {
+            node_id: temp_rect,
+            name: "after".to_string(),
+        }],
+    );
+    rename.transaction_id = vekta_core::TransactionId::new();
+    temp.apply_transaction(rename).unwrap();
+    let entry = temp
+        .to_recovery_snapshot(None, None)
+        .undo_stack
+        .into_iter()
+        .last()
+        .unwrap();
+
+    let mut snapshot = temp.to_recovery_snapshot(None, None);
+    snapshot.document_id = doc.id;
+    snapshot.document = doc;
+    snapshot.undo_stack = (0..3_000)
+        .map(|_| {
+            let mut e = entry.clone();
+            e.forward.transaction_id = vekta_core::TransactionId::new();
+            e
+        })
+        .collect();
+    snapshot.redo_stack = Vec::new();
+    snapshot.saved_undo_depth = None;
+    snapshot.active_page = Some(page_id);
+
+    let assets = s14_assets();
+    store
+        .activate_session(snapshot.document_id, "planted-gen", None, false)
+        .unwrap();
+    store.stage_assets(snapshot.document_id, &assets).unwrap();
+    let doc_dir = root.join(snapshot.document_id.to_string());
+    fs::create_dir_all(&doc_dir).unwrap();
+    let planted = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(doc_dir.join("snapshot.json"), &planted).unwrap();
+    fs::write(doc_dir.join("journal.jsonl"), b"").unwrap();
+    (snapshot.document_id, planted, assets, first_rect.unwrap())
+}
+
+#[test]
+fn degraded_prep_from_over_budget_snapshot_preserves_original_and_transfers_assets() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let (original_id, planted_bytes, assets, _first) = s14_plant_over_budget(&store, &root);
+
+    let bundle = store
+        .check_pending_recovery()
+        .unwrap()
+        .expect("degraded bundle expected");
+    let info = bundle.degraded.expect("degraded info");
+    assert_eq!(
+        info.reason,
+        vekta_core::DegradedRecoveryReason::BudgetExhausted
+    );
+    assert_eq!(info.original_document_id, original_id);
+    assert_eq!(info.original_revision, 3_000);
+    assert_eq!(info.original_snapshot_sha256, sha256_hex(&planted_bytes));
+
+    // Fresh identity: new id, revision 0, empty history, no destination.
+    assert_ne!(bundle.document_id, original_id);
+    assert_eq!(bundle.snapshot.document.id, bundle.document_id);
+    assert_eq!(bundle.snapshot.document.revision, 0);
+    assert!(bundle.snapshot.undo_stack.is_empty());
+    assert!(bundle.snapshot.file_path.is_none());
+    bundle
+        .snapshot
+        .validate()
+        .expect("degraded snapshot validates");
+
+    // Assets transferred and verifiable under the new identity.
+    assert_eq!(
+        store.load_staged_assets(bundle.document_id).unwrap(),
+        assets
+    );
+
+    // Original evidence byte-identical.
+    let original_dir = root.join(original_id.to_string());
+    assert_eq!(
+        fs::read(original_dir.join("snapshot.json")).unwrap(),
+        planted_bytes
+    );
+    assert_eq!(fs::read(original_dir.join("journal.jsonl")).unwrap(), b"");
+}
+
+#[test]
+fn degraded_prep_repeated_checks_clean_up_orphan_preps() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let (_original_id, _planted, _assets, _first) = s14_plant_over_budget(&store, &root);
+
+    let first = store.check_pending_recovery().unwrap().unwrap();
+    let first_new_id = first.document_id;
+    assert!(root.join(first_new_id.to_string()).exists());
+
+    // Declining (no activation) then checking again re-prepares and
+    // cleans the previous orphan prep directory.
+    let second = store.check_pending_recovery().unwrap().unwrap();
+    assert_ne!(second.document_id, first_new_id);
+    assert!(
+        !root.join(first_new_id.to_string()).exists(),
+        "previous orphan prep must be cleaned"
+    );
+    assert!(second.degraded.is_some());
+}
+
+#[test]
+fn scene_invalid_snapshot_is_not_degraded_eligible_and_is_quarantined() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let (original_id, planted, _assets, first_rect) = s14_plant_over_budget(&store, &root);
+
+    // Break scene validity: remove a node the page still references.
+    let mut value: serde_json::Value = serde_json::from_slice(&planted).unwrap();
+    value["document"]["nodes"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&first_rect.to_string());
+    let broken = serde_json::to_vec(&value).unwrap();
+    let doc_dir = root.join(original_id.to_string());
+    fs::write(doc_dir.join("snapshot.json"), &broken).unwrap();
+
+    let err = store.check_pending_recovery().unwrap_err();
+    assert!(
+        matches!(err, StorageError::Core(_)),
+        "scene-invalid must surface as an error, got {err:?}"
+    );
+    // Quarantined (relocated), not deleted: evidence preserved.
+    let quarantined: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("corrupt-"))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1, "expected one quarantined entry");
+    assert_eq!(
+        fs::read(quarantined[0].join("snapshot.json")).unwrap(),
+        broken
+    );
+}
+
+#[test]
+fn degraded_retirement_requires_durability_and_matching_evidence() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let (original_id, _planted, _assets, _first) = s14_plant_over_budget(&store, &root);
+    let bundle = store.check_pending_recovery().unwrap().unwrap();
+    let info = bundle.degraded.expect("degraded bundle");
+    let new_id = bundle.document_id;
+    let original_dir = root.join(original_id.to_string());
+
+    // Wrong hash: refuse, evidence intact.
+    let wrong = store.retire_original_evidence(original_id, &"0".repeat(64), new_id);
+    assert!(wrong.is_err());
+    assert!(original_dir.exists());
+
+    // Correct hash but recovered identity has no durable checkpoint.
+    let phantom = vekta_core::DocumentId::new();
+    let no_durability =
+        store.retire_original_evidence(original_id, &info.original_snapshot_sha256, phantom);
+    assert!(no_durability.is_err());
+    assert!(original_dir.exists());
+
+    // Same-id retirement is meaningless and refused.
+    let same =
+        store.retire_original_evidence(original_id, &info.original_snapshot_sha256, original_id);
+    assert!(same.is_err());
+
+    // Correct hash + durable new checkpoint: retirement succeeds and
+    // the recovered state remains loadable afterwards.
+    store
+        .retire_original_evidence(original_id, &info.original_snapshot_sha256, new_id)
+        .unwrap();
+    assert!(!original_dir.exists());
+    assert!(store.load_staged_assets(new_id).is_ok());
+    assert!(root.join(new_id.to_string()).exists());
 }

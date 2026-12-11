@@ -15,6 +15,27 @@ use crate::format::{
 };
 use crate::model::{Document, DocumentId, Guide, Node, NodeId, PageNode, RgbaColor, TransactionId};
 
+/// Why a scene-valid snapshot cannot be fully recovered (PR 4C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradedRecoveryReason {
+    /// History/journal reconstruction exceeds the deterministic work budget.
+    BudgetExhausted,
+    /// Undo/redo history fails reconstruction (mismatch or invalid entries).
+    HistoryInvalid,
+    /// Snapshot history is intact but journal replay cannot complete.
+    JournalInvalid,
+}
+
+/// Outcome of checking whether a snapshot qualifies for degraded
+/// (snapshot-only) recovery. Scene invalidity is an `Err`, never an
+/// eligibility outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DegradedEligibility {
+    FullRecoveryIntact,
+    Degraded(DegradedRecoveryReason),
+}
+
 impl RecoverySnapshot {
     /// Validates snapshot metadata and proves its undo/redo entries apply to their historical states.
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -26,6 +47,22 @@ impl RecoverySnapshot {
     /// when called from `EditorSession::from_recovery`, so one recovery
     /// operation has one cumulative deterministic budget).
     pub fn validate_with_meter(&self, meter: &mut RecoveryWorkMeter) -> Result<(), CoreError> {
+        let snapshot_units = self.validate_scene_with_meter(meter)?;
+        self.validate_history_with_meter(meter, snapshot_units)
+    }
+
+    /// Scene-only validation: identity consistency and the document's own
+    /// invariants, with no history reconstruction. Returns the snapshot's
+    /// work units for history-phase reservation math.
+    pub fn validate_scene(&self) -> Result<(), CoreError> {
+        let mut meter = RecoveryWorkMeter::new();
+        self.validate_scene_with_meter(&mut meter).map(|_| ())
+    }
+
+    pub fn validate_scene_with_meter(
+        &self,
+        meter: &mut RecoveryWorkMeter,
+    ) -> Result<u64, CoreError> {
         if self.document_id != self.document.id {
             return Err(CoreError::RecoveryError(
                 "recovery snapshot document_id does not match its document".to_string(),
@@ -50,7 +87,54 @@ impl RecoverySnapshot {
                 "recovery snapshot file_path must not be empty".to_string(),
             ));
         }
+        Ok(snapshot_units)
+    }
 
+    /// Classifies degraded-recovery eligibility (PR 4C): scene validity is
+    /// required; history reconstruction failure (budget or corruption)
+    /// yields `Degraded` with the failure class preserved.
+    pub fn degraded_eligibility(&self) -> Result<DegradedEligibility, CoreError> {
+        let mut scene_meter = RecoveryWorkMeter::new();
+        let units = self.validate_scene_with_meter(&mut scene_meter)?;
+        let mut meter = RecoveryWorkMeter::new();
+        match self.validate_history_with_meter(&mut meter, units) {
+            Ok(()) => Ok(DegradedEligibility::FullRecoveryIntact),
+            Err(CoreError::RecoveryBudgetExhausted { .. }) => Ok(DegradedEligibility::Degraded(
+                DegradedRecoveryReason::BudgetExhausted,
+            )),
+            Err(_) => Ok(DegradedEligibility::Degraded(
+                DegradedRecoveryReason::HistoryInvalid,
+            )),
+        }
+    }
+
+    /// Builds the fresh-identity snapshot for degraded recovery: new
+    /// document id, revision sequence restarted at 0 (monotonic within
+    /// the new identity regardless of the original chain, including an
+    /// exhausted original), empty history, no save destination, and no
+    /// saved checkpoint (dirty until an explicit save).
+    #[must_use]
+    pub fn degraded_snapshot(&self, new_id: DocumentId) -> RecoverySnapshot {
+        let mut document = self.document.clone();
+        document.id = new_id;
+        document.revision = 0;
+        RecoverySnapshot {
+            document_id: new_id,
+            file_path: None,
+            created_at_unix_ms: self.created_at_unix_ms,
+            active_page: self.active_page,
+            document,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            saved_undo_depth: None,
+        }
+    }
+
+    fn validate_history_with_meter(
+        &self,
+        meter: &mut RecoveryWorkMeter,
+        snapshot_units: u64,
+    ) -> Result<(), CoreError> {
         let total_entries = self.undo_stack.len().saturating_add(self.redo_stack.len());
         if total_entries > MAX_RECOVERY_HISTORY_ENTRIES {
             return Err(CoreError::RecoveryError(format!(

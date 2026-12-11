@@ -84,6 +84,19 @@ pub struct PendingRecoveryBundle {
     pub file_path: Option<String>,
     pub snapshot: RecoverySnapshot,
     pub journal_text: String,
+    /// Present iff this bundle is a degraded (snapshot-only) recovery
+    /// prepared under a fresh document identity (PR 4C).
+    pub degraded: Option<DegradedRecoveryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DegradedRecoveryInfo {
+    pub reason: vekta_core::DegradedRecoveryReason,
+    pub original_document_id: DocumentId,
+    pub original_revision: u64,
+    /// SHA-256 of the original snapshot file bytes at preparation time;
+    /// re-verified immediately before any retirement of the original.
+    pub original_snapshot_sha256: String,
 }
 
 #[must_use]
@@ -1038,6 +1051,14 @@ impl RecoveryStore {
                 "recovery snapshot document_id does not match its directory".to_string(),
             )));
         }
+        // PR 4C: scene validity is the degraded-eligibility floor. An
+        // invalid scene is never eligible and keeps the existing corrupt
+        // handling (upstream quarantine) unchanged.
+        snapshot.validate_scene().map_err(StorageError::Core)?;
+        let eligibility = snapshot
+            .degraded_eligibility()
+            .map_err(StorageError::Core)?;
+
         let journal_path = self.journal_path(doc_id);
         let parsed = if journal_path.exists() {
             let journal_bytes = read_bounded(
@@ -1045,11 +1066,37 @@ impl RecoveryStore {
                 MAX_RECOVERY_JOURNAL_BYTES,
                 "recovery journal",
             )?;
-            parse_recovery_journal_bytes_checked(&journal_bytes)?.records
+            match parse_recovery_journal_bytes_checked(&journal_bytes) {
+                Ok(parsed) => parsed.records,
+                Err(parse_err) => {
+                    let reason = if matches!(parse_err, CoreError::RecoveryBudgetExhausted { .. }) {
+                        vekta_core::DegradedRecoveryReason::BudgetExhausted
+                    } else {
+                        vekta_core::DegradedRecoveryReason::JournalInvalid
+                    };
+                    return self.prepare_degraded_bundle(&snapshot, reason, &snapshot_bytes);
+                }
+            }
         } else {
             Vec::new()
         };
-        EditorSession::from_recovery(snapshot.clone(), &parsed).map_err(StorageError::Core)?;
+
+        match EditorSession::from_recovery(snapshot.clone(), &parsed) {
+            Ok(_) => {}
+            Err(full_err) => {
+                let reason = match eligibility {
+                    vekta_core::DegradedEligibility::Degraded(reason) => reason,
+                    vekta_core::DegradedEligibility::FullRecoveryIntact => {
+                        if matches!(full_err, CoreError::RecoveryBudgetExhausted { .. }) {
+                            vekta_core::DegradedRecoveryReason::BudgetExhausted
+                        } else {
+                            vekta_core::DegradedRecoveryReason::JournalInvalid
+                        }
+                    }
+                };
+                return self.prepare_degraded_bundle(&snapshot, reason, &snapshot_bytes);
+            }
+        }
 
         let mut clean_journal_text = String::new();
         for rec in &parsed {
@@ -1071,7 +1118,151 @@ impl RecoveryStore {
             file_path: snapshot.file_path.clone(),
             snapshot,
             journal_text: clean_journal_text,
+            degraded: None,
         }))
+    }
+
+    /// Prepares a degraded (snapshot-only) recovery bundle under a fresh
+    /// document identity (PR 4C design §3): verifies and transfers the
+    /// required assets first, then writes the rewritten snapshot under
+    /// the new id. The original snapshot/journal/assets are never
+    /// modified. Activation is deliberately left to the frontend's
+    /// consent path, so a declined prompt leaves only an inert,
+    /// scan-invisible orphan directory (cleaned on the next prep).
+    fn prepare_degraded_bundle(
+        &self,
+        snapshot: &RecoverySnapshot,
+        reason: vekta_core::DegradedRecoveryReason,
+        snapshot_bytes: &[u8],
+    ) -> Result<Option<PendingRecoveryBundle>, StorageError> {
+        let original_id = snapshot.document_id;
+        self.cleanup_orphaned_degraded_preps(original_id);
+
+        // Assets are part of the document's current state: if they cannot
+        // be located and verified, degradation aborts and the original
+        // error path (upstream) preserves evidence as corrupt-class.
+        let assets = self.load_staged_assets(original_id)?;
+
+        let new_id = DocumentId::new();
+        self.stage_assets(new_id, &assets)?;
+
+        let degraded_snapshot = snapshot.degraded_snapshot(new_id);
+        degraded_snapshot.validate()?;
+        let degraded_bytes = serde_json::to_vec(&degraded_snapshot)?;
+        if degraded_bytes.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery snapshot exceeds the maximum size of {MAX_RECOVERY_SNAPSHOT_BYTES} bytes"
+            ))));
+        }
+        let new_dir = self.doc_dir(new_id);
+        fs::create_dir_all(&new_dir)?;
+        atomic_write_bytes(&self.snapshot_path(new_id), &degraded_bytes)?;
+        // Marker distinguishes prep orphans (declined prompts) from real
+        // recovery directories for cleanup; removed with the directory.
+        atomic_write_bytes(
+            &new_dir.join("degraded-prep.json"),
+            original_id.to_string().as_bytes(),
+        )?;
+
+        eprintln!(
+            "vekta recovery: prepared degraded snapshot-only recovery for {original_id} -> {new_id} ({reason:?})"
+        );
+        Ok(Some(PendingRecoveryBundle {
+            document_id: new_id,
+            file_path: snapshot.file_path.clone(),
+            snapshot: degraded_snapshot,
+            journal_text: String::new(),
+            degraded: Some(DegradedRecoveryInfo {
+                reason,
+                original_document_id: original_id,
+                original_revision: snapshot.document.revision,
+                original_snapshot_sha256: sha256_hex(snapshot_bytes),
+            }),
+        }))
+    }
+
+    /// Removes orphaned degraded-preparation directories from earlier
+    /// declined prompts: directories carrying the prep marker that are
+    /// neither the keep id nor the active-meta id. Best-effort.
+    fn cleanup_orphaned_degraded_preps(&self, keep_id: DocumentId) {
+        let active_id = self
+            .read_active_meta()
+            .ok()
+            .flatten()
+            .map(|meta| meta.document_id);
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(id) = serde_json::from_str::<DocumentId>(&format!("\"{name}\"")) else {
+                continue;
+            };
+            if id == keep_id || active_id == Some(id) {
+                continue;
+            }
+            if !path.join("degraded-prep.json").exists() {
+                continue;
+            }
+            if let Err(err) = fs::remove_dir_all(&path) {
+                eprintln!(
+                    "vekta recovery: failed to clean orphaned degraded prep '{}': {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Retires original recovery evidence after degraded recovery, only
+    /// when the recovered document is independently durable (its new
+    /// recovery snapshot exists and fully validates) and the original
+    /// snapshot file is byte-identical to preparation time. Refuses —
+    /// preserving evidence — on any mismatch or missing durability.
+    /// Caller (frontend) must additionally have obtained explicit user
+    /// confirmation before invoking this.
+    pub fn retire_original_evidence(
+        &self,
+        original_id: DocumentId,
+        expected_snapshot_sha256: &str,
+        new_id: DocumentId,
+    ) -> Result<(), StorageError> {
+        if original_id == new_id {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "original and recovered document ids must differ".to_string(),
+            )));
+        }
+        // Independent durability: the recovered identity has a complete,
+        // fully-valid recovery checkpoint on disk (disk_snapshot
+        // validates scene + history).
+        self.disk_snapshot(new_id)?.ok_or_else(|| {
+            StorageError::Core(CoreError::RecoveryError(
+                "recovered document has no durable recovery checkpoint".to_string(),
+            ))
+        })?;
+
+        let original_bytes = read_bounded(
+            &self.snapshot_path(original_id),
+            MAX_RECOVERY_SNAPSHOT_BYTES,
+            "recovery snapshot",
+        )?;
+        if sha256_hex(&original_bytes) != expected_snapshot_sha256 {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "original recovery evidence changed since degraded preparation; \
+                 refusing retirement"
+                    .to_string(),
+            )));
+        }
+        let dir = self.doc_dir(original_id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
     }
 
     fn quarantine_corrupt_path(&self, path: &Path) {

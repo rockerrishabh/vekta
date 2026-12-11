@@ -35,6 +35,6 @@ pub use ops::{
     build_inspector_transform_commands, build_ungroup_selection_commands,
 };
 pub use session::{
-    CommittedMutation, EditorSession, EditorViewState, LayerItemView, PageSummaryView,
-    SelectedNodeView, SelectedRectView,
+    CommittedMutation, DegradedEligibility, DegradedRecoveryReason, EditorSession, EditorViewState,
+    LayerItemView, PageSummaryView, SelectedNodeView, SelectedRectView,
 };
