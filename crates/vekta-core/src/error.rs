@@ -19,6 +19,19 @@ pub enum CoreError {
     #[error("revision mismatch: expected base revision {expected}, got {actual}")]
     RevisionMismatch { expected: u64, actual: u64 },
 
+    #[error(
+        "document revision {0} is exhausted: no further revision can be produced \
+         (the document remains readable and saveable, but cannot be modified)"
+    )]
+    RevisionExhausted(u64),
+
+    #[error(
+        "recovery work budget exhausted: consumed {consumed} of {limit} deterministic \
+         work units (the recovery data may be valid but exceeds the supported \
+         replay budget; original files are preserved)"
+    )]
+    RecoveryBudgetExhausted { consumed: u64, limit: u64 },
+
     #[error("node {0} not found")]
     NodeNotFound(NodeId),
 

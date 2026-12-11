@@ -10,20 +10,66 @@ use crate::error::CoreError;
 use crate::format::{
     HistoryEntry, MAX_RECOVERY_COMMANDS_PER_TRANSACTION, MAX_RECOVERY_COMMANDS_TOTAL,
     MAX_RECOVERY_HISTORY_ENTRIES, MAX_RECOVERY_INVERSE_ACTIONS, RecoveryRecord, RecoveryRecordKind,
-    RecoverySnapshot, validate_recovery_records,
+    RecoverySnapshot, RecoveryWorkMeter, doc_work_units, transaction_work_units,
+    validate_recovery_records, work_delta_units,
 };
 use crate::model::{Document, DocumentId, Guide, Node, NodeId, PageNode, RgbaColor, TransactionId};
 
-const MAX_RECOVERY_REPLAY_WORK: usize = 20_000_000;
+/// Why a scene-valid snapshot cannot be fully recovered (PR 4C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradedRecoveryReason {
+    /// History/journal reconstruction exceeds the deterministic work budget.
+    BudgetExhausted,
+    /// Undo/redo history fails reconstruction (mismatch or invalid entries).
+    HistoryInvalid,
+    /// Snapshot history is intact but journal replay cannot complete.
+    JournalInvalid,
+}
+
+/// Outcome of checking whether a snapshot qualifies for degraded
+/// (snapshot-only) recovery. Scene invalidity is an `Err`, never an
+/// eligibility outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DegradedEligibility {
+    FullRecoveryIntact,
+    Degraded(DegradedRecoveryReason),
+}
 
 impl RecoverySnapshot {
     /// Validates snapshot metadata and proves its undo/redo entries apply to their historical states.
     pub fn validate(&self) -> Result<(), CoreError> {
+        let mut meter = RecoveryWorkMeter::new();
+        self.validate_with_meter(&mut meter)
+    }
+
+    /// Charges this validation against `meter` (shared with journal replay
+    /// when called from `EditorSession::from_recovery`, so one recovery
+    /// operation has one cumulative deterministic budget).
+    pub fn validate_with_meter(&self, meter: &mut RecoveryWorkMeter) -> Result<(), CoreError> {
+        let snapshot_units = self.validate_scene_with_meter(meter)?;
+        self.validate_history_with_meter(meter, snapshot_units)
+    }
+
+    /// Scene-only validation: identity consistency and the document's own
+    /// invariants, with no history reconstruction. Returns the snapshot's
+    /// work units for history-phase reservation math.
+    pub fn validate_scene(&self) -> Result<(), CoreError> {
+        let mut meter = RecoveryWorkMeter::new();
+        self.validate_scene_with_meter(&mut meter).map(|_| ())
+    }
+
+    pub fn validate_scene_with_meter(
+        &self,
+        meter: &mut RecoveryWorkMeter,
+    ) -> Result<u64, CoreError> {
         if self.document_id != self.document.id {
             return Err(CoreError::RecoveryError(
                 "recovery snapshot document_id does not match its document".to_string(),
             ));
         }
+        let snapshot_units = doc_work_units(&self.document);
+        meter.charge(snapshot_units)?;
         self.document.validate()?;
         if let Some(active_page) = self.active_page
             && !matches!(self.document.nodes.get(&active_page), Some(Node::Page(_)))
@@ -41,7 +87,54 @@ impl RecoverySnapshot {
                 "recovery snapshot file_path must not be empty".to_string(),
             ));
         }
+        Ok(snapshot_units)
+    }
 
+    /// Classifies degraded-recovery eligibility (PR 4C): scene validity is
+    /// required; history reconstruction failure (budget or corruption)
+    /// yields `Degraded` with the failure class preserved.
+    pub fn degraded_eligibility(&self) -> Result<DegradedEligibility, CoreError> {
+        let mut scene_meter = RecoveryWorkMeter::new();
+        let units = self.validate_scene_with_meter(&mut scene_meter)?;
+        let mut meter = RecoveryWorkMeter::new();
+        match self.validate_history_with_meter(&mut meter, units) {
+            Ok(()) => Ok(DegradedEligibility::FullRecoveryIntact),
+            Err(CoreError::RecoveryBudgetExhausted { .. }) => Ok(DegradedEligibility::Degraded(
+                DegradedRecoveryReason::BudgetExhausted,
+            )),
+            Err(_) => Ok(DegradedEligibility::Degraded(
+                DegradedRecoveryReason::HistoryInvalid,
+            )),
+        }
+    }
+
+    /// Builds the fresh-identity snapshot for degraded recovery: new
+    /// document id, revision sequence restarted at 0 (monotonic within
+    /// the new identity regardless of the original chain, including an
+    /// exhausted original), empty history, no save destination, and no
+    /// saved checkpoint (dirty until an explicit save).
+    #[must_use]
+    pub fn degraded_snapshot(&self, new_id: DocumentId) -> RecoverySnapshot {
+        let mut document = self.document.clone();
+        document.id = new_id;
+        document.revision = 0;
+        RecoverySnapshot {
+            document_id: new_id,
+            file_path: None,
+            created_at_unix_ms: self.created_at_unix_ms,
+            active_page: self.active_page,
+            document,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            saved_undo_depth: None,
+        }
+    }
+
+    fn validate_history_with_meter(
+        &self,
+        meter: &mut RecoveryWorkMeter,
+        snapshot_units: u64,
+    ) -> Result<(), CoreError> {
         let total_entries = self.undo_stack.len().saturating_add(self.redo_stack.len());
         if total_entries > MAX_RECOVERY_HISTORY_ENTRIES {
             return Err(CoreError::RecoveryError(format!(
@@ -56,28 +149,12 @@ impl RecoverySnapshot {
                 "recovery snapshot saved_undo_depth exceeds its history length".to_string(),
             ));
         }
-        let replay_work = self
-            .document
-            .nodes
-            .len()
-            .max(1)
-            .saturating_mul(total_entries.saturating_mul(2));
-        if replay_work > MAX_RECOVERY_REPLAY_WORK {
-            return Err(CoreError::RecoveryError(format!(
-                "recovery history exceeds the bounded replay work limit of {MAX_RECOVERY_REPLAY_WORK}"
-            )));
-        }
-        let revision_steps = total_entries.saturating_mul(2);
-        if self
-            .document
-            .revision
-            .checked_add(revision_steps as u64)
-            .is_none()
-        {
-            return Err(CoreError::RecoveryError(
-                "recovery history revision range overflows".to_string(),
-            ));
-        }
+        // Historical reconstruction below uses synthetic revisions: walking
+        // undo history backwards from a snapshot at u64::MAX must not
+        // require live-revision headroom, and the reconstruction
+        // comparisons already ignore revision values. A snapshot whose
+        // live revision is exhausted is therefore still validatable as
+        // long as its history entries are within the bounds above.
 
         let mut transaction_ids = HashSet::with_capacity(total_entries);
         let mut total_commands = 0usize;
@@ -112,16 +189,32 @@ impl RecoverySnapshot {
                     "recovery history exceeds the maximum of {MAX_RECOVERY_COMMANDS_TOTAL} commands"
                 )));
             }
+            // Replay reservation for this entry: inverse reconstruction
+            // (clone + validate) plus forward replay (clone + validate)
+            // at snapshot-document scale, plus command/payload/inverse
+            // processing. Charged here so oversized histories fail in the
+            // metadata loop, before any replay traversal runs; candidate
+            // growth beyond snapshot scale is topped up per step below.
+            let entry_units = snapshot_units
+                .saturating_mul(4)
+                .saturating_add(transaction_work_units(&entry.forward))
+                .saturating_add(entry.inverse.len() as u64);
+            meter.charge(entry_units)?;
         }
 
         let mut earliest = self.document.clone();
         for entry in self.undo_stack.iter().rev() {
+            meter.charge(work_delta_units(&earliest, snapshot_units))?;
+            earliest.revision = 0;
+            // apply_inverse_actions validates its candidate (PR3C), so no
+            // separate per-step validate pass is needed here.
             earliest = apply_inverse_actions(&earliest, &entry.inverse)?;
-            earliest.validate()?;
         }
 
         let mut replayed = earliest;
         for entry in &self.undo_stack {
+            meter.charge(work_delta_units(&replayed, snapshot_units))?;
+            replayed.revision = 0;
             let mut forward = entry.forward.clone();
             forward.base_revision = replayed.revision;
             let (next, inverse, _) = apply_transaction_atomic(&replayed, &forward)?;
@@ -141,7 +234,9 @@ impl RecoverySnapshot {
 
         let mut future = self.document.clone();
         for entry in self.redo_stack.iter().rev() {
+            meter.charge(work_delta_units(&future, snapshot_units))?;
             let before = future.clone();
+            future.revision = 0;
             let mut forward = entry.forward.clone();
             forward.base_revision = future.revision;
             let (next, inverse, _) = apply_transaction_atomic(&future, &forward)?;
@@ -151,6 +246,7 @@ impl RecoverySnapshot {
                     entry.label
                 )));
             }
+            meter.charge(work_delta_units(&next, snapshot_units))?;
             let restored = apply_inverse_actions(&next, &entry.inverse)?;
             if !documents_match_ignoring_revision(&restored, &before) {
                 return Err(CoreError::RecoveryError(format!(
@@ -170,6 +266,73 @@ fn documents_match_ignoring_revision(left: &Document, right: &Document) -> bool 
     left.revision = 0;
     right.revision = 0;
     left == right
+}
+
+/// Persisted-history target: half the reader budget. The other half is
+/// reserved for journal replay after the checkpoint (one cumulative
+/// meter spans snapshot validation + journal replay in `from_recovery`),
+/// so a checkpoint at the full limit would leave no journal headroom.
+const SNAPSHOT_HISTORY_TARGET_UNITS: u64 = crate::format::MAX_RECOVERY_WORK_UNITS / 2;
+
+/// Computes the persisted (pruned) history stacks for a recovery
+/// snapshot: drops oldest undo entries first (then oldest redo) until
+/// the reader reservation — initial document pass plus per-entry
+/// clone+validate reservation at snapshot scale plus command/payload/
+/// inverse work, mirroring the PR4B meter charges — fits the target.
+/// Returns adjusted saved depth (`None` when the saved position itself
+/// was pruned away).
+fn pruned_history_stacks(
+    session: &EditorSession,
+) -> (Vec<HistoryEntry>, Vec<HistoryEntry>, Option<usize>) {
+    let doc_units = doc_work_units(&session.document);
+    let entry_cost = |entry: &HistoryEntry| {
+        doc_units
+            .saturating_mul(4)
+            .saturating_add(transaction_work_units(&entry.forward))
+            .saturating_add(entry.inverse.len() as u64)
+    };
+    let undo_costs: Vec<u64> = session.undo_stack.iter().map(&entry_cost).collect();
+    let redo_costs: Vec<u64> = session.redo_stack.iter().map(&entry_cost).collect();
+    let mut total = doc_units;
+    for cost in undo_costs.iter().chain(&redo_costs) {
+        total = total.saturating_add(*cost);
+    }
+
+    let mut undo_drop = 0usize;
+    let mut redo_drop = 0usize;
+    while total > SNAPSHOT_HISTORY_TARGET_UNITS {
+        if undo_drop < undo_costs.len() {
+            total = total.saturating_sub(undo_costs[undo_drop]);
+            undo_drop += 1;
+        } else if redo_drop < redo_costs.len() {
+            total = total.saturating_sub(redo_costs[redo_drop]);
+            redo_drop += 1;
+        } else {
+            break;
+        }
+    }
+
+    let saved_undo_depth = match session.saved_undo_depth {
+        Some(depth) if depth > undo_drop => Some(depth - undo_drop),
+        _ => None,
+    };
+    (
+        session.undo_stack[undo_drop..].to_vec(),
+        session.redo_stack[redo_drop..].to_vec(),
+        saved_undo_depth,
+    )
+}
+
+/// Admission charge for cloning a whole session as a replay candidate:
+/// the document pass plus every history entry's command/inverse volume.
+fn session_work_units(session: &EditorSession) -> u64 {
+    let mut units = doc_work_units(&session.document);
+    for entry in session.undo_stack.iter().chain(&session.redo_stack) {
+        units = units
+            .saturating_add(transaction_work_units(&entry.forward))
+            .saturating_add(entry.inverse.len() as u64);
+    }
+    units
 }
 
 /// Compact page metadata exposed to the UI page bar and view state.
@@ -319,7 +482,8 @@ impl EditorSession {
         snapshot: RecoverySnapshot,
         records: &[RecoveryRecord],
     ) -> Result<Self, CoreError> {
-        snapshot.validate()?;
+        let mut meter = RecoveryWorkMeter::new();
+        snapshot.validate_with_meter(&mut meter)?;
         let initial_page = snapshot
             .active_page
             .filter(|id| {
@@ -340,7 +504,11 @@ impl EditorSession {
             selection: Vec::new(),
             saved_undo_depth: snapshot.saved_undo_depth,
         };
-        session.replay_recovery_records(records)?;
+        // The freshly built session is disposable on error, so replay runs
+        // directly into it under the same cumulative meter (no candidate
+        // clone needed; a failure returns no session at all).
+        let initial_units = doc_work_units(&session.document);
+        session.replay_into(records, &mut meter, initial_units)?;
         session.ensure_valid_active_page();
         session.ensure_valid_editing_scope();
         Ok(session)
@@ -414,6 +582,11 @@ impl EditorSession {
     }
 
     #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.saved_undo_depth != Some(self.undo_stack.len())
     }
@@ -471,10 +644,12 @@ impl EditorSession {
     /// Marks the current undo depth as saved only if the live document revision still matches
     /// `saved_revision` (preventing edits committed during an async save from appearing clean).
     pub fn mark_saved_at_revision(&mut self, saved_revision: u64, new_title: Option<String>) {
-        if let Some(title) = new_title {
-            self.document.title = title;
-        }
+        // Validate first: a stale saved_revision must not mutate the
+        // document (title included) on its way to marking unsaved.
         if self.document.revision == saved_revision {
+            if let Some(title) = new_title {
+                self.document.title = title;
+            }
             self.saved_undo_depth = Some(self.undo_stack.len());
         } else {
             self.saved_undo_depth = None;
@@ -487,21 +662,32 @@ impl EditorSession {
     }
 
     /// Captures a serializable snapshot for crash recovery or untitled persistence.
+    ///
+    /// RLC-01 lifecycle policy: the *persisted* history copy is pruned
+    /// (oldest undo entries first, then oldest redo entries) until its
+    /// projected reader reservation fits `MAX_RECOVERY_WORK_UNITS`, so a
+    /// checkpoint written by supported editing always remains readable by
+    /// the bounded recovery reader. The live session's stacks are never
+    /// touched. If pruning discards the saved checkpoint position, the
+    /// snapshot's `saved_undo_depth` becomes `None` (dirty) rather than a
+    /// manufactured clean marker. Document edits are never pruned — only
+    /// historical undo/redo reconstruction entries.
     #[must_use]
     pub fn to_recovery_snapshot(
         &self,
         file_path: Option<String>,
         created_at_unix_ms: Option<u64>,
     ) -> RecoverySnapshot {
+        let (undo_stack, redo_stack, saved_undo_depth) = pruned_history_stacks(self);
         RecoverySnapshot {
             document_id: self.document.id,
             file_path,
             created_at_unix_ms,
             active_page: Some(self.active_page),
             document: self.document.clone(),
-            undo_stack: self.undo_stack.clone(),
-            redo_stack: self.redo_stack.clone(),
-            saved_undo_depth: self.saved_undo_depth,
+            undo_stack,
+            redo_stack,
+            saved_undo_depth,
         }
     }
 
@@ -509,6 +695,26 @@ impl EditorSession {
     /// recovery journal record.
     pub fn apply_transaction(&mut self, tx: Transaction) -> Result<CommittedMutation, CoreError> {
         let (next_doc, inverse, summary) = apply_transaction_atomic(&self.document, &tx)?;
+
+        // No-op transaction (1.5e): resulting == base means the document is
+        // unchanged. Push no history, clear no redo, emit no journal record
+        // (the returned record is a placeholder with base == resulting that
+        // the WASM finalize path refuses to enqueue). Session state,
+        // selection, and dirty markers are all preserved exactly.
+        if summary.resulting_revision == summary.base_revision {
+            let recovery_record = RecoveryRecord {
+                document_id: self.document.id,
+                transaction_id: summary.transaction_id,
+                base_revision: summary.base_revision,
+                resulting_revision: summary.resulting_revision,
+                action: RecoveryRecordKind::ApplyTransaction { transaction: tx },
+            };
+            return Ok(CommittedMutation {
+                summary,
+                recovery_record,
+                view: self.view_state(),
+            });
+        }
 
         if let Some(saved_depth) = self.saved_undo_depth
             && self.undo_stack.len() < saved_depth
@@ -564,12 +770,21 @@ impl EditorSession {
 
     /// Undoes the latest transaction as one atomic step and produces a recovery record.
     pub fn undo(&mut self) -> Result<CommittedMutation, CoreError> {
-        let entry = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
+        // Inspect without removing: the entry transfers to the redo stack
+        // only after the candidate document applied successfully, so a
+        // failed undo (e.g. revision exhaustion) consumes no history.
+        let entry = self
+            .undo_stack
+            .last()
+            .cloned()
+            .ok_or(CoreError::NothingToUndo)?;
         let base_revision = self.document.revision;
         let next_doc = apply_inverse_actions(&self.document, &entry.inverse)?;
         let resulting_revision = next_doc.revision;
         let label = entry.label.clone();
 
+        let popped = self.undo_stack.pop();
+        debug_assert!(popped.is_some());
         self.document = next_doc;
         self.redo_stack.push(entry);
         self.ensure_valid_active_page();
@@ -608,15 +823,42 @@ impl EditorSession {
 
     /// Redoes the latest undone transaction as one atomic step and produces a recovery record.
     pub fn redo(&mut self) -> Result<CommittedMutation, CoreError> {
-        let entry = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
+        // Inspect without removing: the entry transfers back to the undo
+        // stack only after successful application, mirroring undo().
+        let entry = self
+            .redo_stack
+            .last()
+            .cloned()
+            .ok_or(CoreError::NothingToRedo)?;
         let mut forward = entry.forward.clone();
         forward.base_revision = self.document.revision;
         let (next_doc, inverse, mut summary) = apply_transaction_atomic(&self.document, &forward)?;
+
+        // No-op redo (forward already reflected in the document): consume
+        // the redo entry, push no undo entry, emit no journal record.
+        if summary.resulting_revision == summary.base_revision {
+            let popped = self.redo_stack.pop();
+            debug_assert!(popped.is_some());
+            let recovery_record = RecoveryRecord {
+                document_id: self.document.id,
+                transaction_id: summary.transaction_id,
+                base_revision: summary.base_revision,
+                resulting_revision: summary.resulting_revision,
+                action: RecoveryRecordKind::Redo,
+            };
+            return Ok(CommittedMutation {
+                summary,
+                recovery_record,
+                view: self.view_state(),
+            });
+        }
 
         let tx_id = TransactionId::new();
         summary.transaction_id = tx_id;
         summary.label = format!("Redo {}", entry.label);
 
+        let popped = self.redo_stack.pop();
+        debug_assert!(popped.is_some());
         self.document = next_doc;
         self.undo_stack.push(HistoryEntry {
             label: entry.label,
@@ -664,8 +906,35 @@ impl EditorSession {
         &mut self,
         records: &[RecoveryRecord],
     ) -> Result<usize, CoreError> {
+        let mut meter = RecoveryWorkMeter::new();
+        self.replay_recovery_records_with_meter(records, &mut meter)
+    }
+
+    /// Atomic replay under a caller-supplied cumulative meter: records are
+    /// applied to an isolated candidate clone of this session and only
+    /// committed back on complete success, so any failure (validation,
+    /// execution, budget) preserves this session's full observable state.
+    pub fn replay_recovery_records_with_meter(
+        &mut self,
+        records: &[RecoveryRecord],
+        meter: &mut RecoveryWorkMeter,
+    ) -> Result<usize, CoreError> {
+        meter.charge(session_work_units(self))?;
+        let initial_units = doc_work_units(&self.document);
+        let mut candidate = self.clone();
+        let replayed = candidate.replay_into(records, meter, initial_units)?;
+        *self = candidate;
+        Ok(replayed)
+    }
+
+    fn replay_into(
+        &mut self,
+        records: &[RecoveryRecord],
+        meter: &mut RecoveryWorkMeter,
+        initial_units: u64,
+    ) -> Result<usize, CoreError> {
         let validated =
-            validate_recovery_records(records, self.document.id, self.document.revision)?;
+            validate_recovery_records(records, self.document.id, self.document.revision, meter)?;
         let mut replayed = 0usize;
 
         for record in &validated {
@@ -678,6 +947,14 @@ impl EditorSession {
                     self.document.revision, record.base_revision
                 )));
             }
+            // Charge before applying: clone+validate reservation at the
+            // initial document scale, growth delta above it, and the
+            // session-finalization ancestor/selection work per commit.
+            let units = initial_units
+                .saturating_mul(2)
+                .saturating_add(work_delta_units(&self.document, initial_units))
+                .saturating_add(self.selection.len() as u64);
+            meter.charge(units)?;
             match &record.action {
                 RecoveryRecordKind::ApplyTransaction { transaction } => {
                     self.apply_transaction(transaction.clone())?;

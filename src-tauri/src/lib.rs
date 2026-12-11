@@ -90,6 +90,13 @@ pub struct PendingRecoveryPayload {
     pub document_id: String,
     pub file_path: Option<String>,
     pub bundle_json: String,
+    /// "full" for ordinary recovery, "degraded" for snapshot-only
+    /// recovery under a fresh identity (PR 4C).
+    pub kind: String,
+    pub degraded_reason: Option<String>,
+    pub original_document_id: Option<String>,
+    pub original_revision: Option<u64>,
+    pub original_snapshot_sha256: Option<String>,
 }
 
 fn recovery_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -517,14 +524,19 @@ fn recovery_check_pending(
         file_path,
         snapshot,
         journal_text,
+        degraded,
     }) = store.check_pending_recovery().map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
 
-    if let Some(ref fp) = file_path {
-        let _ = authorize_path(&state, Path::new(fp));
-    }
+    // S13: discovering/validating recovery data must not grant filesystem
+    // access. The snapshot's historical path is untrusted metadata: it is
+    // returned informationally (for display and snapshot rewriting) but is
+    // never inserted into the authorized-path set. Saving a recovered
+    // document requires a fresh native-dialog selection (pick_save flow),
+    // which is the only frontend-reachable authorization grant besides the
+    // open dialog and post-save re-authorization of an already-verified path.
     let staged = store
         .load_staged_assets(document_id)
         .map_err(|e| format!("failed to load staged recovery assets: {e}"))?;
@@ -551,11 +563,62 @@ fn recovery_check_pending(
         ));
     }
 
+    let (kind, degraded_reason, original_document_id, original_revision, original_snapshot_sha256) =
+        match &degraded {
+            Some(info) => (
+                "degraded".to_string(),
+                Some(
+                    match info.reason {
+                        vekta_core::DegradedRecoveryReason::BudgetExhausted => "budget_exhausted",
+                        vekta_core::DegradedRecoveryReason::HistoryInvalid => "history_invalid",
+                        vekta_core::DegradedRecoveryReason::JournalInvalid => "journal_invalid",
+                    }
+                    .to_string(),
+                ),
+                Some(info.original_document_id.to_string()),
+                Some(info.original_revision),
+                Some(info.original_snapshot_sha256.clone()),
+            ),
+            None => ("full".to_string(), None, None, None, None),
+        };
+
     Ok(Some(PendingRecoveryPayload {
         document_id: document_id.to_string(),
         file_path,
         bundle_json,
+        kind,
+        degraded_reason,
+        original_document_id,
+        original_revision,
+        original_snapshot_sha256,
     }))
+}
+
+/// Retires original recovery evidence after a degraded recovery, only
+/// when the recovered document is independently durable and the original
+/// snapshot is byte-identical to preparation time (enforced natively).
+/// The frontend must have obtained explicit user confirmation first.
+#[tauri::command]
+fn recovery_retire_original(
+    app: tauri::AppHandle,
+    state: State<'_, AppRuntimeState>,
+    document_id: String,
+    snapshot_sha256: String,
+    new_document_id: String,
+) -> Result<(), String> {
+    let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
+    let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    let parse_id = |raw: &str| -> Result<vekta_core::DocumentId, String> {
+        serde_json::from_str::<vekta_core::DocumentId>(&format!("\"{raw}\""))
+            .map_err(|e| format!("invalid document id '{raw}': {e}"))
+    };
+    store
+        .retire_original_evidence(
+            parse_id(&document_id)?,
+            &snapshot_sha256,
+            parse_id(&new_document_id)?,
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -583,6 +646,7 @@ pub fn run() {
             recovery_compact_checkpoint,
             recovery_retire_document,
             recovery_check_pending,
+            recovery_retire_original,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -602,6 +666,36 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_authorized_path_verifies_but_metadata_only_path_does_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("doc.vekta");
+        let state = AppRuntimeState::default();
+
+        // A path that only appears in (untrusted) recovery metadata has
+        // never been through a native dialog: verification must reject it.
+        let metadata_only = verify_authorized_path(&state, &target);
+        assert!(
+            matches!(metadata_only, Err(ref e) if e.contains("access denied")),
+            "unauthorized path must be rejected, got {metadata_only:?}"
+        );
+
+        // The native-dialog primitive grants authorization; verification
+        // then succeeds and yields the normalized path.
+        let normalized = authorize_path(&state, &target).expect("dialog authorization");
+        let verified = verify_authorized_path(&state, &target).expect("verified after dialog");
+        assert_eq!(verified, normalized);
+    }
+
+    #[test]
+    fn extension_restriction_applies_to_authorize_and_verify() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let txt = dir.path().join("doc.txt");
+        let state = AppRuntimeState::default();
+        assert!(authorize_path(&state, &txt).is_err());
+        assert!(verify_authorized_path(&state, &txt).is_err());
+    }
 
     #[test]
     fn strip_verbatim_prefix_handles_windows_forms() {

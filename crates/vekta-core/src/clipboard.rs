@@ -462,23 +462,32 @@ fn index_subtree_order(
     counter: &mut usize,
     order: &mut HashMap<NodeId, usize>,
 ) {
-    order.insert(node_id, *counter);
-    *counter += 1;
-    if let Some(children) = doc.nodes.get(&node_id).and_then(Node::children) {
-        for &cid in children {
-            index_subtree_order(doc, cid, counter, order);
+    // Iterative preorder with the same assignment order as the former
+    // recursive walk: node first, then children left-to-right.
+    let mut stack = vec![node_id];
+    while let Some(id) = stack.pop() {
+        order.insert(id, *counter);
+        *counter += 1;
+        if let Some(children) = doc.nodes.get(&id).and_then(Node::children) {
+            for &cid in children.iter().rev() {
+                stack.push(cid);
+            }
         }
     }
 }
 
 fn collect_subtree_preorder(doc: &Document, node_id: NodeId, out: &mut Vec<Node>) {
-    let Some(node) = doc.nodes.get(&node_id) else {
-        return;
-    };
-    out.push(node.clone());
-    if let Some(children) = node.children() {
-        for &cid in children {
-            collect_subtree_preorder(doc, cid, out);
+    // Iterative preorder: node first, then children left-to-right.
+    let mut stack = vec![node_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.nodes.get(&id) else {
+            continue;
+        };
+        out.push(node.clone());
+        if let Some(children) = node.children() {
+            for &cid in children.iter().rev() {
+                stack.push(cid);
+            }
         }
     }
 }

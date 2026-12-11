@@ -5,7 +5,7 @@ members = ["crates/vekta-core", "crates/vekta-render", "crates/vekta-wasm", "src
 [workspace.package]
 version = "0.2.0-alpha.6"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 authors = ["Rishabh Kumar"]
 repository = "https://github.com/rockerrishabh/vekta"

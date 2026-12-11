@@ -1179,6 +1179,35 @@ function FillSection({
 
   const focusedRef = useRef<"hex" | "alpha" | null>(null);
   const dirtyRef = useRef<Set<"hex" | "alpha">>(new Set());
+  const colorInputRef = useRef<HTMLInputElement | null>(null);
+  const previewedColorRef = useRef<RgbaColor | null>(null);
+
+  // Native color picker: `input` fires continuously while picking (route
+  // to transient preview), `change` fires once when the picker closes
+  // (the single commit, hence one undo step per completed color edit).
+  // The controlled value snaps back to the authoritative fill after each
+  // preview render, so the commit reads the last previewed color.
+  useEffect(() => {
+    const el = colorInputRef.current;
+    if (!el) return;
+    const onPickerChange = () => {
+      if (disabled) return;
+      const nextColor =
+        previewedColorRef.current ??
+        (() => {
+          const picked = hexToRgba(el.value);
+          return picked ? { ...picked, a: fill ? fill.a : 255 } : null;
+        })();
+      if (!nextColor) return;
+      previewedColorRef.current = null;
+      if (mixed || !fill || !sameRgba(nextColor, fill)) {
+        onSolidChange(nextColor);
+        onClearPreview?.();
+      }
+    };
+    el.addEventListener("change", onPickerChange);
+    return () => el.removeEventListener("change", onPickerChange);
+  }, [disabled, fill, mixed, onClearPreview, onSolidChange]);
 
   useEffect(() => {
     if (focusedRef.current !== "hex" && !dirtyRef.current.has("hex")) {
@@ -1295,18 +1324,24 @@ function FillSection({
       <div className="flex items-center gap-1.5">
         <div className="relative h-7 w-8 shrink-0">
           <input
+            ref={colorInputRef}
             type="color"
             aria-label={`${label} color picker`}
             disabled={disabled}
             value={rgbaToHexOpaque(effectiveSolid)}
-            onChange={(e) => {
-              const picked = hexToRgba(e.target.value);
+            onInput={(e) => {
+              const picked = hexToRgba(e.currentTarget.value);
               if (!picked) return;
               const nextColor = { ...picked, a: fill ? fill.a : 255 };
               dirtyRef.current.delete("hex");
+              previewedColorRef.current = nextColor;
               setHex(rgbaToHex(nextColor));
               setAlphaPct(alphaToPercentString(nextColor.a));
-              onSolidChange(nextColor);
+              if (onPreviewSolid) {
+                onPreviewSolid(nextColor);
+              } else {
+                onSolidChange(nextColor);
+              }
             }}
             className="h-7 w-8 cursor-pointer rounded border border-input bg-transparent p-0.5 disabled:cursor-not-allowed disabled:opacity-45"
           />

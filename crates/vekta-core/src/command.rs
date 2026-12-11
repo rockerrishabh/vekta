@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
-    Document, FrameNode, GroupNode, Guide, GuideAxis, Node, NodeId, PageNode, RectNode, RgbaColor,
-    TransactionId,
+    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_NODES, MAX_GEOMETRY_MAGNITUDE,
+    MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -199,6 +199,103 @@ pub(crate) enum InverseAction {
     RemoveInsertedNode { node_id: NodeId },
 }
 
+fn depth_limit_error(node_id: NodeId) -> CoreError {
+    CoreError::InvalidGeometry {
+        node_id,
+        reason: format!("scene hierarchy exceeds the maximum depth of {MAX_HIERARCHY_DEPTH}"),
+    }
+}
+
+/// Rejects when adding `additional` nodes would exceed the documented
+/// total-node bound (pages included), evaluated against the candidate.
+fn ensure_node_capacity(doc: &Document, additional: usize) -> Result<(), CoreError> {
+    let total = doc.nodes.len().checked_add(additional).ok_or_else(|| {
+        CoreError::InvalidDocument(format!(
+            "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
+        ))
+    })?;
+    if total > MAX_DOCUMENT_NODES {
+        return Err(CoreError::InvalidDocument(format!(
+            "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
+        )));
+    }
+    Ok(())
+}
+
+/// Ancestor count of `node_id` under the page-root convention (page = 0).
+/// Bounded: bails as soon as the limit is exceeded and is cycle-safe, so
+/// it is safe to run against temporarily invalid candidate states.
+fn hierarchy_depth_of(doc: &Document, node_id: NodeId) -> Result<usize, CoreError> {
+    let mut visited = HashSet::new();
+    let mut depth = 0usize;
+    let mut cur = node_id;
+    loop {
+        if !visited.insert(cur) {
+            return Err(CoreError::InvalidGeometry {
+                node_id: cur,
+                reason: "scene hierarchy contains a cycle".to_string(),
+            });
+        }
+        match doc.parent_of(cur) {
+            Some(parent) => {
+                depth = depth
+                    .checked_add(1)
+                    .ok_or_else(|| depth_limit_error(node_id))?;
+                if depth > MAX_HIERARCHY_DEPTH {
+                    return Err(depth_limit_error(node_id));
+                }
+                cur = parent;
+            }
+            None => break,
+        }
+    }
+    Ok(depth)
+}
+
+/// Height (longest edge count) of the subtree rooted at `root` in the
+/// candidate. Iterative and cycle/ownership-checked; bails once the
+/// depth limit is provably exceeded so work stays bounded.
+fn subtree_height(doc: &Document, root: NodeId) -> Result<usize, CoreError> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root, 0usize)];
+    let mut height = 0usize;
+    while let Some((cur, rel)) = stack.pop() {
+        if !visited.insert(cur) {
+            return Err(CoreError::InvalidGeometry {
+                node_id: cur,
+                reason: "subtree contains a cycle or repeated ownership".to_string(),
+            });
+        }
+        if rel > height {
+            height = rel;
+        }
+        if rel >= MAX_HIERARCHY_DEPTH {
+            return Err(depth_limit_error(root));
+        }
+        let node = doc.nodes.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
+        if let Some(children) = node.children() {
+            for &cid in children {
+                let next_rel = rel.checked_add(1).ok_or_else(|| depth_limit_error(root))?;
+                stack.push((cid, next_rel));
+            }
+        }
+    }
+    Ok(height)
+}
+
+/// Ensures a new child under `parent_id` would land within the depth limit.
+fn ensure_child_depth(
+    doc: &Document,
+    parent_id: NodeId,
+    child_id: NodeId,
+) -> Result<(), CoreError> {
+    let parent_depth = hierarchy_depth_of(doc, parent_id)?;
+    match parent_depth.checked_add(1) {
+        Some(depth) if depth <= MAX_HIERARCHY_DEPTH => Ok(()),
+        _ => Err(depth_limit_error(child_id)),
+    }
+}
+
 /// Validates and applies `tx` atomically to a cloned copy of `doc`, returning
 /// `(next_doc, inverse_actions, summary)` without mutating `doc` on error.
 pub(crate) fn apply_transaction_atomic(
@@ -220,6 +317,12 @@ pub(crate) fn apply_transaction_atomic(
     if tx.commands.is_empty() {
         return Err(CoreError::EmptyTransaction);
     }
+    // Checked before cloning: a document at u64::MAX remains readable and
+    // saveable, but no operation may produce a further revision.
+    let resulting_revision = doc
+        .revision
+        .checked_add(1)
+        .ok_or(CoreError::RevisionExhausted(doc.revision))?;
 
     let mut next = doc.clone();
     let mut inverse = Vec::new();
@@ -229,13 +332,23 @@ pub(crate) fn apply_transaction_atomic(
     let mut deferred_refits: Vec<NodeId> = Vec::new();
 
     for cmd in &tx.commands {
+        // Coordinate-basis contract: InsertSubtree root poses are expressed
+        // in the destination parent's local frame as of that command's
+        // execution in the candidate. Paste/duplication builders precompute
+        // a whole batch against the pre-transaction destination frame, so
+        // deferred refits must NOT drain between inserts of one batch —
+        // refitting the destination mid-batch shifts its origin and strands
+        // later inserts in the old basis (the S06 world x=60 -> x=10
+        // corruption). Structural commands that read destination bounds or
+        // transforms (group/ungroup/reparent/delete) still drain first and
+        // observe refitted intermediate state; deferred refits run once at
+        // transaction end, preserving every inserted child's world pose.
         if matches!(
             cmd,
             EditorCommand::CreateGroup { .. }
                 | EditorCommand::Ungroup { .. }
                 | EditorCommand::ReparentNodes { .. }
                 | EditorCommand::DeleteNodes { .. }
-                | EditorCommand::InsertSubtree { .. }
         ) {
             for pid in deferred_refits.drain(..) {
                 refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
@@ -257,6 +370,8 @@ pub(crate) fn apply_transaction_atomic(
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
                 ensure_container_unlocked(&next, *parent_id)?;
+                ensure_node_capacity(&next, 1)?;
+                ensure_child_depth(&next, *parent_id, *id)?;
                 let node_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_rectangle_name(),
@@ -281,7 +396,9 @@ pub(crate) fn apply_transaction_atomic(
                     parent_id: *parent_id,
                     node_id: *id,
                 });
-                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
                 created_nodes.push(*id);
             }
             EditorCommand::CreateFrame {
@@ -301,6 +418,8 @@ pub(crate) fn apply_transaction_atomic(
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
                 ensure_container_unlocked(&next, *parent_id)?;
+                ensure_node_capacity(&next, 1)?;
+                ensure_child_depth(&next, *parent_id, *id)?;
                 let node_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_frame_name(),
@@ -327,7 +446,9 @@ pub(crate) fn apply_transaction_atomic(
                     parent_id: *parent_id,
                     node_id: *id,
                 });
-                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
                 created_nodes.push(*id);
             }
             EditorCommand::CreateGroup {
@@ -385,6 +506,22 @@ pub(crate) fn apply_transaction_atomic(
                 let removed_before_top = ordered.len() - 1;
                 let insert_idx = top_idx.saturating_sub(removed_before_top);
 
+                // Grouping pushes each child one level deeper: bound the
+                // resulting depth against the candidate before mutating.
+                ensure_node_capacity(&next, 1)?;
+                let parent_depth = hierarchy_depth_of(&next, *parent_id)?;
+                for &cid in &ordered {
+                    let height = subtree_height(&next, cid)?;
+                    let deepest = parent_depth
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(1))
+                        .and_then(|d| d.checked_add(height));
+                    match deepest {
+                        Some(d) if d <= MAX_HIERARCHY_DEPTH => {}
+                        _ => return Err(depth_limit_error(*id)),
+                    }
+                }
+
                 let mut bounds: Option<Rect> = None;
                 for &cid in &ordered {
                     let child = next.nodes.get(&cid).ok_or(CoreError::NodeNotFound(cid))?;
@@ -400,6 +537,20 @@ pub(crate) fn apply_transaction_atomic(
                 let gy = bounds.y0;
                 let gw = bounds.width().max(MIN_RECT_SIZE);
                 let gh = bounds.height().max(MIN_RECT_SIZE);
+                // Derived group frame must stay within the supported
+                // magnitude envelope: positions within the authored bound,
+                // spans within what two bounded positions plus a bounded
+                // size can produce (with rotation-diagonal headroom).
+                if gx.abs() > MAX_GEOMETRY_MAGNITUDE
+                    || gy.abs() > MAX_GEOMETRY_MAGNITUDE
+                    || gw > 4.0 * MAX_GEOMETRY_MAGNITUDE
+                    || gh > 4.0 * MAX_GEOMETRY_MAGNITUDE
+                {
+                    return Err(CoreError::InvalidGeometry {
+                        node_id: *id,
+                        reason: "group bounds exceed the supported geometry magnitude".to_string(),
+                    });
+                }
 
                 let group_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
@@ -451,7 +602,9 @@ pub(crate) fn apply_transaction_atomic(
                     parent_id: *parent_id,
                     node_id: *id,
                 });
-                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
                 created_nodes.push(*id);
             }
             EditorCommand::Ungroup { group_id } => {
@@ -518,7 +671,9 @@ pub(crate) fn apply_transaction_atomic(
                 inverse.push(InverseAction::RestoreNodeEntry {
                     node: Node::Group(group),
                 });
-                refit_ancestor_groups(&mut next, Some(parent_id), &mut inverse);
+                if !deferred_refits.contains(&parent_id) {
+                    deferred_refits.push(parent_id);
+                }
                 deleted_nodes.push(*group_id);
             }
             EditorCommand::ReparentNodes {
@@ -543,6 +698,20 @@ pub(crate) fn apply_transaction_atomic(
                             node_id: id,
                             parent_id: *new_parent_id,
                         });
+                    }
+                }
+
+                // Bound resulting depth for every moved subtree before any
+                // pose or topology mutation takes place.
+                let dest_depth = hierarchy_depth_of(&next, *new_parent_id)?;
+                for &id in &roots {
+                    let height = subtree_height(&next, id)?;
+                    let deepest = dest_depth
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(height));
+                    match deepest {
+                        Some(d) if d <= MAX_HIERARCHY_DEPTH => {}
+                        _ => return Err(depth_limit_error(id)),
                     }
                 }
 
@@ -613,11 +782,13 @@ pub(crate) fn apply_transaction_atomic(
                 }
 
                 for old_p in old_parents {
-                    if old_p != *new_parent_id {
-                        refit_ancestor_groups(&mut next, Some(old_p), &mut inverse);
+                    if old_p != *new_parent_id && !deferred_refits.contains(&old_p) {
+                        deferred_refits.push(old_p);
                     }
                 }
-                refit_ancestor_groups(&mut next, Some(*new_parent_id), &mut inverse);
+                if !deferred_refits.contains(new_parent_id) {
+                    deferred_refits.push(*new_parent_id);
+                }
             }
             EditorCommand::MoveNodes { node_ids, dx, dy } => {
                 if !dx.is_finite() || !dy.is_finite() {
@@ -942,6 +1113,7 @@ pub(crate) fn apply_transaction_atomic(
                 if next.nodes.contains_key(id) {
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
+                ensure_node_capacity(&next, 1)?;
                 let page_name = match name {
                     Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                     _ => next.next_page_name(),
@@ -1184,14 +1356,23 @@ pub(crate) fn apply_transaction_atomic(
                 // Validate subtree connectivity & ensure zero dangling or cyclic child IDs.
                 let node_lookup: std::collections::HashMap<NodeId, &Node> =
                     nodes.iter().map(|n| (n.id(), n)).collect();
+                ensure_node_capacity(&next, nodes.len())?;
+                let destination_depth = hierarchy_depth_of(&next, *parent_id)?;
                 let mut reachable = HashSet::new();
-                let mut stack = vec![*root_id];
-                while let Some(cur) = stack.pop() {
+                let mut stack = vec![(*root_id, 0usize)];
+                while let Some((cur, rel_depth)) = stack.pop() {
                     if !reachable.insert(cur) {
                         return Err(CoreError::CyclicReparent {
                             node_id: cur,
                             parent_id: *root_id,
                         });
+                    }
+                    let absolute_depth = destination_depth
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(rel_depth));
+                    match absolute_depth {
+                        Some(d) if d <= MAX_HIERARCHY_DEPTH => {}
+                        _ => return Err(depth_limit_error(*root_id)),
                     }
                     let node = node_lookup.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
                     if let Some(children) = node.children() {
@@ -1199,7 +1380,10 @@ pub(crate) fn apply_transaction_atomic(
                             if !node_lookup.contains_key(&cid) {
                                 return Err(CoreError::NodeNotFound(cid));
                             }
-                            stack.push(cid);
+                            let next_rel = rel_depth
+                                .checked_add(1)
+                                .ok_or_else(|| depth_limit_error(*root_id))?;
+                            stack.push((cid, next_rel));
                         }
                     }
                 }
@@ -1236,7 +1420,32 @@ pub(crate) fn apply_transaction_atomic(
         refit_ancestor_groups(&mut next, Some(pid), &mut inverse);
     }
 
-    next.revision += 1;
+    // Layer-2 authoritative boundary (PR3C): the candidate must satisfy
+    // every document invariant before it can commit. PR3A preflight has
+    // already bounded intermediate states during execution; this final
+    // pass is the commit oracle. On error the candidate is discarded
+    // and the caller's document, history, and journal are untouched.
+    next.validate()?;
+
+    // No-op semantics (1.5e): a transaction that leaves the document
+    // unchanged (same-value rename/fill, zero move, ...) must not advance
+    // the revision or enter history/journal. `next.revision` still equals
+    // the base here, so equality is exact. Callers detect the no-op via
+    // `summary.resulting_revision == summary.base_revision`.
+    if next == *doc {
+        let summary = TransactionSummary {
+            transaction_id: tx.transaction_id,
+            base_revision: tx.base_revision,
+            resulting_revision: tx.base_revision,
+            label: tx.label.clone(),
+            created_nodes: Vec::new(),
+            modified_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+        };
+        return Ok((next, Vec::new(), summary));
+    }
+
+    next.revision = resulting_revision;
     let summary = TransactionSummary {
         transaction_id: tx.transaction_id,
         base_revision: tx.base_revision,
@@ -1255,6 +1464,10 @@ pub(crate) fn apply_inverse_actions(
     doc: &Document,
     actions: &[InverseAction],
 ) -> Result<Document, CoreError> {
+    let resulting_revision = doc
+        .revision
+        .checked_add(1)
+        .ok_or(CoreError::RevisionExhausted(doc.revision))?;
     let mut next = doc.clone();
     for action in actions.iter().rev() {
         match action {
@@ -1289,7 +1502,12 @@ pub(crate) fn apply_inverse_actions(
             }
         }
     }
-    next.revision += 1;
+    next.revision = resulting_revision;
+    // Undo candidates cross the same authoritative boundary as forward
+    // commits: a malformed inverse sequence must not replace the live
+    // document with an invalid one (PR2 history atomicity preserves the
+    // undo entry when this fails).
+    next.validate()?;
     Ok(next)
 }
 
@@ -1334,16 +1552,32 @@ fn delete_subtree_entries(
     inverse: &mut Vec<InverseAction>,
     deleted_nodes: &mut Vec<NodeId>,
 ) {
-    let Some(removed) = doc.nodes.remove(&node_id) else {
-        return;
-    };
-    if let Some(children) = removed.children() {
-        for &cid in children {
-            delete_subtree_entries(doc, cid, inverse, deleted_nodes);
+    // Iterative postorder, preserving the recursive version's exact
+    // deleted-node and inverse-action ordering: a node is removed on
+    // entry, its children are processed in order, and the node itself
+    // is recorded only after all descendants.
+    let mut stack: Vec<(NodeId, Option<Node>)> = vec![(node_id, None)];
+    while let Some((id, state)) = stack.pop() {
+        match state {
+            None => {
+                let Some(removed) = doc.nodes.remove(&id) else {
+                    continue;
+                };
+                let children: Vec<NodeId> = removed
+                    .children()
+                    .map(|children| children.to_vec())
+                    .unwrap_or_default();
+                stack.push((id, Some(removed)));
+                for cid in children.into_iter().rev() {
+                    stack.push((cid, None));
+                }
+            }
+            Some(removed) => {
+                deleted_nodes.push(id);
+                inverse.push(InverseAction::RestoreNodeEntry { node: removed });
+            }
         }
     }
-    deleted_nodes.push(node_id);
-    inverse.push(InverseAction::RestoreNodeEntry { node: removed });
 }
 
 fn dedup_selected_roots(doc: &Document, node_ids: &[NodeId]) -> Vec<NodeId> {
@@ -1506,6 +1740,21 @@ fn validate_rect_geometry(
                 "width ({width}) and height ({height}) must be at least {MIN_RECT_SIZE}"
             ),
         });
+    }
+    // Supported-range policy for newly authored geometry (see
+    // MAX_GEOMETRY_MAGNITUDE). Persisted-document validation remains
+    // finite-only; this check lives only on the command-input path
+    // (create/set/move-result/resize/page/insert-payload).
+    for value in [x, y, width, height] {
+        if value.abs() > MAX_GEOMETRY_MAGNITUDE {
+            return Err(CoreError::InvalidGeometry {
+                node_id,
+                reason: format!(
+                    "geometry value {value:e} exceeds the supported maximum magnitude of \
+                     {MAX_GEOMETRY_MAGNITUDE:e}"
+                ),
+            });
+        }
     }
     Ok(())
 }

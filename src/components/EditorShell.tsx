@@ -64,9 +64,11 @@ import {
   recoveryCompactCheckpointNative,
   recoveryInitSnapshotNative,
   recoveryRetireDocumentNative,
+  retireOriginalRecoveryNative,
   saveVektaDocumentNative,
   setWindowTitleNative,
 } from "@/lib/tauri-bridge";
+import { simulateJournalBatch } from "@/lib/recovery-boundary";
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
 type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
@@ -226,7 +228,13 @@ export function EditorShell() {
   const [activeBackend, setActiveBackend] = useState<ActiveBackend>("initializing");
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
+  const [startupError, setStartupError] = useState<string | null>(null);
   const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
+  // Informational historical path from recovery metadata. Deliberately NOT
+  // an authorized save destination (S13): saving requires a fresh native
+  // dialog selection, which is the only path that grants authorization.
+  const [recoveredFilePath, setRecoveredFilePath] = useState<string | null>(null);
+  const [showRetireOriginalPrompt, setShowRetireOriginalPrompt] = useState(false);
   const [currentFileFingerprint, setCurrentFileFingerprint] = useState<string | null>(null);
   const [createdAtUnixMs, setCreatedAtUnixMs] = useState<number | null>(null);
   const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
@@ -275,10 +283,47 @@ export function EditorShell() {
   const autosaveEnabledRef = useRef(false);
   const createdAtUnixMsRef = useRef<number | null>(null);
   const saveLockRef = useRef<Promise<boolean>>(Promise.resolve(false));
+  const executeSerializedSaveRef = useRef<
+    ((forceSaveAs: boolean, isAutosave: boolean) => Promise<boolean>) | null
+  >(null);
   const lifecycleLockRef = useRef<Promise<void>>(Promise.resolve());
   const engineRef = useRef<VektaWasmEngine | null>(null);
   const sessionGenerationRef = useRef("");
   const currentFilePathRef = useRef<string | null>(null);
+  const recoveredFilePathRef = useRef<string | null>(null);
+  const degradedOriginalRef = useRef<{
+    originalDocumentId: string;
+    snapshotSha256: string;
+    newDocumentId: string;
+  } | null>(null);
+  // PR4D RLC-01 boundary tracking: acked depths mirror what snapshot+journal
+  // replay would reconstruct; checkpoint baselines record live-vs-retained
+  // depths at the last successful checkpoint. Undo/redo journal records are
+  // replay-safe only while live depth stays above the pruned-away count.
+  const ackedUndoDepthRef = useRef(0);
+  const ackedRedoDepthRef = useRef(0);
+  const checkpointLiveUndoRef = useRef(0);
+  const checkpointLiveRedoRef = useRef(0);
+  const checkpointRetainedUndoRef = useRef(0);
+  const checkpointRetainedRedoRef = useRef(0);
+
+  const recordCheckpointBaselines = useCallback(
+    (snapshotJson: string, liveUndoAtExport: number, liveRedoAtExport: number) => {
+      try {
+        const parsed = JSON.parse(snapshotJson) as {
+          undo_stack?: unknown[];
+          redo_stack?: unknown[];
+        };
+        checkpointRetainedUndoRef.current = parsed.undo_stack?.length ?? 0;
+        checkpointRetainedRedoRef.current = parsed.redo_stack?.length ?? 0;
+        checkpointLiveUndoRef.current = liveUndoAtExport;
+        checkpointLiveRedoRef.current = liveRedoAtExport;
+      } catch {
+        // Keep previous baselines; boundary forcing stays conservative.
+      }
+    },
+    [],
+  );
   const currentFileFingerprintRef = useRef<string | null>(null);
   const lastSaveConflictRef = useRef(false);
 
@@ -307,6 +352,10 @@ export function EditorShell() {
   useEffect(() => {
     currentFilePathRef.current = currentFilePath;
   }, [currentFilePath]);
+
+  useEffect(() => {
+    recoveredFilePathRef.current = recoveredFilePath;
+  }, [recoveredFilePath]);
 
   useEffect(() => {
     currentFileFingerprintRef.current = currentFileFingerprint;
@@ -379,11 +428,10 @@ export function EditorShell() {
     return parsed;
   }, []);
 
-  const maybeCompactRecovery = useCallback(async () => {
+  const runRecoveryCompaction = useCallback(async (): Promise<number | null> => {
     const eng = engineRef.current;
-    if (!eng || !isTauriRuntime()) return;
-    if (recoveryCompactionRunningRef.current) return;
-    if (txSinceCheckpointRef.current < RECOVERY_COMPACTION_TX_INTERVAL) return;
+    if (!eng || !isTauriRuntime()) return null;
+    if (recoveryCompactionRunningRef.current) return null;
 
     recoveryCompactionRunningRef.current = true;
     const prevCount = txSinceCheckpointRef.current;
@@ -393,22 +441,32 @@ export function EditorShell() {
       const ckptRev = currentView.revision;
       const createdAt = createdAtUnixMsRef.current;
       const snapshotJson = eng.export_snapshot_json(
-        currentFilePathRef.current,
+        currentFilePathRef.current ?? recoveredFilePathRef.current,
         createdAt !== null ? BigInt(createdAt) : null,
       );
+      const liveUndoAtExport = eng.undo_depth();
+      const liveRedoAtExport = eng.redo_depth();
       txSinceCheckpointRef.current = 0;
       await recoveryCompactCheckpointNative(generation, ckptRev, snapshotJson);
-      if (sessionGenerationRef.current !== generation || engineRef.current !== eng) return;
+      if (sessionGenerationRef.current !== generation || engineRef.current !== eng) return null;
+      recordCheckpointBaselines(snapshotJson, liveUndoAtExport, liveRedoAtExport);
       setRecoveryError(null);
+      return ckptRev;
     } catch (err) {
       if (sessionGenerationRef.current === generation && engineRef.current === eng) {
         txSinceCheckpointRef.current = Math.max(txSinceCheckpointRef.current, prevCount);
         setRecoveryError(err instanceof Error ? err.message : String(err));
       }
+      return null;
     } finally {
       recoveryCompactionRunningRef.current = false;
     }
-  }, []);
+  }, [recordCheckpointBaselines]);
+
+  const maybeCompactRecovery = useCallback(async () => {
+    if (txSinceCheckpointRef.current < RECOVERY_COMPACTION_TX_INTERVAL) return;
+    await runRecoveryCompaction();
+  }, [runRecoveryCompaction]);
 
   const flushRecoveryQueue = useCallback(async () => {
     const eng = engineRef.current;
@@ -426,9 +484,59 @@ export function EditorShell() {
         const records = JSON.parse(recordsJson) as unknown[];
         if (records.length === 0) break;
 
+        // RLC-01 boundary simulation over this batch, from acked depths:
+        // an Undo/Redo record is replay-safe only while the simulated
+        // live depth stays above the count pruned away at checkpoint.
+        const droppedUndo = Math.max(
+          0,
+          checkpointLiveUndoRef.current - checkpointRetainedUndoRef.current,
+        );
+        const droppedRedo = Math.max(
+          0,
+          checkpointLiveRedoRef.current - checkpointRetainedRedoRef.current,
+        );
+        const simulation = simulateJournalBatch(
+          ackedUndoDepthRef.current,
+          ackedRedoDepthRef.current,
+          droppedUndo,
+          droppedRedo,
+          (records as Array<{ action?: { kind?: string } }>).map(
+            (record) => record.action?.kind ?? "apply_transaction",
+          ),
+        );
+        const crossedThisBatch = simulation.crossed;
+
         const targetDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
         const generation = sessionGenerationRef.current;
         activeGeneration = generation;
+
+        if (crossedThisBatch) {
+          // PR4D.1: establish the compatible checkpoint BEFORE admitting a
+          // boundary-crossing batch. The snapshot is exported at the live
+          // revision, which covers this batch; ack locally against it
+          // instead of appending records the snapshot already covers.
+          // A crash before/during compaction leaves the previous checkpoint
+          // + journal intact and this batch simply unacked in-session.
+          const ckptRev = await runRecoveryCompaction();
+          if (ckptRev === null) {
+            recoveryFlushNeededRef.current = true;
+            break;
+          }
+          if (
+            engineRef.current !== eng ||
+            sessionGenerationRef.current !== generation ||
+            (JSON.parse(eng.view_state_json()) as EditorViewState).document_id !== targetDocId
+          ) {
+            continue;
+          }
+          eng.ack_journal_revision(targetDocId, BigInt(ckptRev));
+          ackedUndoDepthRef.current = checkpointLiveUndoRef.current;
+          ackedRedoDepthRef.current = checkpointLiveRedoRef.current;
+          setRecoveryPendingCount(eng.pending_journal_count());
+          setRecoveryError(null);
+          continue;
+        }
+
         const ackedRevision = await recoveryAppendRecordsNative(
           targetDocId,
           generation,
@@ -442,6 +550,8 @@ export function EditorShell() {
           continue;
         }
         eng.ack_journal_revision(targetDocId, BigInt(ackedRevision));
+        ackedUndoDepthRef.current = simulation.undoAfter;
+        ackedRedoDepthRef.current = simulation.redoAfter;
         setRecoveryPendingCount(eng.pending_journal_count());
         setRecoveryError(null);
       } while (recoveryFlushNeededRef.current);
@@ -455,7 +565,7 @@ export function EditorShell() {
     } finally {
       recoveryQueueRunningRef.current = false;
     }
-  }, [maybeCompactRecovery]);
+  }, [maybeCompactRecovery, runRecoveryCompaction]);
 
   const initNativeRecoverySnapshot = useCallback(
     async (
@@ -471,13 +581,14 @@ export function EditorShell() {
           createdAt !== null ? BigInt(createdAt) : null,
         );
         await recoveryInitSnapshotNative(snapshotJson, generation);
+        recordCheckpointBaselines(snapshotJson, eng.undo_depth(), eng.redo_depth());
         setRecoveryError(null);
       } catch (err) {
         setRecoveryError(err instanceof Error ? err.message : String(err));
         throw err;
       }
     },
-    [],
+    [recordCheckpointBaselines],
   );
 
   const activateNativeRecoverySession = useCallback(
@@ -506,7 +617,16 @@ export function EditorShell() {
   useEffect(() => {
     let disposed = false;
     async function boot() {
-      await initWasm();
+      try {
+        await initWasm();
+      } catch (err) {
+        // Startup failure must surface explicitly (5.4): previously this
+        // rejection left the app on "Initializing…" forever.
+        if (!disposed) {
+          setStartupError(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
       if (disposed) return;
       const eng = new VektaWasmEngine();
       engineRef.current = eng;
@@ -652,20 +772,44 @@ export function EditorShell() {
           currentFilePathRef.current = saved.saved.path;
           currentFileFingerprintRef.current = saved.fingerprint;
           setCurrentFilePath(saved.saved.path);
+          setRecoveredFilePath(null);
           setCurrentFileFingerprint(saved.fingerprint);
           setCreatedAtUnixMs(saved.saved.created_at_unix_ms);
           setPendingFileConflict(null);
           setConfirmConflictReload(false);
+          if (degradedOriginalRef.current) {
+            setShowRetireOriginalPrompt(true);
+          }
           syncViewFromEngine(eng);
           return true;
         } catch (err) {
-          setStatusError(err instanceof Error ? err.message : String(err));
+          const message = err instanceof Error ? err.message : String(err);
+          if (message.includes("access denied") && targetPath === recoveredFilePathRef.current) {
+            // S13: the historical recovered path is informational only and
+            // is not an authorized save destination. Drop it as a target;
+            // a manual save retries through the native dialog (which
+            // grants authorization), while autosave silently stops
+            // targeting it (edits remain safe in crash recovery).
+            currentFilePathRef.current = null;
+            setCurrentFilePath(null);
+            currentFileFingerprintRef.current = null;
+            setCurrentFileFingerprint(null);
+            if (!isAutosave) {
+              return executeSerializedSaveRef.current?.(false, false) ?? Promise.resolve(false);
+            }
+            return false;
+          }
+          setStatusError(message);
           return false;
         }
       });
     },
     [enqueueSave, syncViewFromEngine],
   );
+
+  useEffect(() => {
+    executeSerializedSaveRef.current = executeSerializedSave;
+  }, [executeSerializedSave]);
 
   const scheduleAutosaveIfEligible = useCallback(() => {
     cancelPendingAutosave();
@@ -704,30 +848,40 @@ export function EditorShell() {
   const handleTransactionCommitted = useCallback(
     (operationError?: string) => {
       const eng = engineRef.current;
-      const outcomeJson = eng?.take_mutation_outcome_json();
-      const outcome = outcomeJson
-        ? (JSON.parse(outcomeJson) as {
+      // Drain every queued outcome in commit order (3.2): the engine queue
+      // is bounded and ordered; a single take could strand earlier ones.
+      const outcomes: Array<{ view: { revision: number }; render_error: string | null }> = [];
+      let outcomeJson = eng?.take_mutation_outcome_json();
+      while (outcomeJson) {
+        outcomes.push(
+          JSON.parse(outcomeJson) as {
             view: { revision: number };
             render_error: string | null;
-          })
-        : null;
-      if (!outcome) {
+          },
+        );
+        outcomeJson = eng?.take_mutation_outcome_json();
+      }
+      if (outcomes.length === 0) {
         if (operationError?.includes("GPU_RECOVERY_REQUIRED:")) {
           setGpuRecoverySignal((signal) => signal + 1);
         }
         if (operationError) setStatusError(operationError);
         return false;
       }
+      const outcome = outcomes[outcomes.length - 1];
 
       const nextView = refreshViewState();
       lastCommittedAtMsRef.current = Date.now();
-      if (nextView && nextView.revision !== lastRevisionTrackedRef.current) {
-        lastRevisionTrackedRef.current = nextView.revision;
-        txSinceCheckpointRef.current += 1;
+      for (const drained of outcomes) {
+        if (nextView && drained.view.revision !== lastRevisionTrackedRef.current) {
+          lastRevisionTrackedRef.current = drained.view.revision;
+          txSinceCheckpointRef.current += 1;
+        }
       }
       scheduleAutosaveIfEligible();
       void flushRecoveryQueue();
-      const renderError = outcome.render_error ?? operationError;
+      const renderError =
+        [...outcomes].reverse().find((o) => o.render_error)?.render_error ?? operationError;
       if (renderError?.includes("GPU_RECOVERY_REQUIRED:")) {
         setGpuRecoverySignal((signal) => signal + 1);
       }
@@ -851,6 +1005,8 @@ export function EditorShell() {
       }
       setNativeSessionReady(false);
       eng.new_untitled();
+      ackedUndoDepthRef.current = 0;
+      ackedRedoDepthRef.current = 0;
       txSinceCheckpointRef.current = 0;
       lastRevisionTrackedRef.current = 0;
       createdAtUnixMsRef.current = null;
@@ -858,6 +1014,8 @@ export function EditorShell() {
       currentFileFingerprintRef.current = null;
       setCurrentFilePath(null);
       setCurrentFileFingerprint(null);
+      setRecoveredFilePath(null);
+      degradedOriginalRef.current = null;
       setCreatedAtUnixMs(null);
       setStatusError(null);
       await activateNativeRecoverySession(eng, null, null);
@@ -892,6 +1050,8 @@ export function EditorShell() {
       }
       setNativeSessionReady(false);
       eng.load_document_json(loaded.document_json, true);
+      ackedUndoDepthRef.current = 0;
+      ackedRedoDepthRef.current = 0;
       const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
       txSinceCheckpointRef.current = 0;
       lastRevisionTrackedRef.current = loadedDoc.revision ?? 0;
@@ -900,6 +1060,8 @@ export function EditorShell() {
       currentFileFingerprintRef.current = loaded.file_fingerprint;
       setCurrentFilePath(loaded.path);
       setCurrentFileFingerprint(loaded.file_fingerprint);
+      setRecoveredFilePath(null);
+      degradedOriginalRef.current = null;
       setCreatedAtUnixMs(loaded.created_at_unix_ms);
       setStatusError(null);
       await activateNativeRecoverySession(
@@ -993,6 +1155,8 @@ export function EditorShell() {
           }
           setNativeSessionReady(false);
           eng.load_document_json(loaded.document_json, true);
+          ackedUndoDepthRef.current = 0;
+          ackedRedoDepthRef.current = 0;
           const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
           txSinceCheckpointRef.current = 0;
           lastRevisionTrackedRef.current = loadedDocument.revision ?? 0;
@@ -1001,6 +1165,8 @@ export function EditorShell() {
           currentFileFingerprintRef.current = loaded.file_fingerprint;
           setCurrentFilePath(loaded.path);
           setCurrentFileFingerprint(loaded.file_fingerprint);
+          setRecoveredFilePath(null);
+          degradedOriginalRef.current = null;
           setCreatedAtUnixMs(loaded.created_at_unix_ms);
           await activateNativeRecoverySession(
             eng,
@@ -1213,6 +1379,13 @@ export function EditorShell() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Escape closes the canvas context menu even when focus is outside it
+      // (the guard below would otherwise swallow the key entirely).
+      if (e.key === "Escape" && document.querySelector("[data-editor-context-menu]")) {
+        e.preventDefault();
+        setContextMenuPosition(null);
+        return;
+      }
       if (
         !nativeSessionReady ||
         dirtyGuardIntent !== null ||
@@ -1249,7 +1422,15 @@ export function EditorShell() {
       // Let focused text/number inputs handle their own undo/redo, copy/paste, and editing keys.
       if (isEditingInput) return;
 
-      if (e.code === "Space" && !mod && !e.altKey) {
+      // Space-pan ownership: never hijack Space from interactive elements
+      // (buttons, tree items, menu items, tabs, summaries...), where Space
+      // is the native activation key. Canvas/body keep space-pan.
+      const isInteractiveTarget =
+        target?.closest?.(
+          'button, a[href], input, select, textarea, [contenteditable="true"], [role="button"], [role="treeitem"], [role="menuitem"], [role="menuitemradio"], [role="tab"], [role="option"], summary',
+        ) != null;
+
+      if (e.code === "Space" && !mod && !e.altKey && !isInteractiveTarget) {
         e.preventDefault();
         if (!e.repeat) {
           setSpacePressed(true);
@@ -1419,12 +1600,32 @@ export function EditorShell() {
       try {
         eng.load_recovery_json(bundle.bundle_json);
         const parsedBundle = JSON.parse(bundle.bundle_json) as {
-          snapshot?: { created_at_unix_ms?: number | null };
+          snapshot?: {
+            created_at_unix_ms?: number | null;
+            undo_stack?: unknown[];
+            redo_stack?: unknown[];
+          };
         };
+        ackedUndoDepthRef.current = parsedBundle.snapshot?.undo_stack?.length ?? 0;
+        ackedRedoDepthRef.current = parsedBundle.snapshot?.redo_stack?.length ?? 0;
         const recoveredPath = bundle.file_path;
         const recoveredCreatedAt = parsedBundle.snapshot?.created_at_unix_ms ?? null;
-        currentFilePathRef.current = recoveredPath;
-        setCurrentFilePath(bundle.file_path);
+        // S13: the recovered path is informational metadata only. It must
+        // not become the save target or enable file autosave; the user
+        // picks (and thereby authorizes) a destination via the native
+        // dialog on first save. Crash-recovery journaling is unaffected.
+        setRecoveredFilePath(bundle.file_path);
+        if (
+          bundle.kind === "degraded" &&
+          bundle.original_snapshot_sha256 &&
+          bundle.original_document_id
+        ) {
+          degradedOriginalRef.current = {
+            originalDocumentId: bundle.original_document_id,
+            snapshotSha256: bundle.original_snapshot_sha256,
+            newDocumentId: bundle.document_id,
+          };
+        }
         createdAtUnixMsRef.current = recoveredCreatedAt;
         setCreatedAtUnixMs(recoveredCreatedAt);
         const recoveredView = syncViewFromEngine(eng);
@@ -1446,8 +1647,12 @@ export function EditorShell() {
         );
         sessionGenerationRef.current = discardGeneration;
         await recoveryRetireDocumentNative(bundle.document_id, discardGeneration);
+        setRecoveredFilePath(null);
+        degradedOriginalRef.current = null;
         setPendingRecovery(null);
         txSinceCheckpointRef.current = 0;
+        ackedUndoDepthRef.current = 0;
+        ackedRedoDepthRef.current = 0;
         await activateNativeRecoverySession(eng, null, null);
         setNativeSessionReady(true);
       } catch (err) {
@@ -1468,7 +1673,7 @@ export function EditorShell() {
       if (!eng) throw new Error("Editor engine is not initialized");
       await activateNativeRecoverySession(
         eng,
-        currentFilePathRef.current,
+        currentFilePathRef.current ?? recoveredFilePathRef.current,
         createdAtUnixMsRef.current,
       );
       setNativeSessionReady(true);
@@ -1487,6 +1692,18 @@ export function EditorShell() {
     setRenderPref(nextPreference);
     setGpuManualRetrySignal((signal) => signal + 1);
   };
+
+  if (startupError) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-zinc-950 p-6 text-center text-sm text-zinc-300">
+        <h1 className="text-lg font-semibold text-white">Failed to start Vekta</h1>
+        <p className="max-w-lg text-zinc-400">{startupError}</p>
+        <Button variant="default" onClick={() => window.location.reload()}>
+          Reload
+        </Button>
+      </div>
+    );
+  }
 
   if (!engine || !view) {
     return (
@@ -2030,13 +2247,42 @@ export function EditorShell() {
                 role="menu"
                 aria-label="Object context menu"
                 data-editor-context-menu
+                ref={(el) => {
+                  if (el) {
+                    el.querySelector<HTMLButtonElement>(
+                      '[role="menuitem"]:not(:disabled)',
+                    )?.focus();
+                  }
+                }}
                 className="fixed z-50 min-w-44 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
                 style={{ left: contextMenuPosition.x, top: contextMenuPosition.y }}
                 onKeyDown={(event) => {
+                  const items = Array.from(
+                    event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                      '[role="menuitem"]:not(:disabled)',
+                    ),
+                  );
+                  const currentIndex = items.indexOf(event.target as HTMLButtonElement);
                   if (event.key === "Escape") {
                     event.preventDefault();
                     event.stopPropagation();
                     setContextMenuPosition(null);
+                  } else if (event.key === "ArrowDown" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[(currentIndex + 1) % items.length]?.focus();
+                  } else if (event.key === "ArrowUp" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[(currentIndex - 1 + items.length) % items.length]?.focus();
+                  } else if (event.key === "Home" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[0]?.focus();
+                  } else if (event.key === "End" && items.length > 0) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    items[items.length - 1]?.focus();
                   }
                 }}
               >
@@ -2251,11 +2497,37 @@ export function EditorShell() {
       <Dialog open={pendingRecovery !== null}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Recover unsaved work?</DialogTitle>
+            <DialogTitle>
+              {pendingRecovery?.kind === "degraded"
+                ? "Recover snapshot copy?"
+                : "Recover unsaved work?"}
+            </DialogTitle>
             <DialogDescription>
-              Vekta found an unretired recovery journal from a previous session
-              {pendingRecovery?.file_path ? ` (${pendingRecovery.file_path})` : " (Untitled)"}.
-              Restore your uncommitted changes or discard them?
+              {pendingRecovery?.kind === "degraded" ? (
+                <>
+                  Vekta found a recovery snapshot
+                  {pendingRecovery?.file_path
+                    ? ` (${pendingRecovery.file_path})`
+                    : " (Untitled)"}{" "}
+                  that cannot be fully restored (
+                  {pendingRecovery.degraded_reason === "budget_exhausted"
+                    ? "its history exceeds the supported recovery budget"
+                    : pendingRecovery.degraded_reason === "history_invalid"
+                      ? "its undo history is invalid"
+                      : "its recovery journal is invalid"}
+                  ). Restoring it opens the last valid snapshot (revision{" "}
+                  {pendingRecovery.original_revision ?? "?"}) as a separate document: journal
+                  changes after that revision may be missing, undo history will start empty, and
+                  saving requires choosing a destination with Save As. The original recovery files
+                  are preserved.
+                </>
+              ) : (
+                <>
+                  Vekta found an unretired recovery journal from a previous session
+                  {pendingRecovery?.file_path ? ` (${pendingRecovery.file_path})` : " (Untitled)"}.
+                  Restore your uncommitted changes or discard them?
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2263,7 +2535,53 @@ export function EditorShell() {
               Discard
             </Button>
             <Button variant="default" onClick={() => void handleRecoverSession(true)}>
-              Recover
+              {pendingRecovery?.kind === "degraded" ? "Recover snapshot copy" : "Recover"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Original-evidence retirement prompt (after first save of a degraded recovery) */}
+      <Dialog open={showRetireOriginalPrompt}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Remove original recovery files?</DialogTitle>
+            <DialogDescription>
+              The recovered document is saved. The original pre-recovery files are no longer needed
+              and can be removed. Keeping them is always safe.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setShowRetireOriginalPrompt(false);
+                degradedOriginalRef.current = null;
+              }}
+            >
+              Keep files
+            </Button>
+            <Button
+              variant="default"
+              onClick={() => {
+                const degraded = degradedOriginalRef.current;
+                setShowRetireOriginalPrompt(false);
+                if (!degraded) return;
+                void (async () => {
+                  try {
+                    await retireOriginalRecoveryNative({
+                      documentId: degraded.originalDocumentId,
+                      snapshotSha256: degraded.snapshotSha256,
+                      newDocumentId: degraded.newDocumentId,
+                    });
+                    degradedOriginalRef.current = null;
+                  } catch (err) {
+                    setStatusError(err instanceof Error ? err.message : String(err));
+                  }
+                })();
+              }}
+            >
+              Remove original files
             </Button>
           </DialogFooter>
         </DialogContent>

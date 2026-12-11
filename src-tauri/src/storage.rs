@@ -11,11 +11,20 @@ use std::cell::Cell;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use vekta_core::{
-    AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_RECOVERY_JOURNAL_BYTES,
-    MAX_RECOVERY_SNAPSHOT_BYTES, MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot,
-    TransactionId, VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive,
-    sha256_hex, validate_recovery_records, write_vekta_archive,
+    AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_ASSET_BYTES,
+    MAX_RECOVERY_BUNDLE_BYTES, MAX_RECOVERY_JOURNAL_BYTES, MAX_RECOVERY_SNAPSHOT_BYTES,
+    MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot, RecoveryWorkMeter, TransactionId,
+    VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive, sha256_hex,
+    validate_recovery_records, write_vekta_archive,
 };
+
+/// Bound for the staged-asset index file itself. At ~150 bytes per entry
+/// this admits far more assets than any realistic document embeds while
+/// keeping index parsing memory-bounded independently of payload sizes.
+const MAX_RECOVERY_ASSET_INDEX_BYTES: usize = 16 * 1024 * 1024;
+/// Bound for `active.json` reads (4.4): the meta file is a few hundred
+/// bytes of JSON; anything larger is corrupt or hostile.
+const MAX_RECOVERY_ACTIVE_META_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -78,6 +87,19 @@ pub struct PendingRecoveryBundle {
     pub file_path: Option<String>,
     pub snapshot: RecoverySnapshot,
     pub journal_text: String,
+    /// Present iff this bundle is a degraded (snapshot-only) recovery
+    /// prepared under a fresh document identity (PR 4C).
+    pub degraded: Option<DegradedRecoveryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DegradedRecoveryInfo {
+    pub reason: vekta_core::DegradedRecoveryReason,
+    pub original_document_id: DocumentId,
+    pub original_revision: u64,
+    /// SHA-256 of the original snapshot file bytes at preparation time;
+    /// re-verified immediately before any retirement of the original.
+    pub original_snapshot_sha256: String,
 }
 
 #[must_use]
@@ -115,6 +137,113 @@ fn read_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, S
         ))));
     }
     Ok(bytes)
+}
+
+fn asset_aggregate_error() -> StorageError {
+    StorageError::Core(CoreError::RecoveryError(format!(
+        "recovery assets exceed the maximum aggregate size of {MAX_RECOVERY_BUNDLE_BYTES} bytes"
+    )))
+}
+
+/// Accepts only the canonical digest representation the writer produces:
+/// exactly 64 lowercase hex characters (a SHA-256 hex digest). Keys are
+/// validated before any filesystem path is constructed from them.
+fn validate_asset_digest_key(digest: &str) -> Result<(), StorageError> {
+    let canonical = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !canonical {
+        return Err(StorageError::Core(CoreError::RecoveryError(format!(
+            "invalid recovery asset digest key: {digest:?}"
+        ))));
+    }
+    Ok(())
+}
+
+/// Lists generation directories (`assets.staging-<ts>` / `assets.backup-<ts>`)
+/// newest first. Unparseable suffixes sort last (by name).
+fn list_asset_generation_dirs(doc_dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut generations: Vec<(u64, String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(doc_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(suffix) = name.strip_prefix(prefix) {
+                let ts = suffix.parse::<u64>().unwrap_or(0);
+                generations.push((ts, name, path));
+            }
+        }
+    }
+    generations.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    generations.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// Loads and fully validates one asset generation directory: bounded
+/// index read, digest-key validation before any payload path is built,
+/// per-asset and aggregate byte bounds, regular-file requirement
+/// (symlinks/junctions rejected), manifest size/digest verification.
+fn load_assets_from_dir(dir: &Path) -> Result<BTreeMap<String, (String, Vec<u8>)>, StorageError> {
+    let index_bytes = read_bounded(
+        &dir.join("index.json"),
+        MAX_RECOVERY_ASSET_INDEX_BYTES,
+        "recovery asset index",
+    )?;
+    let index: BTreeMap<String, AssetManifestEntry> = serde_json::from_slice(&index_bytes)?;
+
+    let mut total_bytes: u64 = 0;
+    for (digest, entry) in &index {
+        validate_asset_digest_key(digest)?;
+        if entry.sha256 != *digest {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery asset index entry {digest} declares mismatched sha256"
+            ))));
+        }
+        if entry.byte_len > MAX_ASSET_BYTES {
+            return Err(aggregate_or_oversized(digest));
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.byte_len)
+            .ok_or_else(asset_aggregate_error)?;
+        if total_bytes > MAX_RECOVERY_BUNDLE_BYTES as u64 {
+            return Err(asset_aggregate_error());
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (digest, entry) in &index {
+        let path = dir.join(digest);
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery asset {digest} is not a regular file"
+            ))));
+        }
+        let bytes = read_bounded(&path, MAX_ASSET_BYTES as usize, "recovery asset payload")?;
+        if bytes.len() as u64 != entry.byte_len {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery asset {digest} size does not match index manifest"
+            ))));
+        }
+        if sha256_hex(&bytes) != *digest {
+            return Err(StorageError::Core(CoreError::AssetIntegrityMismatch {
+                sha256: digest.clone(),
+            }));
+        }
+        out.insert(digest.clone(), (entry.mime_type.clone(), bytes));
+    }
+    Ok(out)
+}
+
+fn aggregate_or_oversized(digest: &str) -> StorageError {
+    StorageError::Core(CoreError::RecoveryError(format!(
+        "recovery asset {digest} exceeds the maximum asset size of {MAX_ASSET_BYTES} bytes"
+    )))
 }
 
 /// Validates that a user document path uses the `.vekta` extension.
@@ -199,6 +328,15 @@ pub fn save_vekta_file_with_assets_fenced(
 
     let (temp, saved) =
         prepare_vekta_archive(dest, document, app_version, existing_created_at, assets)?;
+    // 4.5: identity of the exact archive we are about to persist. The
+    // post-persist fingerprint must match THIS, never merely whatever a
+    // later external writer left at the destination.
+    let expected_fingerprint = fingerprint_file(temp.path())?.ok_or_else(|| {
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "prepared archive disappeared before persistence",
+        ))
+    })?;
     let current = fingerprint_file(dest)?;
     if current != observed {
         return Ok(FencedSaveResult::Conflict {
@@ -206,12 +344,22 @@ pub fn save_vekta_file_with_assets_fenced(
         });
     }
     let saved = persist_vekta_archive(dest, temp, saved)?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if FORCE_POST_PERSIST_REPLACEMENT.with(Cell::get) {
+        fs::write(dest, b"external replacement")?;
+    }
     let fingerprint = fingerprint_file(dest)?.ok_or_else(|| {
         StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "saved document disappeared before fingerprinting",
         ))
     })?;
+    if fingerprint != expected_fingerprint {
+        return Err(StorageError::Io(std::io::Error::other(format!(
+            "saved document changed during save: expected fingerprint {expected_fingerprint}, \
+             found {fingerprint}; the save is not confirmed and the document remains unsaved"
+        ))));
+    }
     Ok(FencedSaveResult::Saved { saved, fingerprint })
 }
 
@@ -293,6 +441,26 @@ where
     F: FnOnce() -> T,
 {
     FORCE_PERSIST_FAILURE.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static FORCE_POST_PERSIST_REPLACEMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with an external replacement of the destination injected
+/// immediately after persist (4.5 fault state), then restores the flag.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn with_forced_post_persist_replacement<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    FORCE_POST_PERSIST_REPLACEMENT.with(|flag| {
         let previous = flag.replace(true);
         let result = f();
         flag.set(previous);
@@ -403,7 +571,11 @@ impl RecoveryStore {
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(path)?;
+        let bytes = read_bounded(
+            &path,
+            MAX_RECOVERY_ACTIVE_META_BYTES,
+            "active recovery metadata",
+        )?;
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
@@ -547,7 +719,12 @@ impl RecoveryStore {
                 truncated_tail: false,
             }
         };
-        let existing = validate_recovery_records(&parsed.records, doc_id, base_rev)?;
+        let existing = validate_recovery_records(
+            &parsed.records,
+            doc_id,
+            base_rev,
+            &mut RecoveryWorkMeter::new(),
+        )?;
 
         // If a prior crash left an incomplete trailing line or missing newline, sanitize the journal
         // atomically before appending so future writes never turn it into a corrupt middle line.
@@ -584,7 +761,12 @@ impl RecoveryStore {
             }
         }
         let all_records: Vec<RecoveryRecord> = records_by_id.into_values().collect();
-        let validated = validate_recovery_records(&all_records, doc_id, base_rev)?;
+        let validated = validate_recovery_records(
+            &all_records,
+            doc_id,
+            base_rev,
+            &mut RecoveryWorkMeter::new(),
+        )?;
         let existing_ids: HashSet<TransactionId> = existing
             .iter()
             .map(|record| record.transaction_id)
@@ -613,6 +795,24 @@ impl RecoveryStore {
         Ok(compute_contiguous_revision(base_rev, &revisions))
     }
 
+    /// Binding guard (4.2): the revision a checkpoint claims to cover must
+    /// equal the snapshot document's actual revision, checked before any
+    /// snapshot replacement or journal trimming. A mismatch would either
+    /// trim records the written snapshot does not cover (data loss) or
+    /// write a snapshot inconsistent with its journal metadata.
+    fn require_checkpoint_binding(
+        snapshot: &RecoverySnapshot,
+        checkpoint_revision: u64,
+    ) -> Result<(), StorageError> {
+        if snapshot.document.revision != checkpoint_revision {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "checkpoint revision mismatch: metadata {checkpoint_revision} != snapshot revision {}",
+                snapshot.document.revision
+            ))));
+        }
+        Ok(())
+    }
+
     fn trim_journal_up_to(&self, doc_id: DocumentId, revision: u64) -> Result<(), StorageError> {
         let journal_path = self.journal_path(doc_id);
         if !journal_path.exists() {
@@ -625,7 +825,12 @@ impl RecoveryStore {
         )?;
         let records = parse_recovery_journal_bytes_checked(&bytes)?.records;
         if let Some(snapshot) = self.disk_snapshot(doc_id)? {
-            validate_recovery_records(&records, doc_id, snapshot.document.revision)?;
+            validate_recovery_records(
+                &records,
+                doc_id,
+                snapshot.document.revision,
+                &mut RecoveryWorkMeter::new(),
+            )?;
         }
         let mut retained_lines = String::new();
         for rec in records {
@@ -657,6 +862,7 @@ impl RecoveryStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.require_generation(doc_id, generation)?;
+        Self::require_checkpoint_binding(new_snapshot, saved_revision)?;
 
         if let Some(disk_snap) = self.disk_snapshot(doc_id)?
             && disk_snap.document.revision > saved_revision
@@ -686,6 +892,7 @@ impl RecoveryStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.require_generation(doc_id, generation)?;
+        Self::require_checkpoint_binding(new_snapshot, checkpoint_revision)?;
 
         if let Some(disk_snap) = self.disk_snapshot(doc_id)?
             && disk_snap.document.revision >= checkpoint_revision
@@ -715,7 +922,11 @@ impl RecoveryStore {
         }
         let active_path = self.active_meta_path();
         if active_path.exists()
-            && let Ok(bytes) = fs::read(&active_path)
+            && let Ok(bytes) = read_bounded(
+                &active_path,
+                MAX_RECOVERY_ACTIVE_META_BYTES,
+                "active recovery metadata",
+            )
             && let Ok(meta) = serde_json::from_slice::<ActiveRecoveryMeta>(&bytes)
             && meta.document_id == doc_id
         {
@@ -738,9 +949,20 @@ impl RecoveryStore {
     ) -> Result<(), StorageError> {
         let dir = self.assets_dir(doc_id);
         if assets.is_empty() {
+            // Swap-aside-then-delete (same state machine as the non-empty
+            // path): an interruption leaves either the previous valid set
+            // (backup) or the completed empty set — never a torn directory.
             if dir.exists() {
-                fs::remove_dir_all(&dir)?;
+                let backup_dir = self
+                    .doc_dir(doc_id)
+                    .join(format!("assets.backup-{}", now_unix_ms()));
+                if backup_dir.exists() {
+                    fs::remove_dir_all(&backup_dir)?;
+                }
+                fs::rename(&dir, &backup_dir)?;
+                fs::remove_dir_all(&backup_dir)?;
             }
+            self.cleanup_stale_asset_dirs(doc_id);
             return Ok(());
         }
 
@@ -794,33 +1016,93 @@ impl RecoveryStore {
         if backup_dir.exists() {
             let _ = fs::remove_dir_all(&backup_dir);
         }
+        self.cleanup_stale_asset_dirs(doc_id);
         Ok(())
     }
 
-    /// Loads staged embedded assets from `<recovery>/<doc_id>/assets/` if present.
+    /// Removes superseded staging/backup generations after a new asset set
+    /// has been activated. Best-effort: failures are logged, never fatal,
+    /// and never touch the activated `assets/` directory.
+    fn cleanup_stale_asset_dirs(&self, doc_id: DocumentId) {
+        let doc_dir = self.doc_dir(doc_id);
+        for prefix in ["assets.staging-", "assets.backup-"] {
+            for stale in list_asset_generation_dirs(&doc_dir, prefix) {
+                if let Err(err) = fs::remove_dir_all(&stale) {
+                    eprintln!(
+                        "vekta recovery: failed to clean stale asset generation '{}': {err}",
+                        stale.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Loads staged embedded assets, resolving crash-interrupted staging
+    /// states deterministically:
+    /// 1. `assets/` itself, fully validated;
+    /// 2. otherwise the newest valid `assets.backup-*` (previous activated set);
+    /// 3. otherwise the newest valid `assets.staging-*`, adopted by rename
+    ///    (a fully written but never-activated set);
+    /// 4. otherwise an explicit error if any generation exists (assets were
+    ///    expected but none is recoverable — never a silent empty result);
+    /// 5. otherwise (nothing was ever staged) an empty map.
+    ///
+    /// Directory renames are atomic on the same Windows volume; they do
+    /// not by themselves guarantee power-loss durability of file contents.
     pub fn load_staged_assets(
         &self,
         doc_id: DocumentId,
     ) -> Result<BTreeMap<String, (String, Vec<u8>)>, StorageError> {
+        let doc_dir = self.doc_dir(doc_id);
         let dir = self.assets_dir(doc_id);
-        if !dir.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let index_path = dir.join("index.json");
-        let index: BTreeMap<String, AssetManifestEntry> =
-            serde_json::from_slice(&fs::read(&index_path)?)?;
-        let mut out = BTreeMap::new();
-        for (digest, entry) in index {
-            let bytes = fs::read(dir.join(&digest))?;
-            let actual = sha256_hex(&bytes);
-            if actual != digest {
-                return Err(StorageError::Core(CoreError::AssetIntegrityMismatch {
-                    sha256: digest,
-                }));
+        let backups = list_asset_generation_dirs(&doc_dir, "assets.backup-");
+        let stagings = list_asset_generation_dirs(&doc_dir, "assets.staging-");
+
+        match load_assets_from_dir(&dir) {
+            Ok(map) => Ok(map),
+            Err(current_err) => {
+                for candidate in &backups {
+                    if let Ok(map) = load_assets_from_dir(candidate) {
+                        eprintln!(
+                            "vekta recovery: recovered staged assets from backup {}",
+                            candidate.display()
+                        );
+                        return Ok(map);
+                    }
+                }
+                for candidate in &stagings {
+                    if let Ok(map) = load_assets_from_dir(candidate) {
+                        self.adopt_staged_assets(candidate, &dir, &doc_dir);
+                        eprintln!(
+                            "vekta recovery: adopted completed staged assets from {}",
+                            candidate.display()
+                        );
+                        return Ok(map);
+                    }
+                }
+                if dir.exists() || !backups.is_empty() || !stagings.is_empty() {
+                    return Err(current_err);
+                }
+                Ok(BTreeMap::new())
             }
-            out.insert(digest, (entry.mime_type, bytes));
         }
-        Ok(out)
+    }
+
+    fn adopt_staged_assets(&self, staging: &Path, dir: &Path, doc_dir: &Path) {
+        let adopt = |dir: &Path| -> Result<(), StorageError> {
+            if dir.exists() {
+                let backup = doc_dir.join(format!("assets.backup-{}", now_unix_ms()));
+                fs::rename(dir, &backup)?;
+            }
+            fs::rename(staging, dir)?;
+            Ok(())
+        };
+        if let Err(err) = adopt(dir) {
+            eprintln!(
+                "vekta recovery: failed to adopt staged assets '{}': {err}",
+                staging.display()
+            );
+        }
     }
 
     fn load_bundle_for_doc(
@@ -839,6 +1121,14 @@ impl RecoveryStore {
                 "recovery snapshot document_id does not match its directory".to_string(),
             )));
         }
+        // PR 4C: scene validity is the degraded-eligibility floor. An
+        // invalid scene is never eligible and keeps the existing corrupt
+        // handling (upstream quarantine) unchanged.
+        snapshot.validate_scene().map_err(StorageError::Core)?;
+        let eligibility = snapshot
+            .degraded_eligibility()
+            .map_err(StorageError::Core)?;
+
         let journal_path = self.journal_path(doc_id);
         let parsed = if journal_path.exists() {
             let journal_bytes = read_bounded(
@@ -846,11 +1136,37 @@ impl RecoveryStore {
                 MAX_RECOVERY_JOURNAL_BYTES,
                 "recovery journal",
             )?;
-            parse_recovery_journal_bytes_checked(&journal_bytes)?.records
+            match parse_recovery_journal_bytes_checked(&journal_bytes) {
+                Ok(parsed) => parsed.records,
+                Err(parse_err) => {
+                    let reason = if matches!(parse_err, CoreError::RecoveryBudgetExhausted { .. }) {
+                        vekta_core::DegradedRecoveryReason::BudgetExhausted
+                    } else {
+                        vekta_core::DegradedRecoveryReason::JournalInvalid
+                    };
+                    return self.prepare_degraded_bundle(&snapshot, reason, &snapshot_bytes);
+                }
+            }
         } else {
             Vec::new()
         };
-        EditorSession::from_recovery(snapshot.clone(), &parsed).map_err(StorageError::Core)?;
+
+        match EditorSession::from_recovery(snapshot.clone(), &parsed) {
+            Ok(_) => {}
+            Err(full_err) => {
+                let reason = match eligibility {
+                    vekta_core::DegradedEligibility::Degraded(reason) => reason,
+                    vekta_core::DegradedEligibility::FullRecoveryIntact => {
+                        if matches!(full_err, CoreError::RecoveryBudgetExhausted { .. }) {
+                            vekta_core::DegradedRecoveryReason::BudgetExhausted
+                        } else {
+                            vekta_core::DegradedRecoveryReason::JournalInvalid
+                        }
+                    }
+                };
+                return self.prepare_degraded_bundle(&snapshot, reason, &snapshot_bytes);
+            }
+        }
 
         let mut clean_journal_text = String::new();
         for rec in &parsed {
@@ -872,7 +1188,151 @@ impl RecoveryStore {
             file_path: snapshot.file_path.clone(),
             snapshot,
             journal_text: clean_journal_text,
+            degraded: None,
         }))
+    }
+
+    /// Prepares a degraded (snapshot-only) recovery bundle under a fresh
+    /// document identity (PR 4C design §3): verifies and transfers the
+    /// required assets first, then writes the rewritten snapshot under
+    /// the new id. The original snapshot/journal/assets are never
+    /// modified. Activation is deliberately left to the frontend's
+    /// consent path, so a declined prompt leaves only an inert,
+    /// scan-invisible orphan directory (cleaned on the next prep).
+    fn prepare_degraded_bundle(
+        &self,
+        snapshot: &RecoverySnapshot,
+        reason: vekta_core::DegradedRecoveryReason,
+        snapshot_bytes: &[u8],
+    ) -> Result<Option<PendingRecoveryBundle>, StorageError> {
+        let original_id = snapshot.document_id;
+        self.cleanup_orphaned_degraded_preps(original_id);
+
+        // Assets are part of the document's current state: if they cannot
+        // be located and verified, degradation aborts and the original
+        // error path (upstream) preserves evidence as corrupt-class.
+        let assets = self.load_staged_assets(original_id)?;
+
+        let new_id = DocumentId::new();
+        self.stage_assets(new_id, &assets)?;
+
+        let degraded_snapshot = snapshot.degraded_snapshot(new_id);
+        degraded_snapshot.validate()?;
+        let degraded_bytes = serde_json::to_vec(&degraded_snapshot)?;
+        if degraded_bytes.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "recovery snapshot exceeds the maximum size of {MAX_RECOVERY_SNAPSHOT_BYTES} bytes"
+            ))));
+        }
+        let new_dir = self.doc_dir(new_id);
+        fs::create_dir_all(&new_dir)?;
+        atomic_write_bytes(&self.snapshot_path(new_id), &degraded_bytes)?;
+        // Marker distinguishes prep orphans (declined prompts) from real
+        // recovery directories for cleanup; removed with the directory.
+        atomic_write_bytes(
+            &new_dir.join("degraded-prep.json"),
+            original_id.to_string().as_bytes(),
+        )?;
+
+        eprintln!(
+            "vekta recovery: prepared degraded snapshot-only recovery for {original_id} -> {new_id} ({reason:?})"
+        );
+        Ok(Some(PendingRecoveryBundle {
+            document_id: new_id,
+            file_path: snapshot.file_path.clone(),
+            snapshot: degraded_snapshot,
+            journal_text: String::new(),
+            degraded: Some(DegradedRecoveryInfo {
+                reason,
+                original_document_id: original_id,
+                original_revision: snapshot.document.revision,
+                original_snapshot_sha256: sha256_hex(snapshot_bytes),
+            }),
+        }))
+    }
+
+    /// Removes orphaned degraded-preparation directories from earlier
+    /// declined prompts: directories carrying the prep marker that are
+    /// neither the keep id nor the active-meta id. Best-effort.
+    fn cleanup_orphaned_degraded_preps(&self, keep_id: DocumentId) {
+        let active_id = self
+            .read_active_meta()
+            .ok()
+            .flatten()
+            .map(|meta| meta.document_id);
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(id) = serde_json::from_str::<DocumentId>(&format!("\"{name}\"")) else {
+                continue;
+            };
+            if id == keep_id || active_id == Some(id) {
+                continue;
+            }
+            if !path.join("degraded-prep.json").exists() {
+                continue;
+            }
+            if let Err(err) = fs::remove_dir_all(&path) {
+                eprintln!(
+                    "vekta recovery: failed to clean orphaned degraded prep '{}': {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Retires original recovery evidence after degraded recovery, only
+    /// when the recovered document is independently durable (its new
+    /// recovery snapshot exists and fully validates) and the original
+    /// snapshot file is byte-identical to preparation time. Refuses —
+    /// preserving evidence — on any mismatch or missing durability.
+    /// Caller (frontend) must additionally have obtained explicit user
+    /// confirmation before invoking this.
+    pub fn retire_original_evidence(
+        &self,
+        original_id: DocumentId,
+        expected_snapshot_sha256: &str,
+        new_id: DocumentId,
+    ) -> Result<(), StorageError> {
+        if original_id == new_id {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "original and recovered document ids must differ".to_string(),
+            )));
+        }
+        // Independent durability: the recovered identity has a complete,
+        // fully-valid recovery checkpoint on disk (disk_snapshot
+        // validates scene + history).
+        self.disk_snapshot(new_id)?.ok_or_else(|| {
+            StorageError::Core(CoreError::RecoveryError(
+                "recovered document has no durable recovery checkpoint".to_string(),
+            ))
+        })?;
+
+        let original_bytes = read_bounded(
+            &self.snapshot_path(original_id),
+            MAX_RECOVERY_SNAPSHOT_BYTES,
+            "recovery snapshot",
+        )?;
+        if sha256_hex(&original_bytes) != expected_snapshot_sha256 {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "original recovery evidence changed since degraded preparation; \
+                 refusing retirement"
+                    .to_string(),
+            )));
+        }
+        let dir = self.doc_dir(original_id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
     }
 
     fn quarantine_corrupt_path(&self, path: &Path) {
@@ -911,18 +1371,30 @@ impl RecoveryStore {
         let mut first_corrupt_error = None;
         let active_path = self.active_meta_path();
         if active_path.exists() {
-            match fs::read(&active_path)
-                .map_err(StorageError::from)
-                .and_then(|bytes| {
-                    serde_json::from_slice::<ActiveRecoveryMeta>(&bytes).map_err(StorageError::from)
-                }) {
+            match read_bounded(
+                &active_path,
+                MAX_RECOVERY_ACTIVE_META_BYTES,
+                "active recovery metadata",
+            )
+            .and_then(|bytes| {
+                serde_json::from_slice::<ActiveRecoveryMeta>(&bytes).map_err(StorageError::from)
+            }) {
                 Ok(meta) => match self.load_bundle_for_doc(meta.document_id) {
                     Ok(Some(bundle)) => return Ok(Some(bundle)),
                     Ok(None) => {}
                     Err(error) => {
+                        // Budget exhaustion is not corruption: preserve the
+                        // evidence in place (deterministically re-reported on
+                        // every attempt) instead of quarantining it away.
+                        let over_budget = matches!(
+                            error,
+                            StorageError::Core(CoreError::RecoveryBudgetExhausted { .. })
+                        );
                         first_corrupt_error = Some(error);
-                        self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
-                        self.quarantine_corrupt_path(&active_path);
+                        if !over_budget {
+                            self.quarantine_corrupt_path(&self.doc_dir(meta.document_id));
+                            self.quarantine_corrupt_path(&active_path);
+                        }
                     }
                 },
                 Err(error) => {
@@ -944,10 +1416,16 @@ impl RecoveryStore {
                         Ok(Some(bundle)) => return Ok(Some(bundle)),
                         Ok(None) => {}
                         Err(error) => {
+                            let over_budget = matches!(
+                                error,
+                                StorageError::Core(CoreError::RecoveryBudgetExhausted { .. })
+                            );
                             if first_corrupt_error.is_none() {
                                 first_corrupt_error = Some(error);
                             }
-                            self.quarantine_corrupt_path(&entry.path());
+                            if !over_budget {
+                                self.quarantine_corrupt_path(&entry.path());
+                            }
                         }
                     }
                 }

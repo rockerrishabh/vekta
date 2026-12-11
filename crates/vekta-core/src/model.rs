@@ -16,6 +16,18 @@ pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
 pub const MAX_DOCUMENT_NODES: usize = 100_000;
 pub const MAX_HIERARCHY_DEPTH: usize = 256;
 pub const MAX_DOCUMENT_GUIDES: usize = 100_000;
+/// Maximum magnitude for newly authored geometry values (positions and
+/// dimensions entering through commands). Derived from representation
+/// constraints, not aesthetics: core math is f64, but renderer encoding
+/// narrows to f32 (max ≈3.4e38) during transform composition, where sums
+/// and products of authored values occur. At 1e15 every such intermediate
+/// (≤ ~1e30 for pairwise products, ≤ ~3e15 for spans) stays far below the
+/// f32 ceiling, so authored geometry can never overflow into inf/NaN at
+/// encode time. This bounds *new* geometry only: persisted-document
+/// validation deliberately remains finite-only, so historical files with
+/// larger finite values still load, save, and round-trip (their editing
+/// to new extreme values is rejected at the command boundary).
+pub const MAX_GEOMETRY_MAGNITUDE: f64 = 1.0e15;
 
 fn default_true() -> bool {
     true
@@ -184,43 +196,36 @@ impl RgbaColor {
 
     /// Parses `#RRGGBB`, `#RRGGBBAA`, or `#RGB` hex strings.
     pub fn from_hex(input: &str) -> Result<Self, CoreError> {
-        let trimmed = input.trim().strip_prefix('#').unwrap_or(input.trim());
-        match trimmed.len() {
-            3 => {
-                let bytes = trimmed.as_bytes();
-                let parse_nib = |b: u8| -> Result<u8, CoreError> {
-                    let pair = [b, b];
-                    let s = std::str::from_utf8(&pair)
-                        .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                    u8::from_str_radix(s, 16)
-                        .map_err(|_| CoreError::InvalidColor(input.to_string()))
-                };
-                Ok(Self::rgb(
-                    parse_nib(bytes[0])?,
-                    parse_nib(bytes[1])?,
-                    parse_nib(bytes[2])?,
-                ))
-            }
-            6 => {
-                let r = u8::from_str_radix(&trimmed[0..2], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let g = u8::from_str_radix(&trimmed[2..4], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let b = u8::from_str_radix(&trimmed[4..6], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                Ok(Self::rgb(r, g, b))
-            }
-            8 => {
-                let r = u8::from_str_radix(&trimmed[0..2], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let g = u8::from_str_radix(&trimmed[2..4], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let b = u8::from_str_radix(&trimmed[4..6], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                let a = u8::from_str_radix(&trimmed[6..8], 16)
-                    .map_err(|_| CoreError::InvalidColor(input.to_string()))?;
-                Ok(Self::rgba(r, g, b, a))
-            }
+        let text = input.trim();
+        let trimmed = text.strip_prefix('#').unwrap_or(text);
+        // Branch on char count, never byte length: slicing a string at
+        // offsets derived from byte length panics when a multi-byte char
+        // makes the byte length coincide with a valid hex length.
+        let chars: Vec<char> = trimmed.chars().collect();
+        let parse_pair = |a: char, b: char| -> Result<u8, CoreError> {
+            let mut pair = String::with_capacity(2);
+            pair.push(a);
+            pair.push(b);
+            u8::from_str_radix(&pair, 16).map_err(|_| CoreError::InvalidColor(input.to_string()))
+        };
+        let parse_nib = |c: char| -> Result<u8, CoreError> { parse_pair(c, c) };
+        match chars.len() {
+            3 => Ok(Self::rgb(
+                parse_nib(chars[0])?,
+                parse_nib(chars[1])?,
+                parse_nib(chars[2])?,
+            )),
+            6 => Ok(Self::rgb(
+                parse_pair(chars[0], chars[1])?,
+                parse_pair(chars[2], chars[3])?,
+                parse_pair(chars[4], chars[5])?,
+            )),
+            8 => Ok(Self::rgba(
+                parse_pair(chars[0], chars[1])?,
+                parse_pair(chars[2], chars[3])?,
+                parse_pair(chars[4], chars[5])?,
+                parse_pair(chars[6], chars[7])?,
+            )),
             _ => Err(CoreError::InvalidColor(input.to_string())),
         }
     }
@@ -1032,13 +1037,37 @@ impl Document {
     #[must_use]
     pub fn dedup_selected_roots(&self, node_ids: &[NodeId]) -> Vec<NodeId> {
         let set: HashSet<NodeId> = node_ids.iter().copied().collect();
+        // For large selections, one derived parent map (built from the
+        // authoritative child lists, discarded on return) replaces a
+        // full-map parent scan per ancestor step. Measured crossover on
+        // a 10k-node document is between 1 and 10 selected roots; the
+        // scan path is retained below that threshold so small selections
+        // on huge documents pay no map-build cost. Behavior is identical
+        // on valid documents (unique ownership).
+        let parents: Option<HashMap<NodeId, NodeId>> = if node_ids.len() > 16 {
+            let mut map = HashMap::with_capacity(self.nodes.len());
+            for (id, node) in &self.nodes {
+                if let Some(children) = node.children() {
+                    for &cid in children {
+                        map.insert(cid, *id);
+                    }
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let parent_of = |id: NodeId| match &parents {
+            Some(map) => map.get(&id).copied(),
+            None => self.parent_of(id),
+        };
         let mut out = Vec::with_capacity(node_ids.len());
         let mut seen = HashSet::new();
         for &id in node_ids {
             if !seen.insert(id) {
                 continue;
             }
-            let mut ancestor = self.parent_of(id);
+            let mut ancestor = parent_of(id);
             let mut covered_by_ancestor = false;
             let mut visited = HashSet::new();
             while let Some(anc) = ancestor {
@@ -1049,7 +1078,7 @@ impl Document {
                     covered_by_ancestor = true;
                     break;
                 }
-                ancestor = self.parent_of(anc);
+                ancestor = parent_of(anc);
             }
             if !covered_by_ancestor {
                 out.push(id);
@@ -1114,10 +1143,17 @@ impl Document {
     }
 
     fn group_has_non_orthogonal_descendant(&self, node_id: NodeId) -> bool {
-        let Some(Node::Group(group)) = self.nodes.get(&node_id) else {
+        if !matches!(self.nodes.get(&node_id), Some(Node::Group(_))) {
+            return false;
+        }
+        self.container_has_non_orthogonal_descendant(node_id)
+    }
+
+    fn container_has_non_orthogonal_descendant(&self, node_id: NodeId) -> bool {
+        let Some(children) = self.nodes.get(&node_id).and_then(Node::children) else {
             return false;
         };
-        for &cid in &group.children {
+        for &cid in children {
             let Some(child) = self.nodes.get(&cid) else {
                 continue;
             };
@@ -1130,7 +1166,12 @@ impl Document {
             if !is_orthogonal_angle_deg(rot) {
                 return true;
             }
-            if matches!(child, Node::Group(_)) && self.group_has_non_orthogonal_descendant(cid) {
+            // Frames are traversed too: a rotated descendant inside a
+            // frame inside the group still shears under non-proportional
+            // group scaling (1.5b).
+            if matches!(child, Node::Group(_) | Node::Frame(_))
+                && self.container_has_non_orthogonal_descendant(cid)
+            {
                 return true;
             }
         }

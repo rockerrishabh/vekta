@@ -75,6 +75,7 @@ export function EditorCanvas({
 
   const cursorCssRef = useRef<{ x: number; y: number } | null>(null);
   const activeGestureRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
   const pageDimsRef = useRef({ width: pageWidth, height: pageHeight });
   useEffect(() => {
     pageDimsRef.current = { width: pageWidth, height: pageHeight };
@@ -207,6 +208,7 @@ export function EditorCanvas({
   const cancelActiveGesture = useCallback(() => {
     if (!activeGestureRef.current) return;
     activeGestureRef.current = false;
+    activePointerIdRef.current = null;
     try {
       engine.cancel_gesture();
     } catch (err) {
@@ -242,9 +244,11 @@ export function EditorCanvas({
   }, [refreshCanvasCursor, tool]);
 
   useEffect(() => {
-    // Fault-injection trigger (M02.5 gate 7): only present when the WASM
-    // engine was built with the `fault-injection` feature; a no-op in
-    // release builds, where the method does not exist.
+    // Fault-injection triggers (M02.5 gate 7) exist only in builds made
+    // with VITE_FAULT_INJECTION=1 (CI UI-test staging); production builds
+    // dead-code-eliminate them entirely (S16). The WASM method itself is
+    // additionally feature-gated inside the engine.
+    if (!import.meta.env.VITE_FAULT_INJECTION) return;
     const onFaultInjectionKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey && e.altKey && e.shiftKey) || e.code !== "KeyL") return;
       const inject = (engine as unknown as { force_device_loss?: () => boolean }).force_device_loss;
@@ -264,6 +268,7 @@ export function EditorCanvas({
   // Fires twice, spaced past the 500ms loss poll + reattach, so the second
   // loss exhausts bounded recovery and lands on the CPU fallback.
   useEffect(() => {
+    if (!import.meta.env.VITE_FAULT_INJECTION) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get("inject-device-loss") !== "1") return;
     const inject = (engine as unknown as { force_device_loss?: () => boolean }).force_device_loss;
@@ -349,7 +354,7 @@ export function EditorCanvas({
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
     const rect = container.getBoundingClientRect();
     const cssW = Math.max(1, rect.width);
     const cssH = Math.max(1, rect.height);
@@ -369,7 +374,7 @@ export function EditorCanvas({
           const curRect = containerRef.current?.getBoundingClientRect();
           const curW = Math.max(1, curRect?.width ?? cssW);
           const curH = Math.max(1, curRect?.height ?? cssH);
-          const curDpr = window.devicePixelRatio || 1;
+          const curDpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
           if (!hasFittedInitialPageRef.current) {
             engine.resize(curW, curH, curDpr);
             engine.fit_page(curW, curH);
@@ -451,7 +456,7 @@ export function EditorCanvas({
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
       const cssW = Math.max(1, entry.contentRect.width);
       const cssH = Math.max(1, entry.contentRect.height);
       canvas.width = Math.max(1, Math.round(cssW * dpr));
@@ -522,7 +527,9 @@ export function EditorCanvas({
     e: React.PointerEvent<HTMLCanvasElement>,
   ) => {
     if (e.button !== 0) return;
+    if (activePointerIdRef.current !== null) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
     activeGestureRef.current = true;
     try {
@@ -547,6 +554,7 @@ export function EditorCanvas({
   const handleRulerPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!activeGestureRef.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
     activeGestureRef.current = false;
+    activePointerIdRef.current = null;
     e.currentTarget.releasePointerCapture(e.pointerId);
     const { x, y } = getCanvasCoordsFromClient(e.clientX, e.clientY);
     let committed: boolean;
@@ -580,12 +588,16 @@ export function EditorCanvas({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
+    // Multi-pointer safety: a second pointer must not overwrite the
+    // in-flight gesture state (3.4).
+    if (activePointerIdRef.current !== null) return;
     if (e.button === 1) {
       // Suppress Chromium/WebView2 middle-click autoscroll indicator.
       e.preventDefault();
     }
     e.currentTarget.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
     engine.set_space_pan(spacePressed);
@@ -618,6 +630,7 @@ export function EditorCanvas({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activeGestureRef.current && e.pointerId !== activePointerIdRef.current) return;
     // Runs directly in WASM with zero Tauri IPC calls during pointer moves/drags.
     const { x, y } = getLocalCoords(e);
     cursorCssRef.current = { x, y };
@@ -628,7 +641,9 @@ export function EditorCanvas({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!activeGestureRef.current) return;
+    if (e.pointerId !== activePointerIdRef.current) return;
     activeGestureRef.current = false;
+    activePointerIdRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }

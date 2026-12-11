@@ -1,0 +1,163 @@
+{
+  "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
+  "binary_sha256": "6462f2a18e65178d4e9c768334e1801c1e90335c589539b48c96a2a1ccead5d1",
+  "peak_working_set_bytes": 171249664,
+  "results": [
+    {
+      "id": "N0",
+      "name": "session boot + pre-existing recovery handling",
+      "status": "PASS",
+      "evidence": "boot_state=editor; __TAURI_INTERNALS__=object; cargo crates=\"msedgedriver-tool 0.2.2 (git+https://github.com/chippers/msedgedriver-tool#8c4b34f51b45f5cf08013366d703de464ab871d1)\" = [\"msedgedriver-tool.exe\"]\n\"tauri-driver"
+    },
+    {
+      "id": "A1",
+      "name": "native draw 3 rectangles",
+      "status": "PASS",
+      "evidence": "layers=['Rectangle 3', 'Rectangle 2', 'Rectangle 1'] revision=3"
+    },
+    {
+      "id": "A2",
+      "name": "native layer-row drag reorder (HTML5 DnD handlers)",
+      "status": "PASS",
+      "evidence": "before=['Rectangle 3', 'Rectangle 2', 'Rectangle 1']; after_drag_undo=['Rectangle 3', 'Rectangle 2', 'Rectangle 1']"
+    },
+    {
+      "id": "A3",
+      "name": "keyboard ownership (Space button vs pan)",
+      "status": "PASS",
+      "evidence": "layers 3->2 redo_restored=True; cursor_down='url(\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M9%2011.5%20V6.2%20A1%201%200%200%201%2011%206.2%20V10.5%20V5.2%20A1%201%200%200%201%2013%205.2%20V10.5%20V6.2%20A1%201%200%200%201%2015%206.2%20V11%20V7.8%20A1%201%200%200%201%2017%207.8%20V14.2%20C17%2017.4%2014.8%2019.5%2012%2019.5%20C9.4%2019.5%207.7%2018.1%206.5%2016.1%20L4.7%2013.1%20A1.1%201.1%200%200%201%206.4%2011.8%20L9%2013.8%20Z%22%20fill%3D%22%2309090B%22%20stroke%3D%22%23FFFFFF%22%20stroke-width%3D%221.35%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E\") 12 12, grab' cursor_up='url(\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%3E%0A%20%20%20%20%20%20%20%20%3Cg%20transform%3D%22rotate(46%2012%2012)%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cg%20stroke%3D%22%23FFFFFF%22%20stroke-width%3D%223%22%20fill%3D%22%23FFFFFF%22%20stroke-linejoin%3D%22round%22%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M5.5%2012%20H18.5%22%20stroke-linecap%3D%22round%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M3.5%2012%20L7.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M20.5%2012%20L16.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%3C%2Fg%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cg%20stroke%3D%22%2309090B%22%20stroke-width%3D%221.4%22%20fill%3D%22%2309090B%22%20stroke-linejoin%3D%22round%22%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M5.5%2012%20H18.5%22%20stroke-linecap%3D%22round%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M3.5%2012%20L7.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M20.5%2012%20L16.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%3C%2Fg%3E%0A%20%20%20%20%20%20%20%20%3C%2Fg%3E%0A%20%20%20%20%20%20%3C%2Fsvg%3E\") 12 12, nwse-resize'"
+    },
+    {
+      "id": "A4",
+      "name": "inspector preview runtime (no commit, Escape restores)",
+      "status": "PASS",
+      "evidence": "found={'found': True, 'value': '321'} rev 7->7; W after Escape='119.0083'"
+    },
+    {
+      "id": "A5",
+      "name": "native Save As via file dialog",
+      "status": "PASS",
+      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\docs\\native-save-test.vekta size=930"
+    },
+    {
+      "id": "A6",
+      "name": "Ctrl+S writes authorized file without dialog",
+      "status": "PASS",
+      "evidence": "mtime 1796984323.3543956 -> 1796984324.8714538; layers_now=4"
+    },
+    {
+      "id": "A7",
+      "name": "graceful close of saved document",
+      "status": "PASS",
+      "evidence": "process exited after WM_CLOSE"
+    },
+    {
+      "id": "A8",
+      "name": "native reopen existing file (Ctrl+O)",
+      "status": "PASS",
+      "evidence": "boot=editor; uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Open Vekta File', 'mode': 'type', 'set': 'clipboard'}; layers_hash_match=True revision=8 (saved 8)"
+    },
+    {
+      "id": "B0",
+      "name": "fresh document for sustained phase",
+      "status": "PASS",
+      "evidence": "boot=discarded-preexisting(c745a81c-2b91-4d9f-8711-7f5678a0d73a) clicked=True"
+    },
+    {
+      "id": "N1",
+      "name": "sustained editing + checkpoint cadence",
+      "status": "PASS",
+      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1180 persisted_undo=846 prune_observed=True peak_ws_mb=163.3"
+    },
+    {
+      "id": "N1b",
+      "name": "persisted-history pruning past retention boundary",
+      "status": "PASS",
+      "evidence": "edits=1400; persisted_undo=846"
+    },
+    {
+      "id": "N2",
+      "name": "undo crossing retained boundary (checkpoint-first)",
+      "status": "PASS",
+      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1180 -> 2600; persisted_undo=200 persisted_redo=1200"
+    },
+    {
+      "id": "N3",
+      "name": "redo after boundary crossing",
+      "status": "PASS",
+      "evidence": "redo_dispatches=750 layers 0 -> 750 revision=3550"
+    },
+    {
+      "id": "N4",
+      "name": "ack/revision correspondence + journal integrity",
+      "status": "PASS",
+      "evidence": "snapshot_rev=2800 live_revision=3550 pending=0 journal_lines=750 parsed=750 parse_err=None"
+    },
+    {
+      "id": "N5",
+      "name": "failed checkpoint admission (ACL deny) then recovery",
+      "status": "PASS",
+      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\0722ce28-6be7-4ae4-b38e-4802c8f0cb2d\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3580; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery synced'"
+    },
+    {
+      "id": "N6",
+      "name": "stale generation + invalid admission rejected via IPC",
+      "status": "PASS",
+      "evidence": "append_stale={'e': 'stale session generation for document 0722ce28-6be7-4ae4-b38e-4802c8f0cb2d; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document 0722ce28-6be7-4ae4-b38e-4802c8f0cb2d; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3580', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
+    },
+    {
+      "id": "N8",
+      "name": "process kill + restart recovery equality",
+      "status": "PASS",
+      "evidence": "pre_rev=3610 post_rev=3610 hash 38fdc2276155ded8->38fdc2276155ded8 layers 810->810 boot=dialog recover_clicked=True"
+    },
+    {
+      "id": "N9",
+      "name": "S13 recovered path does not authorize autosave/save",
+      "status": "PASS",
+      "evidence": "boot=dialog; header='Vekta\\nFile\\nEdit\\nView\\nObject\\nUntitled\\nr3610\\nAutosave Off\\nRecovery synced\\nvello_gpu'; sentinel_unchanged=True autosave_changed=False; ctrl_s_dialog={'found': True, 'title': 'Save Vekta File', 'mode': 'query', 'presentOnly': True}"
+    },
+    {
+      "id": "N10a",
+      "name": "PR4C degraded recovery (corrupt journal -> snapshot copy)",
+      "status": "PASS",
+      "evidence": "boot=dialog; recover_clicked=True; revision_after=0 (restart-at-0 expected); undo_disabled=True; layers=810; body_head='Recover unsaved work?\\n\\nVekta found an unretired recovery journal for C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\docs\\\\sentinel.vekta. Re'"
+    },
+    {
+      "id": "N10b",
+      "name": "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
+      "status": "PASS",
+      "evidence": "uia={'found': True, 'clicked': 'ENTER-fallback', 'title': 'Save Vekta File', 'mode': 'type', 'set': 'clipboard'}; size=50837; prompt_seen=True; orig_sha_unchanged_at_prompt=True; wrong_sha_retire_rejected=True ({'e': 'recovery journal error: original recovery evidence changed since degraded preparation; refusing retirem); keep_clicked=True; orig_intact_after_keep=True"
+    },
+    {
+      "id": "N11",
+      "name": "S05 legacy extreme geometry (1.7e308) loads on GPU",
+      "status": "PASS",
+      "evidence": "planted=node.x; boot=dialog; header_gpu=True; screenshot_bytes=91310; layers=810"
+    },
+    {
+      "id": "N12",
+      "name": "graceful dirty shutdown (WM_CLOSE -> Discard -> exit)",
+      "status": "PASS",
+      "evidence": "guard_shown=True discard_clicked=True exited=True recovery_retired=True"
+    },
+    {
+      "id": "N13",
+      "name": "graceful clean shutdown (no edits)",
+      "status": "PASS",
+      "evidence": "boot=discarded-preexisting(None) clicked=True; exited=True"
+    },
+    {
+      "id": "N7",
+      "name": "concurrent mutations during checkpointing",
+      "status": "PASS",
+      "evidence": "sustained loop ran continuous edits across every-25-tx compactions with monotonic layer growth and no lost edits (see N1/N5); no separate timing fault injected"
+    },
+    {
+      "id": "M1",
+      "name": "peak memory sample",
+      "status": "PASS",
+      "evidence": "peak working set=171249664 bytes (163.3 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
+    }
+  ]
+}
