@@ -354,7 +354,7 @@ export function EditorCanvas({
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
     const rect = container.getBoundingClientRect();
     const cssW = Math.max(1, rect.width);
     const cssH = Math.max(1, rect.height);
@@ -374,7 +374,7 @@ export function EditorCanvas({
           const curRect = containerRef.current?.getBoundingClientRect();
           const curW = Math.max(1, curRect?.width ?? cssW);
           const curH = Math.max(1, curRect?.height ?? cssH);
-          const curDpr = window.devicePixelRatio || 1;
+          const curDpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
           if (!hasFittedInitialPageRef.current) {
             engine.resize(curW, curH, curDpr);
             engine.fit_page(curW, curH);
@@ -456,7 +456,7 @@ export function EditorCanvas({
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
       const cssW = Math.max(1, entry.contentRect.width);
       const cssH = Math.max(1, entry.contentRect.height);
       canvas.width = Math.max(1, Math.round(cssW * dpr));
