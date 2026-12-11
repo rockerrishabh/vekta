@@ -4,6 +4,17 @@ Design groundwork for M03 features (paths/pen, text). **No M03 feature
 is implemented here.** This document records the seams new work must
 use, the compatibility rules it must obey, and the entry/exit gates.
 
+**Status (2026-12-11): entry gates met; rules 1–5 adopted.** The
+pre-M03 remediation merged as PR #33 (merge commit `49bbd2b`);
+RLC-01 closed with native Tauri IPC evidence; the exact-head
+local suite and hosted CI (Verify & Package, MSRV 1.100.1,
+Ubuntu fuzz smoke, GPU Qualification) passed; WASM runtime spot
+checks executed (deep-hierarchy limit in Chromium —
+`tests/ui/deep-hierarchy-runtime.spec.ts`; recovery replay in
+WebView2 via the native kill/restart scenario). Rules 1–5 below
+are adopted as binding review criteria for M03 work. Feature
+implementation still requires explicit maintainer authorization.
+
 ## Current extensibility seams (verified in code)
 
 - **Nodes:** `Node` enum with serde tag `kind` (`model.rs`); each
@@ -106,10 +117,14 @@ use, the compatibility rules it must obey, and the entry/exit gates.
 1. Residual matrix: no open Tier A items (RLC-01 runtime qualification
    and the §6 blockers in `pre-m03-residual-matrix.md` closed or
    explicitly waived by the maintainer with the same rigor as M02.5).
+   **Met** — RLC-01 closed with native evidence; no Tier A items open.
 2. Integrated head green on the full verification suite (workspace,
    release, WASM runtime spot checks, NSIS install smoke).
+   **Met** — local suite + hosted CI green at the merged head;
+   deep-hierarchy runtime spot check passed; NSIS build + install
+   smoke passed on identical production source.
 3. This document's rules 1–5 accepted as review criteria for the
-   first M03 PRs.
+   first M03 PRs. **Met** — adopted 2026-12-11 (see Status above).
 
 ## Exit gates (M03 complete when)
 
