@@ -749,6 +749,24 @@ impl RecoveryStore {
         Ok(compute_contiguous_revision(base_rev, &revisions))
     }
 
+    /// Binding guard (4.2): the revision a checkpoint claims to cover must
+    /// equal the snapshot document's actual revision, checked before any
+    /// snapshot replacement or journal trimming. A mismatch would either
+    /// trim records the written snapshot does not cover (data loss) or
+    /// write a snapshot inconsistent with its journal metadata.
+    fn require_checkpoint_binding(
+        snapshot: &RecoverySnapshot,
+        checkpoint_revision: u64,
+    ) -> Result<(), StorageError> {
+        if snapshot.document.revision != checkpoint_revision {
+            return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                "checkpoint revision mismatch: metadata {checkpoint_revision} != snapshot revision {}",
+                snapshot.document.revision
+            ))));
+        }
+        Ok(())
+    }
+
     fn trim_journal_up_to(&self, doc_id: DocumentId, revision: u64) -> Result<(), StorageError> {
         let journal_path = self.journal_path(doc_id);
         if !journal_path.exists() {
@@ -798,6 +816,7 @@ impl RecoveryStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.require_generation(doc_id, generation)?;
+        Self::require_checkpoint_binding(new_snapshot, saved_revision)?;
 
         if let Some(disk_snap) = self.disk_snapshot(doc_id)?
             && disk_snap.document.revision > saved_revision
@@ -827,6 +846,7 @@ impl RecoveryStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.require_generation(doc_id, generation)?;
+        Self::require_checkpoint_binding(new_snapshot, checkpoint_revision)?;
 
         if let Some(disk_snap) = self.disk_snapshot(doc_id)?
             && disk_snap.document.revision >= checkpoint_revision

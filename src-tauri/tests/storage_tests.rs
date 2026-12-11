@@ -2092,6 +2092,99 @@ fn degraded_retirement_requires_durability_and_matching_evidence() {
     assert!(root.join(new_id.to_string()).exists());
 }
 
+// ---------------------------------------------------------- 4.2 compaction revision binding
+
+#[test]
+fn checkpoint_revision_binding_rejects_mismatches_without_mutating_evidence() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let generation = "binding-gen";
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "create",
+            vec![EditorCommand::CreateRectangle {
+                id: NodeId::new(),
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let doc_id = session.document().id;
+    store
+        .activate_session(doc_id, generation, None, false)
+        .unwrap();
+    let snapshot = session.to_recovery_snapshot(None, None);
+    assert_eq!(snapshot.document.revision, 1);
+    assert!(
+        store
+            .checkpoint_after_save(generation, 1, &snapshot)
+            .unwrap()
+    );
+
+    let doc_dir = root.join(doc_id.to_string());
+    let snapshot_path = doc_dir.join("snapshot.json");
+    let journal_path = doc_dir.join("journal.jsonl");
+    let good_snapshot_bytes = fs::read(&snapshot_path).unwrap();
+    let good_journal_bytes = fs::read(&journal_path).unwrap_or_default();
+
+    // Checkpoint revision GREATER than snapshot revision: would trim
+    // journal records the snapshot does not cover. Reject, no mutation.
+    let err = store
+        .checkpoint_after_save(generation, 5, &snapshot)
+        .unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("checkpoint revision mismatch")),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read(&snapshot_path).unwrap(), good_snapshot_bytes);
+    assert_eq!(
+        fs::read(&journal_path).unwrap_or_default(),
+        good_journal_bytes
+    );
+
+    // Checkpoint revision LOWER than snapshot revision: metadata would
+    // misdescribe the written snapshot. Reject, no mutation.
+    let err = store
+        .checkpoint_after_save(generation, 0, &snapshot)
+        .unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("checkpoint revision mismatch")),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read(&snapshot_path).unwrap(), good_snapshot_bytes);
+
+    // compact_recovery binds the same way.
+    let err = store
+        .compact_recovery(generation, 9, &snapshot)
+        .unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Core(CoreError::RecoveryError(m)) if m.contains("checkpoint revision mismatch")),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read(&snapshot_path).unwrap(), good_snapshot_bytes);
+
+    // Forged document identity inside the snapshot: rejected by snapshot
+    // validation on the write path, evidence unchanged.
+    let forged_id = vekta_core::DocumentId::new();
+    store
+        .activate_session(forged_id, generation, None, false)
+        .unwrap();
+    let mut forged = snapshot.clone();
+    forged.document_id = forged_id;
+    assert!(store.checkpoint_after_save(generation, 1, &forged).is_err());
+    assert_eq!(fs::read(&snapshot_path).unwrap(), good_snapshot_bytes);
+}
+
 #[test]
 fn degraded_orphan_of_active_session_is_never_cleaned() {
     let dir = TempDir::new().unwrap();
