@@ -1143,10 +1143,17 @@ impl Document {
     }
 
     fn group_has_non_orthogonal_descendant(&self, node_id: NodeId) -> bool {
-        let Some(Node::Group(group)) = self.nodes.get(&node_id) else {
+        if !matches!(self.nodes.get(&node_id), Some(Node::Group(_))) {
+            return false;
+        }
+        self.container_has_non_orthogonal_descendant(node_id)
+    }
+
+    fn container_has_non_orthogonal_descendant(&self, node_id: NodeId) -> bool {
+        let Some(children) = self.nodes.get(&node_id).and_then(Node::children) else {
             return false;
         };
-        for &cid in &group.children {
+        for &cid in children {
             let Some(child) = self.nodes.get(&cid) else {
                 continue;
             };
@@ -1159,7 +1166,12 @@ impl Document {
             if !is_orthogonal_angle_deg(rot) {
                 return true;
             }
-            if matches!(child, Node::Group(_)) && self.group_has_non_orthogonal_descendant(cid) {
+            // Frames are traversed too: a rotated descendant inside a
+            // frame inside the group still shears under non-proportional
+            // group scaling (1.5b).
+            if matches!(child, Node::Group(_) | Node::Frame(_))
+                && self.container_has_non_orthogonal_descendant(cid)
+            {
                 return true;
             }
         }

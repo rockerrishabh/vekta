@@ -640,10 +640,13 @@ fn append_scaled_group_children(
     sy: f64,
     out: &mut Vec<EditorCommand>,
 ) {
-    let Some(Node::Group(group)) = doc.nodes.get(&group_id) else {
+    // Generalizes over containers (1.5b): group scaling recurses through
+    // Frame children as well, scaling their descendants in frame-local
+    // space, so contents track the frame's scaled geometry.
+    let Some(children) = doc.nodes.get(&group_id).and_then(Node::children) else {
         return;
     };
-    for &cid in &group.children {
+    for &cid in children {
         let Some(pose) = doc.node_pose(cid) else {
             continue;
         };
@@ -656,7 +659,7 @@ fn append_scaled_group_children(
         let new_x = cx * sx - new_w * 0.5;
         let new_y = cy * sy - new_h * 0.5;
 
-        if matches!(doc.nodes.get(&cid), Some(Node::Group(_))) {
+        if matches!(doc.nodes.get(&cid), Some(Node::Group(_) | Node::Frame(_))) {
             append_scaled_group_children(doc, cid, csx, csy, out);
         }
         out.push(EditorCommand::SetNodeTransform {

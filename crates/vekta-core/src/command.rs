@@ -396,7 +396,9 @@ pub(crate) fn apply_transaction_atomic(
                     parent_id: *parent_id,
                     node_id: *id,
                 });
-                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
                 created_nodes.push(*id);
             }
             EditorCommand::CreateFrame {
@@ -444,7 +446,9 @@ pub(crate) fn apply_transaction_atomic(
                     parent_id: *parent_id,
                     node_id: *id,
                 });
-                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
                 created_nodes.push(*id);
             }
             EditorCommand::CreateGroup {
@@ -598,7 +602,9 @@ pub(crate) fn apply_transaction_atomic(
                     parent_id: *parent_id,
                     node_id: *id,
                 });
-                refit_ancestor_groups(&mut next, Some(*parent_id), &mut inverse);
+                if !deferred_refits.contains(parent_id) {
+                    deferred_refits.push(*parent_id);
+                }
                 created_nodes.push(*id);
             }
             EditorCommand::Ungroup { group_id } => {
@@ -665,7 +671,9 @@ pub(crate) fn apply_transaction_atomic(
                 inverse.push(InverseAction::RestoreNodeEntry {
                     node: Node::Group(group),
                 });
-                refit_ancestor_groups(&mut next, Some(parent_id), &mut inverse);
+                if !deferred_refits.contains(&parent_id) {
+                    deferred_refits.push(parent_id);
+                }
                 deleted_nodes.push(*group_id);
             }
             EditorCommand::ReparentNodes {
@@ -774,11 +782,13 @@ pub(crate) fn apply_transaction_atomic(
                 }
 
                 for old_p in old_parents {
-                    if old_p != *new_parent_id {
-                        refit_ancestor_groups(&mut next, Some(old_p), &mut inverse);
+                    if old_p != *new_parent_id && !deferred_refits.contains(&old_p) {
+                        deferred_refits.push(old_p);
                     }
                 }
-                refit_ancestor_groups(&mut next, Some(*new_parent_id), &mut inverse);
+                if !deferred_refits.contains(new_parent_id) {
+                    deferred_refits.push(*new_parent_id);
+                }
             }
             EditorCommand::MoveNodes { node_ids, dx, dy } => {
                 if !dx.is_finite() || !dy.is_finite() {

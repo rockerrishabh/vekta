@@ -292,6 +292,40 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
     let document = migrate_scene_value(manifest.format_version, raw_scene)?;
     validate_manifest_document(&manifest, &document)?;
 
+    // 1.5c: reject archive entries the manifest does not account for.
+    // Payloads present without manifest entries were previously ignored
+    // and silently lost on round-trip; unexpected entries likewise.
+    {
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..archive.len() {
+            let name = {
+                let file = archive
+                    .by_index(index)
+                    .map_err(|_| CoreError::InvalidArchive("corrupt archive entry".to_string()))?;
+                file.name()
+                    .map_err(|_| {
+                        CoreError::InvalidArchive("corrupt archive entry name".to_string())
+                    })?
+                    .into_owned()
+            };
+            if !seen.insert(name.clone()) {
+                return Err(CoreError::InvalidArchive(format!(
+                    "duplicate archive entry '{name}'"
+                )));
+            }
+            let allowed = name == MANIFEST_ENTRY_PATH
+                || name == SCENE_ENTRY_PATH
+                || name
+                    .strip_prefix(ASSETS_ENTRY_PREFIX)
+                    .is_some_and(|digest| manifest.assets.contains_key(digest));
+            if !allowed {
+                return Err(CoreError::InvalidArchive(format!(
+                    "unexpected archive entry '{name}'"
+                )));
+            }
+        }
+    }
+
     let mut assets = BTreeMap::new();
     for (digest, entry) in &manifest.assets {
         if digest != &entry.sha256 || !is_lowercase_sha256(digest) {

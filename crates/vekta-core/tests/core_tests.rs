@@ -4513,3 +4513,179 @@ fn recovery_meter_charges_per_node_id_for_multi_node_commands() {
         "record charge applied, command charge refused atomically"
     );
 }
+
+// ---------------------------------------------------------- 1.5b proportional resize through frames
+
+#[test]
+fn proportional_detection_and_scaling_traverse_frames() {
+    // page -> G(0,0,100x100) -> F(10,10,40x40) -> R(10,10,20x20)
+    let build = |rect_rotation: f64| {
+        let mut doc = Document::new_default("pr15b");
+        let page_id = doc.pages[0];
+        let (g, f, r) = (NodeId::new(), NodeId::new(), NodeId::new());
+        doc.nodes.insert(
+            g,
+            Node::Group(vekta_core::GroupNode {
+                id: g,
+                name: "G".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                rotation_deg: 0.0,
+                visible: true,
+                locked: false,
+                children: vec![f],
+            }),
+        );
+        let mut frame_node = pr3a_frame(f, vec![r]);
+        if let Node::Frame(ff) = &mut frame_node {
+            ff.x = 10.0;
+            ff.y = 10.0;
+            ff.width = 40.0;
+            ff.height = 40.0;
+        }
+        doc.nodes.insert(f, frame_node);
+        let mut rect = pr3a_rect(r, "R");
+        if let Node::Rect(rr) = &mut rect {
+            rr.x = 10.0;
+            rr.y = 10.0;
+            rr.width = 20.0;
+            rr.height = 20.0;
+            rr.rotation_deg = rect_rotation;
+        }
+        doc.nodes.insert(r, rect);
+        if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+            page.children.push(g);
+        }
+        assert!(doc.validate().is_ok());
+        (doc, g, f, r)
+    };
+
+    // Detection: rotated descendant inside a Frame inside the group must
+    // be seen (previously missed -> shearing non-proportional handles).
+    let (doc_rot, g, _f, _r) = build(25.0);
+    assert!(
+        doc_rot.selection_requires_proportional_resize(&[g]),
+        "rotated rect inside frame inside group requires proportional resize"
+    );
+    let (doc_flat, g, f, r) = build(0.0);
+    assert!(
+        !doc_flat.selection_requires_proportional_resize(&[g]),
+        "orthogonal-only descendants must not force proportional resize"
+    );
+
+    // Scaling: 2x1 resize of the group scales frame and its contents.
+    let original_nodes = doc_flat.nodes.clone();
+    let commands =
+        vekta_core::ops::build_resize_node_commands(&doc_flat, g, (0.0, 0.0), (200.0, 100.0));
+    let mut session = EditorSession::from_document(doc_flat, false);
+    let mut tx = Transaction::new(session.revision(), "resize-group", commands);
+    tx.transaction_id = TransactionId::new();
+    session.apply_transaction(tx).unwrap();
+
+    let frame_pose = session.document().node_pose(f).unwrap();
+    // Tight-bounds refit may re-origin the group, so assert world space.
+    let frame_world = session.document().world_transform(f).unwrap().as_coeffs();
+    assert!(
+        (frame_world[4] - 20.0).abs() < 1e-6 && (frame_world[5] - 10.0).abs() < 1e-6,
+        "frame world origin must track group scaling, got ({}, {})",
+        frame_world[4],
+        frame_world[5]
+    );
+    assert!((frame_pose.width - 80.0).abs() < 1e-6 && (frame_pose.height - 40.0).abs() < 1e-6);
+    let world = session.document().world_transform(r).unwrap().as_coeffs();
+    assert!(
+        (world[4] - 40.0).abs() < 1e-6 && (world[5] - 20.0).abs() < 1e-6,
+        "rect world origin must track scaled frame, got ({}, {})",
+        world[4],
+        world[5]
+    );
+    let rect_pose = session.document().node_pose(r).unwrap();
+    assert!((rect_pose.width - 40.0).abs() < 1e-6 && (rect_pose.height - 20.0).abs() < 1e-6);
+
+    session.undo().unwrap();
+    assert_eq!(session.document().nodes, original_nodes);
+}
+
+// ---------------------------------------------------------- 1.5c archive entry accounting
+
+fn rebuild_zip_with_extra(
+    valid: &[u8],
+    extra: Option<(&str, &[u8])>,
+    duplicate_scene: bool,
+) -> Vec<u8> {
+    use std::io::{Cursor, Read};
+    let mut archive = zip::ZipArchive::new(Cursor::new(valid)).unwrap();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        let name = file.name().unwrap().into_owned();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        entries.push((name, bytes));
+    }
+    if duplicate_scene {
+        let scene = entries
+            .iter()
+            .find(|(n, _)| n == "scene.json")
+            .unwrap()
+            .clone();
+        entries.push(scene);
+    }
+    if let Some((name, bytes)) = extra {
+        entries.push((name.to_string(), bytes.to_vec()));
+    }
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in &entries {
+            zip.start_file(name.as_str(), opts).unwrap();
+            std::io::Write::write_all(&mut zip, bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    out.into_inner()
+}
+
+#[test]
+fn archive_rejects_unmanifested_unexpected_and_duplicate_entries() {
+    let asset_bytes = b"embedded-payload".to_vec();
+    let digest = sha256_hex(&asset_bytes);
+    let assets = BTreeMap::from([(digest.clone(), ("image/png".to_string(), asset_bytes))]);
+    let (doc0, _page0, _rect0) = s02_doc_at_revision(0);
+    let pkg = VektaPackage::from_document(doc0, "0.2.0-alpha.6", 1, 2, assets);
+    let mut valid = Cursor::new(Vec::new());
+    write_vekta_archive(&mut valid, &pkg).unwrap();
+    let valid_bytes = valid.into_inner();
+
+    // Control: rebuilt archive without extras still reads cleanly.
+    let rebuilt = rebuild_zip_with_extra(&valid_bytes, None, false);
+    read_vekta_archive(Cursor::new(&rebuilt)).expect("rebuilt valid archive must read");
+
+    // Unmanifested asset payload: previously silently ignored/lost.
+    let orphan = sha256_hex(b"orphan");
+    let with_orphan = rebuild_zip_with_extra(
+        &valid_bytes,
+        Some((&format!("assets/{orphan}"), b"orphan-bytes")),
+        false,
+    );
+    let err = read_vekta_archive(Cursor::new(&with_orphan)).unwrap_err();
+    assert!(
+        matches!(&err, CoreError::InvalidArchive(m) if m.contains("unexpected archive entry")),
+        "expected unexpected-entry rejection, got {err:?}"
+    );
+
+    // Unexpected non-asset entry.
+    let with_evil = rebuild_zip_with_extra(&valid_bytes, Some(("evil.txt", b"x")), false);
+    let err = read_vekta_archive(Cursor::new(&with_evil)).unwrap_err();
+    assert!(
+        matches!(&err, CoreError::InvalidArchive(m) if m.contains("unexpected archive entry")),
+        "got {err:?}"
+    );
+
+    // Duplicate entries cannot be produced through ZipWriter (it rejects
+    // them itself); the reader-side duplicate check remains as defense
+    // for hand-crafted archives and is source-verified, not fixture-tested.
+}
