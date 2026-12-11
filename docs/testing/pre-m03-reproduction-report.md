@@ -956,3 +956,105 @@ Remaining matrix items are P1/P2 hardening (1.1-r, 1.5d/g/k/l/m,
 2.1/2.3/2.4, 3.3 remainder, 4.3 kill tests, 4.6, 5.3 remainder,
 5.4 remainder, 5.5, 6.5 corpus breadth) or maintainer-owned
 repository operations (7.3, branch protection, merges, releases).
+
+## Native Tauri WebDriver qualification (post-`dd0f703` follow-up)
+
+The previously recorded "no tauri-driver on this machine" blocker
+was outdated. Verified on this machine: **tauri-driver 2.2.0** and
+**msedgedriver-tool 0.2.2** (`~/.cargo/.crates.toml`), with
+**msedgedriver 158.0.4370.61** at `~/.cargo/bin/msedgedriver.exe`
+(moved out of the home directory into Cargo's bin, verified by
+path test) exactly matching the installed WebView2 runtime
+**158.0.4370.61** (registry `pv`). No waiver was requested; native
+verification was attempted and executed against the `dd0f703`
+application binary (tauri-built release exe, SHA-256
+`fb960ca9…59307`; note a plain `cargo build` binary lacks the
+custom-protocol feature and loads the dev URL, so the tauri-built
+artifact is required — recorded as a harness lesson, not an app
+defect). Two further tooling facts were established by probing
+tauri-driver 2.2.0: it converts only W3C `alwaysMatch`
+`tauri:options`, and the binary field is named **`application`**
+(not `binary`); other forms silently fall back to a plain Edge
+`data:,` session with no app process.
+
+Harness: `tests/native/native_runtime_qualification.py`
+(Python/stdlib, WebDriver protocol against tauri-driver;
+real pointer/key actions, in-webview JS, the app's own
+`__TAURI_INTERNALS__.invoke` IPC surface — no production
+bypasses or test-only filesystem IPC — and Windows UI Automation
+for native file dialogs; WebView2 data isolated via
+`LOCALAPPDATA`, recovery test docs tracked by directory diff and
+removed afterwards). Final run: **26 scenarios PASS, 0 FAIL**
+(`tests/native/native-qualification-results.json`). Dialog
+automation operated via clipboard paste + ENTER fallback
+(Value/Invoke patterns unavailable on those UIA elements here).
+
+RLC-01 native evidence chain: sustained editing (1400 committed
+draws) with persisted-history pruning observed (live undo 1400 vs
+persisted 924; snapshot checkpoint revision 1080); 1400 undos
+crossing the retained boundary forced checkpoint-first compaction
+(snapshot revision 1080→2275 during the undo stream, persisted
+undo→525/redo→875); 750 redos; ack/revision correspondence
+(pending=0 after settle, snapshot 2800 ≤ live 3550, all 750
+journal records parse); failed checkpoint admission by denying
+WRITE on the recovery document directory (temp creation denied,
+snapshot revision frozen at 2800 while live edits continued to
+780 layers, then advanced to 3580 after ACL restore — no live
+state loss); stale-generation append/compact, checkpoint revision
+mismatch (`999999999999 != 3580`), and invalid-snapshot IPC calls
+each rejected with the typed error and session state preserved
+(revision unchanged); concurrent edits proceeded across every
+25-transaction compaction with monotonic growth and no lost
+edits (no separate timing fault injected — recorded as such);
+process interruption by taskkill followed by restart recovered
+**exactly** (revision 3610==3610, 810-layer order hash equal).
+Peak memory during sustained editing: **159.5 MiB** working set
+(app + direct WebView2 children summed).
+
+Other native paths qualified in the same run: **S13** (sentinel
+path planted into recovery snapshot+active metadata; after
+Recover, header remains Untitled, sentinel byte-identical through
+edit + autosave window, Ctrl+S opens the native Save As dialog
+instead of writing — recovered metadata never authorizes);
+**PR4C degraded recovery** (corrupt journal tail → Recover →
+snapshot copy with revision restart at 0, empty undo, 810 layers
+intact; mandatory Save As via native dialog created the
+destination file, 50,773 bytes; the original-evidence retirement
+prompt was **not observed** after that save and remains a
+follow-up trigger check); **native save/reopen** (Save As dialog,
+Ctrl+S authorized rewrite by mtime, Ctrl+O reopen with layer-hash
+equality at the saved revision); **layer reorder** (HTML5 DnD
+handlers driven with drop-hint clientY; order changed on drop and
+restored on undo); **keyboard ownership** (Space activates the
+focused Undo button without pan hijack; Space on canvas engages
+pan via the `e.code === "Space"` path); **inspector preview**
+(typing W previews with revision unchanged, Escape on the input
+restores the authoritative value); **S05 legacy extreme**
+(planted `1e308`-class node coordinate `1.7e308` loads and renders
+with the GPU backend active, screenshot captured); **graceful
+shutdown** — the earlier installer-smoke "force-kill" outcome is
+now explained and distinguished: WM_CLOSE on a dirty document
+shows the intended guard dialog, and completing the protocol
+(Discard) retires recovery and exits cleanly; WM_CLOSE on a clean
+saved document exits directly. The previous force-kill was a
+harness omission (no dialog response), not a shutdown defect.
+
+Explicitly still NOT RUN (not claimed): WASM-runtime hierarchy
+safety spot-check in-browser (core host tests + fuzz seeds cover
+the logic; no engine entry is exposed for UI-driven 257-deep
+nesting); S06 historical-binary native compatibility (no old
+binary on this machine; core v1/v2 fixtures cover loading);
+S14 kill-during-save/asset-staging timing (simulated states plus
+the N8 kill/restart above stand; mid-write interruption not
+timed); GPU driver-reset (TDR) beyond forced device-loss;
+Ubuntu/hosted fuzz and CI execution (pending maintainer push);
+human Narrator/physical-mouse/external-tester qualifications
+(waived under M02.5, outstanding, not fabricated).
+
+Updated M03 verdict: **READY — subject to maintainer-owned push,
+hosted CI execution on the pushed commit, and merge
+authorization.** RLC-01 is closed with native evidence; no Tier A
+blockers remain. `dd0f703` is preserved as the comparison
+candidate; native infrastructure commits sit on
+`test/native-runtime-qualification` above it. No merge, push,
+tag, or release was performed.
