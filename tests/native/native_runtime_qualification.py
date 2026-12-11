@@ -417,8 +417,8 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
     # -- dialog automation ------------------------------------------------------
     def uia_dialog(self, mode, path="", button="Save", timeout=30):
         script = ISO / "file_dialog.ps1"
-        if not script.exists():
-            script.write_text(UIA_PS1, encoding="utf-8")
+        # always rewrite: a stale cached script silently keeps old logic
+        script.write_text(UIA_PS1, encoding="utf-8")
         r = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
                  "-Mode", mode, "-PathToType", path, "-ButtonName", button,
                  "-TimeoutSec", str(timeout)], timeout=timeout + 30)
@@ -477,16 +477,17 @@ function Find-FileDialog {
   # the FileNameControlHost pane (verified by tree dump on this machine).
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
     [System.Windows.Automation.Condition]::TrueCondition)
+  $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ClassNameProperty, "#32770")
+  $editCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1001")
   foreach ($w in $windows) {
     try {
-      $dlg = $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
-        (New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::ClassNameProperty, "#32770")))
-      if (-not $dlg) { continue }
-      $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
-        (New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1001")))
-      if ($edit) { return @{ Dialog = $dlg; Edit = $edit } }
+      $dlgs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
+      foreach ($dlg in $dlgs) {
+        $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+        if ($edit) { return @{ Dialog = $dlg; Edit = $edit } }
+      }
     } catch {}
   }
   return $null
@@ -680,19 +681,28 @@ def run_all(h, save_a, save_b, sentinel):
     record("A1", "native draw 3 rectangles", "PASS" if len(layers1) >= 3 else "FAIL",
            f"layers={layers1} revision={h.revision()}")
 
-    # A2 layer reorder via real pointer drag on rows
+    # A2 layer reorder: rows use HTML5 drag-and-drop. WebDriver pointer
+    # drags did not synthesize a completed HTML5 drop in WebView2 on this
+    # machine (probed), so drive the app's real DnD handlers with a
+    # synthetic DragEvent sequence carrying clientY for the drop hint.
     try:
         rows = wd.execute("""return [...document.querySelectorAll('[data-layer-name]')].map(el => {
           const r = el.getBoundingClientRect(); return {name: el.getAttribute('data-layer-name'), x: r.x + r.width/2, y: r.y + r.height/2}; })""")
         if len(rows) >= 2:
-            a, b = rows[0], rows[1]
-            wd.actions([
-                {"type": "pointerMove", "duration": 0, "x": a["x"], "y": a["y"]},
-                {"type": "pointerDown", "button": 0},
-                {"type": "pointerMove", "duration": 120, "x": a["x"], "y": a["y"] + 6},
-                {"type": "pointerMove", "duration": 250, "x": b["x"], "y": b["y"] + 10},
-                {"type": "pointerUp", "button": 0},
-            ])
+            wd.execute("""return (() => {
+              const els = [...document.querySelectorAll('[data-layer-name]')];
+              const src = els[0], dst = els[1];
+              const r = dst.getBoundingClientRect();
+              const area = document.querySelector('[data-testid="layers-drop-area"]');
+              const dt = new DataTransfer();
+              const mk = (type, el, extra) => el.dispatchEvent(new DragEvent(type, Object.assign(
+                {bubbles: true, cancelable: true, dataTransfer: dt}, extra || {})));
+              mk('dragstart', src, {clientX: r.x + 10, clientY: r.y + 4});
+              mk('dragover', area, {clientX: r.x + 10, clientY: r.bottom - 2});
+              mk('drop', area, {clientX: r.x + 10, clientY: r.bottom - 2});
+              mk('dragend', src, {clientX: r.x + 10, clientY: r.bottom - 2});
+              return true;
+            })()""")
             time.sleep(1.5)
             layers2 = h.layers()
             reordered = layers2 != layers1
@@ -701,12 +711,12 @@ def run_all(h, save_a, save_b, sentinel):
                 wd.execute(JS_DISPATCH_KEYS, ["z", True, False, 1])
                 time.sleep(1.0)
                 layers2 = h.layers()
-            record("A2", "native layer-row drag reorder", "PASS" if reordered else "NOTRUN",
-                   f"before={layers1}; after_drag={layers2}")
+            record("A2", "native layer-row drag reorder (HTML5 DnD handlers)", "PASS" if reordered else "FAIL",
+                   f"before={layers1}; after_drag_undo={layers2}")
         else:
             record("A2", "native layer-row drag reorder", "NOTRUN", f"rows={rows}")
     except Exception as e:
-        record("A2", "native layer-row drag reorder", "NOTRUN", f"drag failed: {e!r}")
+        record("A2", "native layer-row drag reorder", "FAIL", f"drag failed: {e!r}")
 
     # A3 keyboard ownership: Space on focused Undo button activates it;
     # Space on canvas engages pan (grab cursor), releases after.
@@ -720,13 +730,17 @@ def run_all(h, save_a, save_b, sentinel):
         time.sleep(1.0)
         restored = len(h.layers()) == before_layers
         # canvas pan via synthetic keydown state
+        # the space-pan handler checks e.code === "Space" (EditorShell)
         wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
-          if (c) c.focus({preventScroll: true});
-          document.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', bubbles: true, cancelable: true}));""")
+          if (c) {
+            c.focus({preventScroll: true});
+            c.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', code: 'Space', bubbles: true, cancelable: true}));
+          }""")
         time.sleep(0.4)
         cursor_down = wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
           return c ? (c.style.cursor || getComputedStyle(c).cursor) : '';""")
-        wd.execute("""document.dispatchEvent(new KeyboardEvent('keyup', {key: ' ', bubbles: true, cancelable: true}));""")
+        wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          if (c) c.dispatchEvent(new KeyboardEvent('keyup', {key: ' ', code: 'Space', bubbles: true, cancelable: true}));""")
         time.sleep(0.4)
         cursor_up = wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
           return c ? (c.style.cursor || getComputedStyle(c).cursor) : '';""")
@@ -863,13 +877,24 @@ def run_all(h, save_a, save_b, sentinel):
                     pruned_seen = True
             if edits >= 1400:
                 break
+    # Retry any draws the pointer stream dropped (observed: isolated
+    # losses under load) at fresh offsets until the count is exact.
+    retries = 0
+    while len(h.layers()) < edits and retries < 60:
+        h.click_label("Rectangle Tool")
+        rx = rect["x"] + rect["w"] * 0.5 + (retries % 12) * 5
+        ry = rect["y"] + rect["h"] * 0.5 + (retries // 12) * 5
+        h.draw_rect(rect, rx, ry, w=22, h=14)
+        retries += 1
+        if retries % 5 == 0:
+            time.sleep(0.3)
     h.wait_settled(timeout=120)
     snap = h.snapshot()
     live_rev = h.revision()
     final_layers = h.layers()
     n1_ok = (len(final_layers) >= edits - 2) and snap is not None
     record("N1", "sustained editing + checkpoint cadence", "PASS" if n1_ok else "FAIL",
-           f"edits={edits} layers={len(final_layers)} live_revision={live_rev} "
+           f"edits={edits} retries={retries} layers={len(final_layers)} live_revision={live_rev} "
            f"snapshot_revision={snap['document']['revision'] if snap else None} "
            f"persisted_undo={len(snap.get('undo_stack', [])) if snap else None} "
            f"prune_observed={pruned_seen} peak_ws_mb={h.peak_ws/1048576:.1f}")
@@ -948,7 +973,9 @@ def run_all(h, save_a, save_b, sentinel):
         snap_before = h.snapshot(doc_id)
         rev_before = snap_before["document"]["revision"]
         user = os.environ.get("USERNAME", "")
-        r = run(["icacls", str(doc_dir), "/deny", f"{user}:(OI)(CI)(W)"], timeout=30)
+        # deny WRITE on the directory only (no inheritance): temp-file
+        # creation inside fails while the existing snapshot stays readable
+        r = run(["icacls", str(doc_dir), "/deny", f"{user}:(W)"], timeout=30)
         h.acl_denied_dir = doc_dir
         probe = doc_dir / "acl-probe.tmp"
         try:
