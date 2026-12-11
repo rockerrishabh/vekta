@@ -582,6 +582,11 @@ impl EditorSession {
     }
 
     #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.saved_undo_depth != Some(self.undo_stack.len())
     }

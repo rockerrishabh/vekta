@@ -2091,3 +2091,182 @@ fn degraded_retirement_requires_durability_and_matching_evidence() {
     assert!(store.load_staged_assets(new_id).is_ok());
     assert!(root.join(new_id.to_string()).exists());
 }
+
+// ---------------------------------------------------------- PR4D.1 checkpoint-before-crossing protocol
+
+#[test]
+fn pr4d1_checkpoint_before_crossing_append_recovers_latest_state() {
+    // Product protocol simulated at the storage boundary: a pruned
+    // checkpoint is established BEFORE journal records that cross the
+    // retained-history boundary are admitted. Every durable intermediate
+    // state must recover to the acknowledged revision.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let generation = "pr4d1-gen";
+
+    // 500-node document; 3,000 sustained renames. Persisted snapshot
+    // retains 1,999 entries (8M-unit target, doc units 999, entry 4001).
+    let mut doc = vekta_core::Document::new_default("pr4d1");
+    let page_id = doc.pages[0];
+    let mut first_rect = None;
+    for _ in 0..499 {
+        let id = NodeId::new();
+        if first_rect.is_none() {
+            first_rect = Some(id);
+        }
+        doc.nodes.insert(
+            id,
+            Node::Rect(vekta_core::RectNode {
+                id,
+                name: "r".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                rotation_deg: 0.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+                visible: true,
+                locked: false,
+            }),
+        );
+        if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+            page.children.push(id);
+        }
+    }
+    let doc_id = doc.id;
+    let target = first_rect.unwrap();
+    let mut session = EditorSession::from_document(doc, false);
+    store
+        .activate_session(doc_id, generation, None, false)
+        .unwrap();
+    for i in 0..3_000 {
+        let mut t = Transaction::new(
+            session.revision(),
+            "rename",
+            vec![EditorCommand::RenameNode {
+                node_id: target,
+                name: format!("n{i}"),
+            }],
+        );
+        t.transaction_id = vekta_core::TransactionId::new();
+        session.apply_transaction(t).unwrap();
+    }
+
+    // Checkpoint first (pruned snapshot), as the frontend boundary flow does.
+    let checkpoint = session.to_recovery_snapshot(None, None);
+    assert_eq!(checkpoint.undo_stack.len(), 1_999);
+    assert!(
+        store
+            .checkpoint_after_save(generation, 3_000, &checkpoint)
+            .unwrap()
+    );
+
+    // Post-checkpoint: undo 10 (within retained), redo 5, rename 3.
+    let mut records = Vec::new();
+    for _ in 0..10 {
+        records.push(session.undo().unwrap().recovery_record);
+    }
+    for _ in 0..5 {
+        records.push(session.redo().unwrap().recovery_record);
+    }
+    for i in 0..3 {
+        let mut t = Transaction::new(
+            session.revision(),
+            "rename",
+            vec![EditorCommand::RenameNode {
+                node_id: target,
+                name: format!("post{i}"),
+            }],
+        );
+        t.transaction_id = vekta_core::TransactionId::new();
+        records.push(session.apply_transaction(t).unwrap().recovery_record);
+    }
+    store.append_records(doc_id, generation, &records).unwrap();
+
+    // Crash/restart: full recovery reproduces the live document exactly.
+    let bundle = store
+        .check_pending_recovery()
+        .unwrap()
+        .expect("pending bundle");
+    assert!(
+        bundle.degraded.is_none(),
+        "checkpoint-first flow must recover fully"
+    );
+    let parsed = parse_recovery_journal(&bundle.journal_text).unwrap();
+    let restored = EditorSession::from_recovery(bundle.snapshot, &parsed).unwrap();
+    assert_eq!(restored.document(), session.document());
+
+    // Crossing WITHOUT a fresh checkpoint: undo far past the retained
+    // boundary and append — replay can no longer reconstruct, so the
+    // reader must degrade (PR4C) rather than silently lose the tail.
+    // (Product flow prevents this state by checkpointing first, above.)
+    let mut crossing_records = Vec::new();
+    for _ in 0..2_500 {
+        crossing_records.push(session.undo().unwrap().recovery_record);
+    }
+    store
+        .append_records(doc_id, generation, &crossing_records)
+        .unwrap();
+    let degraded = store
+        .check_pending_recovery()
+        .unwrap()
+        .expect("degraded bundle");
+    let info = degraded.degraded.expect("degraded info");
+    assert_eq!(
+        info.reason,
+        vekta_core::DegradedRecoveryReason::JournalInvalid
+    );
+}
+
+#[test]
+fn pr4d1_failed_checkpoint_preserves_previous_snapshot_and_journal() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+    let generation = "pr4d1-fail-gen";
+
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "create",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let doc_id = session.document().id;
+    store
+        .activate_session(doc_id, generation, None, false)
+        .unwrap();
+    let good = session.to_recovery_snapshot(None, None);
+    assert!(store.checkpoint_after_save(generation, 1, &good).unwrap());
+    let doc_dir = root.join(doc_id.to_string());
+    let good_bytes = fs::read(doc_dir.join("snapshot.json")).unwrap();
+    let journal_before = fs::read(doc_dir.join("journal.jsonl")).unwrap_or_default();
+
+    // Tampered checkpoint (scene-invalid) must fail without replacing
+    // the last known-good snapshot or touching the journal.
+    let mut tampered = good.clone();
+    tampered.document.nodes.remove(&rect_id);
+    assert!(
+        store
+            .checkpoint_after_save(generation, 1, &tampered)
+            .is_err()
+    );
+    assert_eq!(fs::read(doc_dir.join("snapshot.json")).unwrap(), good_bytes);
+    assert_eq!(
+        fs::read(doc_dir.join("journal.jsonl")).unwrap_or_default(),
+        journal_before
+    );
+}
