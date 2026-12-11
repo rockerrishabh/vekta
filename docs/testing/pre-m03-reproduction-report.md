@@ -827,3 +827,56 @@ checkpoint/journal geometry; PR4B accounting coverage review;
 peak-memory measurements; frontend boundary-forcing runtime test
 (RLC-01 closure); NSIS install/launch smoke; S01 integration.
 M03 remains NOT READY.
+
+## PR4D.1 / PR4C review / PR4B accounting review / integration (final)
+
+- PR4D.1 (`ca374c5`): checkpoint-before-crossing-append closes the
+  append→compact window by construction (crossing batches are covered
+  by a fresh checkpoint and acked locally; failed checkpointing aborts
+  admission with records unacked). Storage protocol test proves
+  checkpoint-first recovery reproduces the live document and that
+  crossing without checkpointing degrades via PR4C instead of silently
+  losing acknowledged edits; failed checkpoint replacement preserves
+  prior snapshot+journal bytes. Frontend runtime/UI qualification of
+  the forcing flow remains NOT RUN (no Tauri-driver harness), so
+  RLC-01 stays open as a qualification item despite the construction.
+- PR4C safety review regressions (`86809b0`): active orphan prep is
+  never cleaned (marker + active-meta guards); asset transfer is
+  doc-id scoped (never borrows another document's set) and corrupt
+  required assets abort preparation with evidence preserved
+  (quarantined byte-identical). Format limitation recorded: snapshot
+  ↔ asset binding is doc-id directory scoping (no per-snapshot asset
+  manifest in the format).
+- PR4B accounting review (`d9cfc44`): per-node-id charges (32/id) for
+  SetFill/ClearFill/Move/Delete/Reparent handlers whose ancestor and
+  world-transform walks the base charge understated; exact-charge
+  tests unchanged for single-id paths. Residual amplification
+  (ancestor scans scaling with document size × depth per id) is
+  bounded by snapshot-scale reservations and the local-trust model
+  for recovery files; peak memory NOT MEASURED (no measurement dep
+  added). Budget limit unchanged (16M) — calibration stands.
+- Runtime qualifications executed this session: headed-Chromium
+  forced GPU device-loss PASSED (real adapter; headless correctly
+  skips, and the S15 CI job hard-fails on skip); legacy extreme
+  geometry (1.7e308) loads, CPU-renders, and round-trips unclamped
+  (GPU path NOT RUN); NSIS install → launch (window "Untitled -
+  Vekta" verified; graceful close intercepted by close guard,
+  force-killed after timeout) → uninstall clean (dir removed).
+  Tauri/WebView2 IPC automation (S13 E2E, PR4D.1 frontend flow):
+  NOT RUN — no tauri-driver available on this machine.
+- Integration: dedicated branch `integrate/pre-m03-remediation`
+  fast-forwards the full stack (S02 → PR3A/3B → PR3C → S06/S05 →
+  PR4B → S13 → S14 → PR4C design → PR4C → PR4D → S17 → S16 → PR4D.1
+  → S15 → matrix), then merges S01 (`eb15721`, clean ort merge).
+  Combined diff vs `3b36bf3`: 28 files, +6,504/−188, 32 commits.
+  Integrated-head verification: workspace tests pass (debug),
+  release core 78/78 (incl. S01 regression), clippy clean, fmt
+  clean, schemas/versions pass, wasm32 check pass, frontend
+  typecheck/lint clean. No merge conflicts; no test weakening.
+- Final M03 verdict: **NOT READY** — blockers per residual matrix:
+  1.5b/1.5c confirm-or-disprove, 3.2 mutation-outcome journaling,
+  4.2 compaction revision binding guard, 4.5 fingerprint race,
+  5.3 confirmed keyboard P0s, RLC-01 frontend runtime qualification,
+  9.2 M03 architecture entry criteria. Everything else is P1/P2,
+  maintainer-owned repository operations, or outstanding external
+  qualification (Ubuntu fuzz, WASM runtime stack, human testers).
