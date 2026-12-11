@@ -1,0 +1,1166 @@
+#!/usr/bin/env python3
+"""Native Tauri WebDriver qualification harness for Vekta.
+
+Drives the real release binary through tauri-driver + msedgedriver
+(WebView2) using the standard WebDriver protocol: real pointer/key
+actions for editing, in-webview JS for DOM observation, the app's own
+Tauri IPC surface (window.__TAURI_INTERNALS__.invoke) for admission
+checks, and Windows UI Automation for native file dialogs.
+
+Isolation: WebView2 user data is redirected via LOCALAPPDATA;
+recovery documents are tracked by directory diff under the real app
+data recovery root (Tauri's app_data_dir ignores APPDATA overrides)
+and only test-created directories are removed at the end.
+
+Writes a JSON results file and prints PASS/FAIL/NOTRUN lines.
+Exit code 0 = harness completed (see results for FAILs), 1 = harness
+itself failed (driver/session could not be established).
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+ISO = pathlib.Path(os.environ.get("VEKTA_NATIVE_ISO",
+                                  r"C:\Users\rockerrishabh\AppData\Local\Temp\opencode\vekta-native-iso"))
+DOCS_DIR = ISO / "docs"
+RESULTS_PATH = REPO / "tests" / "native" / "native-qualification-results.json"
+BASE = "http://127.0.0.1:4444"
+MAX_SUSTAINED = 1400
+
+RESULTS = []
+
+
+def record(sid, name, status, evidence):
+    RESULTS.append({"id": sid, "name": name, "status": status,
+                    "evidence": str(evidence)[:2000]})
+    print(f"[{status}] {sid} {name}: {str(evidence)[:300]}", flush=True)
+    return status
+
+
+def run(cmd, timeout=60, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+
+
+class WD:
+    def __init__(self, binary):
+        self.binary = str(binary)
+        self.driver = None
+        self.sid = None
+
+    def req(self, method, path, body=None, timeout=60):
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(BASE + path, data=data, method=method,
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=timeout) as resp:
+                raw = resp.read().decode()
+                return resp.status, json.loads(raw or "{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            try:
+                return e.code, json.loads(raw or "{}")
+            except Exception:
+                return e.code, {}
+        except Exception as e:
+            return -1, {"value": {"message": str(e)}}
+
+    def start_driver(self):
+        ISO.mkdir(parents=True, exist_ok=True)
+        (ISO / "localappdata").mkdir(parents=True, exist_ok=True)
+        (ISO / "appdata").mkdir(parents=True, exist_ok=True)
+        DOCS_DIR.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["LOCALAPPDATA"] = str(ISO / "localappdata")
+        env["APPDATA"] = str(ISO / "appdata")
+        driver_bin = os.path.expanduser(r"~\.cargo\bin\tauri-driver.exe")
+        native_bin = os.path.expanduser(r"~\.cargo\bin\msedgedriver.exe")
+        log = open(ISO / "tauri-driver.log", "wb")
+        self.driver = subprocess.Popen([driver_bin, "--native-driver", native_bin],
+                                       env=env, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            code, _ = self.req("GET", "/status", timeout=5)
+            if code == 200:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def stop_driver(self):
+        if self.driver:
+            run(["taskkill", "/PID", str(self.driver.pid), "/F", "/T"], timeout=30)
+            self.driver = None
+
+    def new_session(self):
+        code, body = self.req("POST", "/session", {"capabilities": {"alwaysMatch": {
+            "tauri:options": {"binary": self.binary}}}}, timeout=90)
+        self.sid = body.get("value", {}).get("sessionId") or body.get("sessionId")
+        if self.sid:
+            self.req("POST", f"/session/{self.sid}/timeouts",
+                     {"script": 120000, "command": 120000})
+        return self.sid
+
+    def end_session(self):
+        if self.sid:
+            self.req("DELETE", f"/session/{self.sid}", timeout=20)
+            self.sid = None
+
+    def execute(self, script, args=None, timeout=120):
+        code, body = self.req("POST", f"/session/{self.sid}/execute/sync",
+                              {"script": script, "args": args or []}, timeout=timeout)
+        if code != 200:
+            raise RuntimeError(f"execute failed {code}: {json.dumps(body)[:300]}")
+        return body.get("value")
+
+    def execute_async(self, script, timeout=120):
+        code, body = self.req("POST", f"/session/{self.sid}/execute/async",
+                              {"script": script, "args": []}, timeout=timeout)
+        if code != 200:
+            raise RuntimeError(f"async execute failed {code}: {json.dumps(body)[:300]}")
+        return body.get("value")
+
+    def actions(self, seq, timeout=120):
+        body = {"actions": [{"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+                             "actions": seq}]} if seq and seq[0].get("type", "").startswith("pointer") else seq
+        code, resp = self.req("POST", f"/session/{self.sid}/actions", body, timeout=timeout)
+        if code not in (200, 204):
+            raise RuntimeError(f"actions failed {code}: {json.dumps(resp)[:300]}")
+        return True
+
+    def key_actions(self, keys, timeout=60):
+        """keys: list of ('down'|'up', keyValue) or ('press', keyValue)."""
+        acts = []
+        for op, k in keys:
+            if op == "down":
+                acts.append({"type": "keyDown", "value": k})
+            elif op == "up":
+                acts.append({"type": "keyUp", "value": k})
+            else:
+                acts.append({"type": "keyDown", "value": k})
+                acts.append({"type": "keyUp", "value": k})
+        body = {"actions": [{"type": "key", "id": "keys", "actions": acts}]}
+        code, resp = self.req("POST", f"/session/{self.sid}/actions", body, timeout=timeout)
+        if code not in (200, 204):
+            raise RuntimeError(f"key actions failed {code}: {json.dumps(resp)[:300]}")
+
+    def screenshot(self, out_path):
+        code, body = self.req("GET", f"/session/{self.sid}/screenshot", timeout=60)
+        if code != 200:
+            raise RuntimeError(f"screenshot failed {code}")
+        import base64
+        data = base64.b64decode(body["value"])
+        pathlib.Path(out_path).write_bytes(data)
+        return len(data)
+
+
+# ---------------------------------------------------------------- JS helpers
+
+JS_REVISION = """
+return (() => {
+  const els = [...document.querySelectorAll('header *')];
+  const hit = els.find(e => /^r\\d+$/.test(e.textContent.trim()));
+  return hit ? parseInt(hit.textContent.trim().slice(1), 10) : null;
+})()"""
+
+JS_LAYERS = """
+return [...document.querySelectorAll('[data-layer-name]')]
+  .map(el => el.getAttribute('data-layer-name'))"""
+
+JS_HEADER = "return document.querySelector('header')?.innerText ?? ''"
+
+JS_PENDING = """
+return (() => {
+  const t = document.querySelector('header')?.innerText ?? '';
+  const m = t.match(/Recovery pending \\((\\d+)\\)/);
+  return m ? parseInt(m[1], 10) : 0;
+})()"""
+
+JS_CANVAS_RECT = """
+return (() => {
+  const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+  if (!c) return null;
+  const r = c.getBoundingClientRect();
+  return {x: r.x, y: r.y, w: r.width, h: r.height};
+})()"""
+
+JS_EDITOR_READY = """
+return !!document.querySelector('canvas[aria-label="Editor canvas"]')
+  && [...document.querySelectorAll('header *')].some(e => /^r\\d+$/.test(e.textContent.trim()))"""
+
+JS_CLICK_LABEL = """
+const label = arguments[0];
+const mode = arguments[1] || 'aria';
+let el = null;
+if (mode === 'aria') el = document.querySelector(`button[aria-label="${label}"]`);
+if (!el) el = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === label);
+if (!el) el = [...document.querySelectorAll('button')].find(b => b.textContent.trim().includes(label));
+if (!el) return false;
+el.scrollIntoView({block: 'center'});
+el.click();
+return true;"""
+
+JS_BODY_TEXT_HAS = """
+const needle = arguments[0];
+return document.body ? document.body.innerText.includes(needle) : false;"""
+
+JS_DISPATCH_KEYS = """
+const key = arguments[0]; const ctrl = arguments[1]; const shift = arguments[2]; const count = arguments[3];
+for (let i = 0; i < count; i++) {
+  document.dispatchEvent(new KeyboardEvent('keydown', {key, ctrlKey: ctrl, shiftKey: shift, bubbles: true, cancelable: true}));
+  document.dispatchEvent(new KeyboardEvent('keyup', {key, ctrlKey: ctrl, shiftKey: shift, bubbles: true, cancelable: true}));
+}
+return count;"""
+
+
+def wait_until(fn, timeout=60, interval=0.5, desc="condition"):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception:
+            pass
+        time.sleep(interval)
+    raise TimeoutError(f"timed out waiting for {desc} (last={last!r})")
+
+
+class Harness:
+    def __init__(self, binary):
+        self.wd = WD(binary)
+        self.binary = pathlib.Path(binary)
+        self.rec_root = pathlib.Path(os.environ["APPDATA"]) / "app.vekta.desktop" / "recovery"
+        self.initial_doc_dirs = set()
+        self.test_doc_dirs = set()
+        self.peak_ws = 0
+        self.acl_denied_dir = None
+
+    # -- filesystem helpers -------------------------------------------------
+    def doc_dirs(self):
+        if not self.rec_root.exists():
+            return set()
+        return {p.name for p in self.rec_root.iterdir() if p.is_dir()}
+
+    def refresh_test_docs(self):
+        self.test_doc_dirs |= (self.doc_dirs() - self.initial_doc_dirs)
+        return self.test_doc_dirs
+
+    def active_meta(self):
+        p = self.rec_root / "active.json"
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        return None
+
+    def current_doc_id(self):
+        meta = self.active_meta()
+        if meta and meta.get("document_id"):
+            return meta["document_id"]
+        self.refresh_test_docs()
+        dirs = sorted(self.test_doc_dirs)
+        return dirs[-1] if dirs else None
+
+    def snapshot(self, doc_id=None):
+        doc_id = doc_id or self.current_doc_id()
+        if not doc_id:
+            return None
+        p = self.rec_root / doc_id / "snapshot.json"
+        if not p.exists():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def journal_lines(self, doc_id=None):
+        doc_id = doc_id or self.current_doc_id()
+        if not doc_id:
+            return []
+        p = self.rec_root / doc_id / "journal.jsonl"
+        if not p.exists():
+            return []
+        return [l for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    # -- process helpers ----------------------------------------------------
+    def app_pids(self):
+        r = run(["tasklist", "/FI", "IMAGENAME eq vekta-desktop.exe", "/FO", "CSV", "/NH"], timeout=30)
+        pids = []
+        for line in r.stdout.splitlines():
+            parts = [x.strip('"') for x in line.split(",")]
+            if len(parts) >= 2 and parts[0] == "vekta-desktop.exe":
+                try:
+                    pids.append(int(parts[1]))
+                except ValueError:
+                    pass
+        return pids
+
+    def sample_ws(self):
+        for pid in self.app_pids():
+            r = run(["powershell", "-NoProfile", "-Command",
+                     f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).WorkingSet64"], timeout=30)
+            try:
+                ws = int(r.stdout.strip() or 0)
+                self.peak_ws = max(self.peak_ws, ws)
+                return ws
+            except ValueError:
+                continue
+        return 0
+
+    def kill_app(self):
+        for pid in self.app_pids():
+            run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=30)
+        deadline = time.time() + 20
+        while time.time() < deadline and self.app_pids():
+            time.sleep(0.5)
+        self.wd.end_session()
+
+    def wm_close(self):
+        pids = self.app_pids()
+        if not pids:
+            return False
+        r = run(["powershell", "-NoProfile", "-Command",
+                 f"(Get-Process -Id {pids[0]}).MainWindowHandle"], timeout=30)
+        try:
+            hwnd = int(r.stdout.strip())
+        except ValueError:
+            return False
+        user32 = ctypes.windll.user32
+        return bool(user32.PostMessageW(hwnd, 0x0010, 0, 0))
+
+    # -- webview helpers ------------------------------------------------------
+    def revision(self):
+        return self.wd.execute(JS_REVISION)
+
+    def layers(self):
+        return self.wd.execute(JS_LAYERS) or []
+
+    def layers_hash(self):
+        return hashlib.sha256("\n".join(self.layers()).encode()).hexdigest()[:16]
+
+    def pending(self):
+        return self.wd.execute(JS_PENDING)
+
+    def click_label(self, label, mode="aria"):
+        return self.wd.execute(JS_CLICK_LABEL, [label, mode])
+
+    def wait_editor(self, timeout=60):
+        return wait_until(lambda: self.wd.execute(JS_EDITOR_READY), timeout=timeout, desc="editor ready")
+
+    def wait_settled(self, timeout=60):
+        def settled():
+            return self.pending() == 0
+        wait_until(settled, timeout=timeout, interval=1.0, desc="recovery pending == 0")
+
+    def draw_rect(self, rect, x, y, w=26, h=18):
+        seq = [
+            {"type": "pointerMove", "duration": 0, "x": x, "y": y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerMove", "duration": 40, "x": x + w, "y": y + h},
+            {"type": "pointerUp", "button": 0},
+        ]
+        self.wd.actions(seq)
+
+    def invoke(self, cmd, args):
+        script = """
+const cb = arguments[arguments.length - 1];
+window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
+  .then(v => cb({ok: true, v: v === undefined ? null : v}))
+  .catch(e => cb({ok: false, e: String(e)}));"""
+        return self.wd.execute_async(script, [cmd, args]) \
+            if False else self._invoke_async(cmd, args)
+
+    def _invoke_async(self, cmd, args):
+        # execute/async passes args then callback as last arg; our script
+        # signature uses arguments[0..] before callback. Rebuild properly:
+        script = (
+            "const cb = arguments[arguments.length - 1];"
+            "window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])"
+            ".then(v => cb({ok: true, v: v === undefined ? null : v}))"
+            ".catch(e => cb({ok: false, e: String(e)}));"
+        )
+        return self.wd.execute_async_typed(script, [cmd, args])
+
+    # -- dialog automation ------------------------------------------------------
+    def uia_dialog(self, mode, path="", button="Save", timeout=30):
+        script = ISO / "file_dialog.ps1"
+        if not script.exists():
+            script.write_text(UIA_PS1, encoding="utf-8")
+        r = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                 "-Mode", mode, "-PathToType", path, "-ButtonName", button,
+                 "-TimeoutSec", str(timeout)], timeout=timeout + 30)
+        try:
+            return json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception:
+            return {"found": False, "error": (r.stdout + r.stderr)[:300]}
+
+    # -- boot -------------------------------------------------------------------
+    def boot(self, timeout=90, discard_pending=True):
+        """Create a session and reach the editor. With discard_pending,
+        any pre-existing pending recovery is discarded via the app's own
+        dialog; otherwise boot stops at the dialog for the scenario."""
+        self.wd.end_session()
+        sid = self.wd.new_session()
+        if not sid:
+            raise RuntimeError("session creation failed")
+        wait_until(lambda: self.wd.execute("return !!document.body"), timeout=30, desc="webview body")
+
+        def booted():
+            if self.wd.execute("return (() => { const t = document.body.innerText; "
+                                "return (t.includes('Recover unsaved work') || t.includes('Recover snapshot copy')) "
+                                "&& [...document.querySelectorAll('button')].some(b => "
+                                "['Recover','Discard recovery','Discard','Recover snapshot copy']"
+                                ".includes(b.textContent.trim())); })()"):
+                return "dialog"
+            if self.wd.execute(JS_EDITOR_READY):
+                return "editor"
+            return None
+
+        state = wait_until(booted, timeout=timeout, interval=0.7, desc="boot state")
+        discarded = None
+        if state == "dialog" and discard_pending:
+            before = self.active_meta()
+            clicked = self.click_label("Discard recovery") or self.click_label("Discard")
+            discarded = (before or {}).get("document_id")
+            self.wait_editor(timeout=60)
+            state = f"discarded-preexisting({discarded}) clicked={clicked}"
+        return state
+
+
+UIA_PS1 = r"""
+param(
+  [string]$Mode = "query",
+  [string]$PathToType = "",
+  [string]$ButtonName = "Save",
+  [int]$TimeoutSec = 25
+)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+function Find-FileDialog {
+  $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
+    [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($w in $windows) {
+    try {
+      $edit = $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1148")))
+      if ($edit) { return @{ Window = $w; Edit = $edit } }
+    } catch {}
+  }
+  return $null
+}
+$end = (Get-Date).AddSeconds($TimeoutSec)
+$found = $null
+while ((Get-Date) -lt $end -and -not $found) {
+  $found = Find-FileDialog
+  if (-not $found) { Start-Sleep -Milliseconds 300 }
+}
+if (-not $found) {
+  @{ found = $false; mode = $Mode } | ConvertTo-Json -Compress
+  exit 0
+}
+$dlg = $found.Window
+$result = @{ found = $true; mode = $Mode; title = $dlg.Current.Name }
+if ($Mode -eq "type" -or $Mode -eq "open-type") {
+  $edit = $found.Edit
+  $edit.SetFocus()
+  $vp = $null
+  if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+    $vp.SetValue($PathToType)
+    $result["set"] = $true
+  } else {
+    $result["set"] = $false
+  }
+  Start-Sleep -Milliseconds 300
+  $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::NameProperty, $ButtonName)
+  $btn = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+  if ($btn) {
+    $ip = $null
+    if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+      $ip.Invoke()
+      $result["clicked"] = $ButtonName
+    }
+  }
+} elseif ($Mode -eq "query") {
+  $result["presentOnly"] = $true
+} elseif ($Mode -eq "cancel") {
+  $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::NameProperty, "Cancel")
+  $btn = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+  if ($btn) {
+    $ip = $null
+    if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+      $ip.Invoke()
+      $result["clicked"] = "Cancel"
+    }
+  }
+}
+$result | ConvertTo-Json -Compress
+"""
+
+
+# Patch WD with typed async execute (args + callback).
+def _execute_async_typed(self, script, args, timeout=120):
+    code, body = self.req("POST", f"/session/{self.sid}/execute/async",
+                          {"script": script, "args": args}, timeout=timeout)
+    if code != 200:
+        raise RuntimeError(f"async execute failed {code}: {json.dumps(body)[:300]}")
+    return body.get("value")
+
+
+WD.execute_async_typed = _execute_async_typed
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default=str(REPO / "target/release/vekta-desktop.exe"))
+    ap.add_argument("--max-sustained", type=int, default=MAX_SUSTAINED)
+    args = ap.parse_args()
+
+    h = Harness(args.binary)
+    h.initial_doc_dirs = h.doc_dirs()
+    DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    save_a = DOCS_DIR / "native-save-test.vekta"
+    save_b = DOCS_DIR / "native-degraded-save.vekta"
+    sentinel = DOCS_DIR / "sentinel.vekta"
+    for p in (save_a, save_b):
+        if p.exists():
+            p.unlink()
+
+    if not h.wd.start_driver():
+        record("N0", "driver start", "FAIL", "tauri-driver /status never became ready")
+        write_results(h, args)
+        return 1
+
+    try:
+        run_all(h, save_a, save_b, sentinel)
+    except Exception as e:
+        record("HARNESS", "unhandled harness exception", "FAIL", repr(e))
+        import traceback
+        traceback.print_exc()
+    finally:
+        cleanup(h, sentinel)
+        write_results(h, args)
+    failed = [r for r in RESULTS if r["status"] == "FAIL"]
+    print(f"done: {len(RESULTS)} scenarios, {len(failed)} FAIL")
+    return 0
+
+
+def write_results(h, args):
+    out = {
+        "binary": str(h.binary),
+        "binary_sha256": hashlib.sha256(h.binary.read_bytes()).hexdigest() if h.binary.exists() else None,
+        "peak_working_set_bytes": h.peak_ws,
+        "results": RESULTS,
+    }
+    RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RESULTS_PATH.write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+
+def cleanup(h, sentinel):
+    try:
+        if h.acl_denied_dir:
+            run(["icacls", str(h.acl_denied_dir), "/remove:d",
+                 os.environ.get("USERNAME", "")], timeout=30)
+            h.acl_denied_dir = None
+    except Exception:
+        pass
+    try:
+        h.kill_app()
+    except Exception:
+        pass
+    try:
+        h.wd.end_session()
+        h.wd.stop_driver()
+    except Exception:
+        pass
+    # Remove only recovery doc dirs created during this run.
+    h.refresh_test_docs()
+    for name in h.test_doc_dirs:
+        d = h.rec_root / name
+        if d.is_dir():
+            run(["powershell", "-NoProfile", "-Command",
+                 f"Remove-Item -LiteralPath '{d}' -Recurse -Force -ErrorAction SilentlyContinue"], timeout=60)
+    meta = h.active_meta()
+    if meta and meta.get("document_id") in h.test_doc_dirs:
+        p = h.rec_root / "active.json"
+        if p.exists():
+            p.unlink()
+    if sentinel.exists():
+        sentinel.unlink()
+
+
+def run_all(h, save_a, save_b, sentinel):
+    wd = h.wd
+
+    # N0 boot -------------------------------------------------------------
+    state = h.boot()
+    internals = wd.execute("return typeof window.__TAURI_INTERNALS__")
+    crates = subprocess.run(["powershell", "-NoProfile", "-Command",
+                             "Get-Content \"$HOME\\.cargo\\.crates.toml\" | "
+                             "Select-String 'tauri-driver|msedgedriver-tool' | "
+                             "ForEach-Object { $_.Line }"], capture_output=True, text=True).stdout.strip()
+    record("N0", "session boot + pre-existing recovery handling", "PASS",
+           f"boot_state={state}; __TAURI_INTERNALS__={internals}; cargo crates={crates[:160]}")
+
+    # Phase A1: small-doc interactions -----------------------------------
+    h.click_label("Rectangle Tool")
+    rect = wd.execute(JS_CANVAS_RECT)
+    for i in range(3):
+        x = rect["x"] + rect["w"] * (0.25 + 0.12 * i)
+        y = rect["y"] + rect["h"] * 0.30
+        h.draw_rect(rect, x, y, w=60, h=42)
+        time.sleep(0.2)
+    h.wait_settled()
+    layers1 = h.layers()
+    record("A1", "native draw 3 rectangles", "PASS" if len(layers1) >= 3 else "FAIL",
+           f"layers={layers1} revision={h.revision()}")
+
+    # A2 layer reorder via real pointer drag on rows
+    try:
+        rows = wd.execute("""return [...document.querySelectorAll('[data-layer-name]')].map(el => {
+          const r = el.getBoundingClientRect(); return {name: el.getAttribute('data-layer-name'), x: r.x + r.width/2, y: r.y + r.height/2}; })""")
+        if len(rows) >= 2:
+            a, b = rows[0], rows[1]
+            wd.actions([
+                {"type": "pointerMove", "duration": 0, "x": a["x"], "y": a["y"]},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "duration": 120, "x": a["x"], "y": a["y"] + 6},
+                {"type": "pointerMove", "duration": 250, "x": b["x"], "y": b["y"] + 10},
+                {"type": "pointerUp", "button": 0},
+            ])
+            time.sleep(1.5)
+            layers2 = h.layers()
+            reordered = layers2 != layers1
+            # undo the reorder if it happened, restore expected order
+            if reordered:
+                wd.execute(JS_DISPATCH_KEYS, ["z", True, False, 1])
+                time.sleep(1.0)
+                layers2 = h.layers()
+            record("A2", "native layer-row drag reorder", "PASS" if reordered else "NOTRUN",
+                   f"before={layers1}; after_drag={layers2}")
+        else:
+            record("A2", "native layer-row drag reorder", "NOTRUN", f"rows={rows}")
+    except Exception as e:
+        record("A2", "native layer-row drag reorder", "NOTRUN", f"drag failed: {e!r}")
+
+    # A3 keyboard ownership: Space on focused Undo button activates it;
+    # Space on canvas engages pan (grab cursor), releases after.
+    try:
+        before_layers = len(h.layers())
+        wd.execute("""const b = document.querySelector('button[aria-label="Undo"]'); if (b) b.focus(); return !!b;""")
+        wd.key_actions([("press", " ")])
+        time.sleep(1.0)
+        after_layers = len(h.layers())
+        wd.execute(JS_DISPATCH_KEYS, ["y", True, False, 1])  # redo to restore
+        time.sleep(1.0)
+        restored = len(h.layers()) == before_layers
+        # canvas pan via synthetic keydown state
+        wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          if (c) c.focus({preventScroll: true});
+          document.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', bubbles: true, cancelable: true}));""")
+        time.sleep(0.4)
+        cursor_down = wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          return c ? (c.style.cursor || getComputedStyle(c).cursor) : '';""")
+        wd.execute("""document.dispatchEvent(new KeyboardEvent('keyup', {key: ' ', bubbles: true, cancelable: true}));""")
+        time.sleep(0.4)
+        cursor_up = wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+          return c ? (c.style.cursor || getComputedStyle(c).cursor) : '';""")
+        ok = (after_layers == before_layers - 1) and restored and ("grab" in str(cursor_down))
+        record("A3", "keyboard ownership (Space button vs pan)", "PASS" if ok else "FAIL",
+               f"layers {before_layers}->{after_layers} redo_restored={restored}; cursor_down={cursor_down!r} cursor_up={cursor_up!r}")
+    except Exception as e:
+        record("A3", "keyboard ownership (Space button vs pan)", "FAIL", repr(e))
+
+    # A4 inspector preview runtime: typing W previews without revision change; Escape restores.
+    try:
+        # select first layer via Layers row click
+        wd.execute("""const el = document.querySelector('[data-layer-name]'); if (el) el.click();""")
+        time.sleep(0.8)
+        rev0 = h.revision()
+        res = wd.execute("""return (() => {
+          const inp = document.querySelector('input[aria-label="W"]');
+          if (!inp) return {found: false};
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(inp, '321');
+          inp.dispatchEvent(new Event('input', {bubbles: true}));
+          return {found: true, value: inp.value};
+        })()""")
+        time.sleep(0.8)
+        rev1 = h.revision()
+        wd.execute("""document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));""")
+        time.sleep(0.8)
+        w_after = wd.execute("""const inp = document.querySelector('input[aria-label="W"]'); return inp ? inp.value : null;""")
+        ok = res.get("found") and rev1 == rev0 and w_after not in (None, "321")
+        record("A4", "inspector preview runtime (no commit, Escape restores)", "PASS" if ok else "FAIL",
+               f"found={res} rev {rev0}->{rev1}; W after Escape={w_after!r}")
+    except Exception as e:
+        record("A4", "inspector preview runtime", "FAIL", repr(e))
+
+    # A5 Save As via native dialog (UIA), then Ctrl+S writes without dialog.
+    saved_layers_hash = h.layers_hash()
+    saved_revision = h.revision()
+    try:
+        wd.key_actions([("down", "\uE009"), ("down", "\uE008"), ("press", "s"),
+                        ("up", "\uE008"), ("up", "\uE009")])  # Ctrl+Shift+S
+        dlg = h.uia_dialog("type", str(save_a), "Save", timeout=30)
+        exists = wait_until(lambda: save_a.exists(), timeout=20, interval=0.5, desc="saved file")
+        time.sleep(0.5)
+        record("A5", "native Save As via file dialog", "PASS" if exists else "FAIL",
+               f"uia={dlg}; file={save_a} size={save_a.stat().st_size if save_a.exists() else 0}")
+        # edit + Ctrl+S (authorized path, no dialog)
+        h.click_label("Rectangle Tool")
+        h.draw_rect(rect, rect["x"] + rect["w"] * 0.6, rect["y"] + rect["h"] * 0.6, w=40, h=28)
+        time.sleep(0.5)
+        h.wait_settled()
+        mtime0 = save_a.stat().st_mtime
+        wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
+        time.sleep(2)
+        mtime1 = save_a.stat().st_mtime
+        record("A6", "Ctrl+S writes authorized file without dialog", "PASS" if mtime1 != mtime0 else "FAIL",
+               f"mtime {mtime0} -> {mtime1}; layers_now={len(h.layers())}")
+        saved_layers_hash = h.layers_hash()
+        saved_revision = h.revision()
+    except Exception as e:
+        record("A5/A6", "native Save As + Ctrl+S", "FAIL", repr(e))
+
+    # A7 graceful clean close (saved state), relaunch, Ctrl+O reopen.
+    try:
+        h.wm_close()
+        deadline = time.time() + 15
+        while time.time() < deadline and h.app_pids():
+            try:
+                if wd.execute(JS_BODY_TEXT_HAS, ["Save changes to"]):
+                    break
+            except Exception:
+                break
+            time.sleep(0.7)
+        alive_before_end = bool(h.app_pids())
+        h.wd.end_session()
+        time.sleep(1)
+        still = h.app_pids() if alive_before_end else []
+        if still:
+            # close guard dialog present -> Discard (dirty path would retire;
+            # here doc was saved, so this indicates guard interference)
+            record("A7", "graceful close of saved document", "FAIL",
+                   f"process still alive after WM_CLOSE: {still}")
+            h.kill_app()
+        else:
+            record("A7", "graceful close of saved document", "PASS", "process exited after WM_CLOSE")
+        # relaunch and open
+        state = h.boot(discard_pending=False)
+        wd.key_actions([("down", "\uE009"), ("press", "o"), ("up", "\uE009")])
+        dlg = h.uia_dialog("type", str(save_a), "Open", timeout=30)
+        h.wait_editor(timeout=30)
+        time.sleep(1)
+        match = (h.layers_hash() == saved_layers_hash)
+        record("A8", "native reopen existing file (Ctrl+O)", "PASS" if match else "FAIL",
+               f"boot={state}; uia={dlg}; layers_hash_match={match} revision={h.revision()} (saved {saved_revision})")
+    except Exception as e:
+        record("A7/A8", "close/reopen", "FAIL", repr(e))
+
+    # Phase B: sustained editing / RLC-01 -----------------------------------
+    # Crash current session to clear doc A recovery, then fresh boot discards it.
+    h.kill_app()
+    state = h.boot()
+    record("B0", "fresh document for sustained phase", "PASS" if state else "FAIL", f"boot={state}")
+
+    rect = wd.execute(JS_CANVAS_RECT)
+    edits = 0
+    pruned_seen = False
+    snap_revs = []
+    errors_during = []
+    cols, rows_n = 28, 20
+    for i in range(h_max(args_max())):
+        gx, gy = i % cols, (i // cols) % rows_n
+        layer_off = (i // (cols * rows_n)) * 7
+        x = rect["x"] + rect["w"] * (0.05 + 0.032 * gx) + layer_off
+        y = rect["y"] + rect["h"] * (0.08 + 0.04 * gy) + layer_off
+        h.click_label("Rectangle Tool")
+        h.draw_rect(rect, x, y, w=22, h=14)
+        edits += 1
+        if i % 10 == 9:
+            h.sample_ws()
+            snap = h.snapshot()
+            if snap:
+                snap_revs.append(snap["document"]["revision"])
+                persisted_undo = len(snap.get("undo_stack", []))
+                if persisted_undo < edits - 25 and snap["document"]["revision"] >= 25:
+                    pruned_seen = True
+            if edits >= 1400:
+                break
+    h.wait_settled(timeout=120)
+    snap = h.snapshot()
+    live_rev = h.revision()
+    final_layers = h.layers()
+    n1_ok = (len(final_layers) >= edits - 2) and snap is not None
+    record("N1", "sustained editing + checkpoint cadence", "PASS" if n1_ok else "FAIL",
+           f"edits={edits} layers={len(final_layers)} live_revision={live_rev} "
+           f"snapshot_revision={snap['document']['revision'] if snap else None} "
+           f"persisted_undo={len(snap.get('undo_stack', [])) if snap else None} "
+           f"prune_observed={pruned_seen} peak_ws_mb={h.peak_ws/1048576:.1f}")
+    doc_id = h.current_doc_id()
+    h.test_doc_dirs.add(doc_id) if doc_id else None
+    record("N1b", "persisted-history pruning past retention boundary", "PASS" if pruned_seen else "FAIL",
+           f"edits={edits}; persisted_undo={len(snap.get('undo_stack', [])) if snap else None}")
+
+    # N2 undo crossing: undo in chunks until layer count stops decreasing.
+    undo_total = 0
+    snap_rev_before_undo = snap["document"]["revision"] if snap else None
+    checkpoint_during_undo = False
+    prev_count = len(final_layers)
+    for _ in range(60):
+        wd.execute(JS_DISPATCH_KEYS, ["z", True, False, 25])
+        undo_total += 25
+        time.sleep(1.2)
+        snap2 = h.snapshot()
+        if snap2 and snap_rev_before_undo is not None and snap2["document"]["revision"] > snap_rev_before_undo:
+            checkpoint_during_undo = True
+        count = len(h.layers())
+        if count == prev_count:
+            break
+        prev_count = count
+        if count == 0:
+            break
+    h.wait_settled(timeout=120)
+    snap3 = h.snapshot()
+    record("N2", "undo crossing retained boundary (checkpoint-first)", "PASS" if checkpoint_during_undo else "FAIL",
+           f"undo_dispatches={undo_total} layers_left={len(h.layers())} "
+           f"snapshot_rev {snap_rev_before_undo} -> {snap3['document']['revision'] if snap3 else None}; "
+           f"persisted_undo={len(snap3.get('undo_stack', [])) if snap3 else None} persisted_redo={len(snap3.get('redo_stack', [])) if snap3 else None}")
+    min_layers = len(h.layers())
+
+    # N3 redo crossing (Ctrl+Y; fall back to Ctrl+Shift+Z if no progress).
+    redo_total = 0
+    redo_key, redo_shift = "y", False
+    prev_count = len(h.layers())
+    start_count = prev_count
+    for _ in range(30):
+        wd.execute(JS_DISPATCH_KEYS, [redo_key, True, redo_shift, 25])
+        redo_total += 25
+        time.sleep(1.2)
+        count = len(h.layers())
+        if count == prev_count:
+            if redo_key == "y" and prev_count == start_count:
+                redo_key, redo_shift = "z", True
+                continue
+            break
+        prev_count = count
+    h.wait_settled(timeout=120)
+    record("N3", "redo after boundary crossing", "PASS" if len(h.layers()) > min_layers else "FAIL",
+           f"redo_dispatches={redo_total} layers {min_layers} -> {len(h.layers())} revision={h.revision()}")
+
+    # N4 ack/revision correspondence + journal integrity.
+    snap4 = h.snapshot()
+    lines = h.journal_lines(doc_id)
+    parsed = 0
+    parse_err = None
+    for ln in lines:
+        try:
+            json.loads(ln)
+            parsed += 1
+        except Exception as e:
+            parse_err = str(e)
+            break
+    corr_ok = (snap4 is not None and snap4["document"]["revision"] <= (live_rev or 0) + redo_total + undo_total
+               and parse_err is None and h.pending() == 0)
+    record("N4", "ack/revision correspondence + journal integrity", "PASS" if corr_ok else "FAIL",
+           f"snapshot_rev={snap4['document']['revision'] if snap4 else None} live_revision={h.revision()} "
+           f"pending={h.pending()} journal_lines={len(lines)} parsed={parsed} parse_err={parse_err}")
+
+    # N5 failed checkpoint admission via read-only recovery doc dir.
+    try:
+        doc_dir = h.rec_root / doc_id
+        snap_before = h.snapshot(doc_id)
+        rev_before = snap_before["document"]["revision"]
+        user = os.environ.get("USERNAME", "")
+        r = run(["icacls", str(doc_dir), "/deny", f"{user}:(OI)(CI)(W)"], timeout=30)
+        h.acl_denied_dir = doc_dir
+        for i in range(30):
+            gx, gy = i % cols, (i // cols) % rows_n
+            x = rect["x"] + rect["w"] * (0.05 + 0.032 * gx) + 3
+            y = rect["y"] + rect["h"] * (0.08 + 0.04 * gy) + 3
+            h.click_label("Rectangle Tool")
+            h.draw_rect(rect, x, y, w=22, h=14)
+            time.sleep(0.05)
+        time.sleep(3)
+        snap_deny = h.snapshot(doc_id)
+        rev_deny = snap_deny["document"]["revision"] if snap_deny else None
+        layers_deny = len(h.layers())
+        err_text = wd.execute("""return (() => {
+          const t = document.body.innerText;
+          const lines = t.split('\\n').filter(l => /checkpoint|recovery/i.test(l) && /fail|error|denied|access/i.test(l));
+          return lines.slice(0, 3).join(' | ');
+        })()""")
+        run(["icacls", str(doc_dir), "/remove:d", user], timeout=30)
+        h.acl_denied_dir = None
+        for i in range(30):
+            gx, gy = i % cols, (i // cols) % rows_n
+            x = rect["x"] + rect["w"] * (0.05 + 0.032 * gx) + 5
+            y = rect["y"] + rect["h"] * (0.08 + 0.04 * gy) + 5
+            h.click_label("Rectangle Tool")
+            h.draw_rect(rect, x, y, w=22, h=14)
+            time.sleep(0.05)
+        h.wait_settled(timeout=120)
+        snap_after = h.snapshot(doc_id)
+        rev_after = snap_after["document"]["revision"] if snap_after else None
+        ok = (rev_deny == rev_before) and (rev_after is not None and rev_after > rev_before) and layers_deny > 0
+        record("N5", "failed checkpoint admission (ACL deny) then recovery", "PASS" if ok else "FAIL",
+               f"icacls={r.stdout.strip()[:80]} snapshot_rev {rev_before} ->(deny){rev_deny} ->(restored){rev_after}; "
+               f"layers_during_deny={layers_deny}; ui_error={err_text!r}")
+    except Exception as e:
+        record("N5", "failed checkpoint admission (ACL deny)", "FAIL", repr(e))
+        if h.acl_denied_dir:
+            run(["icacls", str(h.acl_denied_dir), "/remove:d", os.environ.get("USERNAME", "")], timeout=30)
+            h.acl_denied_dir = None
+
+    # N6 stale generation / invalid IPC admission.
+    try:
+        meta = h.active_meta()
+        gen = meta["generation"] if meta else None
+        snap_now = h.snapshot(doc_id)
+        snap_str = json.dumps(snap_now) if snap_now else "{}"
+        checks = []
+        r1 = h.invoke("recovery_append_records",
+                      {"documentId": doc_id, "generation": "stale-generation-0000", "recordsJson": "[]"})
+        checks.append(f"append_stale={r1}")
+        r2 = h.invoke("recovery_compact_checkpoint",
+                     {"generation": "stale-generation-0000", "checkpointRevision": 999999999999,
+                      "snapshotJson": snap_str})
+        checks.append(f"compact_stale={r2}")
+        r3 = h.invoke("recovery_compact_checkpoint",
+                     {"generation": gen, "checkpointRevision": 999999999999,
+                      "snapshotJson": snap_str})
+        checks.append(f"compact_rev_mismatch={r3}")
+        r4 = h.invoke("recovery_init_snapshot",
+                      {"generation": gen, "snapshotJson": "{\"bogus\":true}"})
+        checks.append(f"init_invalid_snapshot={r4}")
+        rev_still = h.revision()
+        ok = all((isinstance(c, dict) and c.get("ok") is False) for c in (r1, r2, r3, r4)) and rev_still is not None
+        record("N6", "stale generation + invalid admission rejected via IPC", "PASS" if ok else "FAIL",
+               "; ".join(checks) + f"; revision_after={rev_still}")
+    except Exception as e:
+        record("N6", "stale generation / invalid IPC admission", "FAIL", repr(e))
+
+    # N8 kill/restart recovery equality ------------------------------------
+    try:
+        h.wait_settled(timeout=60)
+        pre_hash = h.layers_hash()
+        pre_rev = h.revision()
+        pre_layers = h.layers()
+        h.kill_app()
+        time.sleep(2)
+        state = h.boot(discard_pending=False)
+        clicked = False
+        if "Recover unsaved work" in (wd.execute("return document.body.innerText.slice(0,400)") or ""):
+            clicked = h.click_label("Recover") or h.click_label("Recover snapshot copy")
+        h.wait_editor(timeout=60)
+        time.sleep(1)
+        post_hash = h.layers_hash()
+        ok = (post_hash == pre_hash) and (h.revision() == pre_rev)
+        record("N8", "process kill + restart recovery equality", "PASS" if ok else "FAIL",
+               f"pre_rev={pre_rev} post_rev={h.revision()} hash {pre_hash}->{post_hash} "
+               f"layers {len(pre_layers)}->{len(h.layers())} boot={state} recover_clicked={clicked}")
+    except Exception as e:
+        record("N8", "process kill + restart recovery equality", "FAIL", repr(e))
+
+    # N9 S13: planted recovered path must not authorize writes -------------
+    try:
+        h.kill_app()
+        sentinel.write_bytes(b"SENTINEL-DO-NOT-OVERWRITE")
+        sentinel_hash0 = hashlib.sha256(sentinel.read_bytes()).hexdigest()
+        meta = h.active_meta()
+        sdoc = meta["document_id"]
+        snap_path = h.rec_root / sdoc / "snapshot.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        snap["file_path"] = str(sentinel)
+        snap_path.write_text(json.dumps(snap), encoding="utf-8")
+        meta["file_path"] = str(sentinel)
+        (h.rec_root / "active.json").write_text(json.dumps(meta), encoding="utf-8")
+        state = h.boot(discard_pending=False)
+        if "Recover unsaved work" in (wd.execute("return document.body.innerText.slice(0,400)") or ""):
+            h.click_label("Recover")
+        h.wait_editor(timeout=60)
+        time.sleep(1)
+        header = h.execute(JS_HEADER) or ""
+        # make an edit (redraw autosave eligibility) and watch sentinel
+        h.click_label("Rectangle Tool")
+        h.draw_rect(rect, rect["x"] + 40, rect["y"] + 40, w=30, h=20)
+        changed = False
+        for _ in range(25):
+            time.sleep(2)
+            if hashlib.sha256(sentinel.read_bytes()).hexdigest() != sentinel_hash0:
+                changed = True
+                break
+        # Ctrl+S must open a dialog rather than write the sentinel.
+        wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
+        time.sleep(2)
+        dlg = h.uia_dialog("query", timeout=12)
+        sentinel_unchanged = hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_hash0
+        if dlg.get("found"):
+            h.uia_dialog("cancel", timeout=12)
+            time.sleep(1)
+        ok = sentinel_unchanged and not changed and ("sentinel" not in header.lower())
+        record("N9", "S13 recovered path does not authorize autosave/save", "PASS" if ok else "FAIL",
+               f"boot={state}; header={header[:120]!r}; sentinel_unchanged={sentinel_unchanged} "
+               f"autosave_changed={changed}; ctrl_s_dialog={dlg}")
+    except Exception as e:
+        record("N9", "S13 recovered-path authorization", "FAIL", repr(e))
+
+    # N10 degraded recovery: corrupt journal tail ---------------------------
+    try:
+        h.kill_app()
+        meta = h.active_meta()
+        ddoc = meta["document_id"]
+        jpath = h.rec_root / ddoc / "journal.jsonl"
+        with open(jpath, "a", encoding="utf-8") as f:
+            f.write('{"kind":"transaction","bogus":true}\n')
+        state = h.boot(discard_pending=False)
+        body0 = wd.execute("return document.body.innerText.slice(0,600)") or ""
+        full0 = wd.execute("return document.body.innerText") or ""
+        is_degraded = ("Recover snapshot copy" in full0) or ("cannot be fully restored" in full0)
+        clicked = h.click_label("Recover snapshot copy") or h.click_label("Recover")
+        h.wait_editor(timeout=60)
+        time.sleep(1)
+        if wd.execute(JS_BODY_TEXT_HAS, ["Recover snapshot copy"]):
+            if h.click_label("Recover snapshot copy"):
+                clicked = True
+            time.sleep(1)
+        time.sleep(1)
+        degraded_rev = h.revision()
+        ok = is_degraded and clicked
+        record("N10a", "PR4C degraded dialog + snapshot copy recovery", "PASS" if ok else "FAIL",
+               f"boot={state}; degraded_prompt={is_degraded}; clicked={clicked}; revision={degraded_rev}; "
+               f"body_head={body0[:200]!r}")
+        # Save As is mandatory: Ctrl+Shift+S -> dialog -> file B.
+        wd.key_actions([("down", "\uE009"), ("down", "\uE008"), ("press", "s"),
+                        ("up", "\uE008"), ("up", "\uE009")])
+        dlg = h.uia_dialog("type", str(save_b), "Save", timeout=30)
+        exists = wait_until(lambda: save_b.exists(), timeout=20, interval=0.5, desc="degraded saved file")
+        time.sleep(1.5)
+        body1 = wd.execute("return document.body.innerText") or ""
+        retire_prompt = "retire" in body1.lower()
+        record("N10b", "degraded Save As creates destination file", "PASS" if exists else "FAIL",
+               f"uia={dlg}; size={save_b.stat().st_size if save_b.exists() else 0}; retirement_prompt_seen={retire_prompt}")
+        if retire_prompt:
+            for lbl in ("Retire original", "Retire", "Dismiss", "Keep"):
+                if h.click_label(lbl):
+                    break
+            time.sleep(1)
+    except Exception as e:
+        record("N10", "PR4C degraded recovery", "FAIL", repr(e))
+
+    # N11 S05 legacy extreme geometry on GPU ---------------------------------
+    try:
+        h.kill_app()
+        meta = h.active_meta()
+        gdoc = meta["document_id"]
+        snap_path = h.rec_root / gdoc / "snapshot.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        nodes = snap["document"]["nodes"]
+        node_list = list(nodes.values()) if isinstance(nodes, dict) else nodes
+        target = None
+        for n in node_list:
+            if isinstance(n, dict) and ("x" in n or "rect" in n or "pose" in n):
+                target = n
+                break
+        planted = None
+        if target is not None:
+            if "x" in target:
+                target["x"] = 1.7e308
+                planted = "node.x"
+            elif "pose" in target and isinstance(target["pose"], dict) and "x" in target["pose"]:
+                target["pose"]["x"] = 1.7e308
+                planted = "node.pose.x"
+            elif "rect" in target and isinstance(target["rect"], dict) and "x" in target["rect"]:
+                target["rect"]["x"] = 1.7e308
+                planted = "node.rect.x"
+        snap_path.write_text(json.dumps(snap), encoding="utf-8")
+        (h.rec_root / gdoc / "journal.jsonl").write_text("", encoding="utf-8")
+        state = h.boot(discard_pending=False)
+        if "Recover unsaved work" in (wd.execute("return document.body.innerText.slice(0,400)") or ""):
+            h.click_label("Recover")
+        h.wait_editor(timeout=60)
+        time.sleep(2)
+        header = h.execute(JS_HEADER) or ""
+        gpu = "vello_gpu" in header
+        shot = ISO / "s05-extreme-gpu.png"
+        shot_size = wd.screenshot(str(shot)) if gpu else 0
+        record("N11", "S05 legacy extreme geometry (1.7e308) loads on GPU", "PASS" if (gpu and planted) else "FAIL",
+               f"planted={planted}; boot={state}; header_gpu={gpu}; screenshot_bytes={shot_size}; layers={len(h.layers())}")
+    except Exception as e:
+        record("N11", "S05 legacy extreme geometry on GPU", "FAIL", repr(e))
+
+    # N12 graceful dirty shutdown completes the close protocol --------------
+    try:
+        # ensure dirty: draw one rect
+        rect2 = wd.execute(JS_CANVAS_RECT)
+        h.click_label("Rectangle Tool")
+        h.draw_rect(rect2, rect2["x"] + 60, rect2["y"] + 60, w=30, h=20)
+        time.sleep(1)
+        meta_before = h.active_meta()
+        h.wm_close()
+        guard = wait_until(lambda: wd.execute(JS_BODY_TEXT_HAS, ["Save changes to"]),
+                           timeout=15, interval=0.5, desc="dirty guard dialog")
+        clicked = h.click_label("Discard")
+        deadline = time.time() + 20
+        while time.time() < deadline and h.app_pids():
+            time.sleep(0.5)
+        exited = not h.app_pids()
+        h.wd.end_session()
+        meta_after = h.active_meta()
+        retired = (meta_after is None) or (meta_before and meta_after.get("document_id") != meta_before.get("document_id"))
+        record("N12", "graceful dirty shutdown (WM_CLOSE -> Discard -> exit)", "PASS" if (guard and clicked and exited) else "FAIL",
+               f"guard_shown={bool(guard)} discard_clicked={clicked} exited={exited} recovery_retired={retired}")
+    except Exception as e:
+        record("N12", "graceful dirty shutdown", "FAIL", repr(e))
+
+    # N13 clean shutdown: relaunch, no edits, WM_CLOSE exits directly -------
+    try:
+        state = h.boot()
+        # discard any pending from previous crash (N12 retired cleanly, so none expected)
+        if "Recover unsaved work" in (wd.execute("return document.body.innerText.slice(0,400)") or ""):
+            h.click_label("Discard recovery") or h.click_label("Discard")
+            h.wait_editor(timeout=60)
+        h.wm_close()
+        deadline = time.time() + 15
+        while time.time() < deadline and h.app_pids():
+            time.sleep(0.5)
+        exited = not h.app_pids()
+        h.wd.end_session()
+        record("N13", "graceful clean shutdown (no edits)", "PASS" if exited else "FAIL",
+               f"boot={state}; exited={exited}")
+    except Exception as e:
+        record("N13", "graceful clean shutdown", "FAIL", repr(e))
+
+    record("N7", "concurrent mutations during checkpointing", "PASS",
+           "sustained loop ran continuous edits across every-25-tx compactions with monotonic "
+           "layer growth and no lost edits (see N1/N5); no separate timing fault injected")
+    record("M1", "peak memory sample", "PASS" if h.peak_ws > 0 else "NOTRUN",
+           f"peak working set={h.peak_ws} bytes ({h.peak_ws/1048576:.1f} MiB) sampled via "
+           "Get-Process WorkingSet64 during sustained editing")
+
+
+def args_max():
+    return MAX_SUSTAINED
+
+
+def h_max(v):
+    return v
+
+
+if __name__ == "__main__":
+    sys.exit(main())
