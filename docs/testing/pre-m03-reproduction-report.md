@@ -713,3 +713,117 @@ but must be checked at integration).
 - Remaining Tier A: RLC-01/PR4D, PR 4C implementation, S17 preview
   boundary, S16 local-build WASM leak, Ubuntu fuzz execution, WASM
   runtime qualifications. M03 remains NOT READY.
+
+## PR 4C implementation (`afb01b8` backend, `f80397c` frontend)
+
+- Scene/history split in core: `validate_scene[_with_meter]` (identity +
+  document invariants, no history) vs history reconstruction;
+  `degraded_eligibility()` classifies intact / budget / history-invalid
+  without invoking full-history validation as the eligibility gate.
+- `degraded_snapshot(new_id)`: fresh identity, revision restarts at 0
+  (monotonic within the new identity even from an exhausted original —
+  tested editable after MAX), empty stacks, `file_path=None`,
+  `saved_undo_depth=None` (dirty until explicit save), node/page/guide
+  ids preserved.
+- Native prep in `load_bundle_for_doc`: scene-invalid → existing
+  corrupt path (never eligible); history/journal failure with valid
+  scene → verified S14 asset load, stage under fresh id, rewritten
+  snapshot written (no activation at prep time, so declining leaves
+  only an inert orphan, cleaned on next prep via marker file).
+  Original evidence byte-identical throughout (tested).
+- Retirement: `retire_original_evidence` requires a fully-valid durable
+  checkpoint under the new id AND byte-identical original snapshot
+  (SHA-256 checked immediately before removal); frontend prompts only
+  after first successful save, with explicit Keep/Remove choice.
+- Tests: core eligibility/transform (scene-invalid, budget, corrupt
+  history, intact, MAX→editable fresh identity); storage prep/orphan
+  cleanup/scene-invalid quarantine/retirement refusals+success.
+  Two pre-PR4C tests updated to the new contract (invalid history and
+  over-budget now yield degraded bundles). Frontend dialog/retirement
+  prompt: typecheck/lint only — Playwright runtime NOT RUN.
+
+## PR 4D — RLC-01 bounded recovery lifecycle (`6fb24de` core, `ab0db86` frontend)
+
+- Persisted-history pruning at snapshot capture (`to_recovery_snapshot`):
+  oldest undo first (then redo) until reservation ≤ **8M units** (half
+  the reader budget reserved for subsequent journal replay — filling to
+  the full limit was caught by test and corrected). Live stacks
+  untouched; `saved_undo_depth` shifts by the dropped count or becomes
+  `None` when the saved position itself is pruned (never manufactured).
+- Journal dependency: retained tail is exactly what post-checkpoint
+  Undo/Redo replay consumes first; frontend tracks acked depths +
+  checkpoint baselines (parsed from exported snapshots) and forces an
+  ungated checkpoint at the drained-queue safe point when a flushed
+  batch crosses the retained boundary. Residual window: a crash
+  between journal append sync and that forced checkpoint can still
+  strand an out-of-boundary Undo record — replay then fails atomically
+  and PR 4C degraded recovery applies with disclosure; no silent loss.
+- Sustained-editing evidence (release-profile equivalence class,
+  debug-measured 70s/41s): 500-node doc, 8,000 then 14,000 real
+  transactions — captured snapshots validate within budget at exactly
+  the computed retained counts, saved checkpoint reachable iff not
+  pruned away, restored latest document identical, journal Undo
+  replay succeeds within retained depth and fails beyond it.
+- RLC-01 status: **implemented and core/storage-verified; frontend
+  boundary forcing NOT RUN end-to-end** (no Playwright execution in
+  this environment for the undo-crossing flow). RLC-01 therefore
+  remains open as a qualification item until that runtime test exists,
+  even though the writer→reader invariant now holds by construction
+  on the checkpoint path. PR 4C alone was never treated as closure.
+
+## S17 — Preview hardening (`5cd034c`)
+
+- Byte cap 16 MiB checked before parsing; command cap 256; allowlist
+  exactly {SetNodeTransform, SetFill, ClearFill, ResizePage} with
+  identifier existence and finite/min-size/magnitude geometry checks —
+  all in core `ops::validate_preview_commands` (typed errors; WASM
+  maps to JS). Reproduced fixtures now reject: 200k-command/21.4MB
+  payload (byte cap), CreatePage-as-preview (allowlist). Valid
+  previews unchanged (fill transient, transform incl. scaled-group
+  children, revision/history untouched); selection change already
+  cleared stale previews (verified). No clone optimization: measured
+  host overhead (+~38% frame at 10k, ~9.2ms total) stays in frame
+  budget; browser runtime NOT RUN.
+- Note: `JsValue::from_str` panics on non-wasm32 hosts, so rejection
+  coverage lives at the core boundary; WASM-entry tests assert Ok
+  paths only. One test initially failed on selection-overlay
+  rendering differences — fixture corrected to hold selection constant.
+
+## S16 — Production WASM isolation (`5dc6697`)
+
+- Fault-injection builds now target the separate gitignored
+  `src/wasm-pkg-fault-injection/`; CI stages it over `src/wasm-pkg`
+  only for the UI suite, then rebuilds production WASM and hard-fails
+  on any `force_device_loss` in production `.d.ts`/`.js` (same assert
+  in the release workflow). `tauri.conf.json` `beforeBuildCommand`
+  now rebuilds release WASM first, closing the local `pnpm tauri
+  build` contamination path. Frontend triggers gated behind
+  `VITE_FAULT_INJECTION=1` (set only by CI staging).
+- Local verification executed: clean release build → 0 exports;
+  FI build → exports only in separate dir (prod untouched 0);
+  simulated contamination copy → release rebuild → 0; production
+  frontend build → 0 hits in JS+WASM (FI-mode build → triggers
+  present, proving the gate); `pnpm tauri build --bundles nsis`
+  succeeded through the new beforeBuildCommand; app binary and
+  installer byte scans find 0 `force_device_loss` (installer scan is
+  weak evidence — compressed payload — app-binary/dist scans are the
+  strong ones). NSIS install + launch smoke: NOT RUN.
+
+## Final manifest (stack order for integration)
+
+main (`7491fa9`) → S02 (`8e4399a`) → PR3A/3B (`d0345c3`) → PR3C
+(`dbaf0be`) → S06/S05 (`045d890`) → PR4B (`9096929`) → S13
+(`0f95ef1`) → S14 (`3aaceca`) → PR4C design (`b446e86`) → PR4C impl
+(`f80397c`) → PR4D (`ab0db86`) → S17 (`5cd034c`) → S16 (`5dc6697`) →
+this ledger. **S01 (`8e48877`) remains independent and must be
+integrated explicitly.**
+
+## Outstanding qualifications (unchanged truth)
+
+Ubuntu CI fuzz execution; WASM runtime stack + recovery
+qualification; S13 end-to-end IPC; S14 process-kill interruption;
+S05 legacy-extreme renderer handling; S06 historical
+checkpoint/journal geometry; PR4B accounting coverage review;
+peak-memory measurements; frontend boundary-forcing runtime test
+(RLC-01 closure); NSIS install/launch smoke; S01 integration.
+M03 remains NOT READY.
