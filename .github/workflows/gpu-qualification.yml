@@ -126,6 +126,7 @@ jobs:
       - name: Run forced GPU device-loss qualification
         shell: pwsh
         run: |
+          $env:VEKTA_GPU_SWIFTSHADER = "1"
           $out = pnpm exec playwright test -g "forced GPU device loss" 2>&1 | Out-String
           Write-Host $out
           if ($out -notmatch "1 passed") {
