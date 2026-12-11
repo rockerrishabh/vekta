@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # wgpu 31 needs a vello_gpu release targeting it (vello_gpu 0.5.0
+    # requires wgpu ^30.0.0). Revisit when vello_gpu supports wgpu 31.
+    ignore:
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
