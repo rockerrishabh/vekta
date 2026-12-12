@@ -181,7 +181,7 @@ fn preview_unknown_target_and_invalid_geometry_rejected() {
 }
 
 #[test]
-fn valid_preview_is_transient_and_selection_change_clears_it() {
+fn valid_preview_is_transient_and_selection_change_resolves_it() {
     let (mut engine, _page, rect_id, _doc) = engine_with_rect();
     // Hold selection constant across comparisons so only the preview
     // fill (not the selection overlay) varies between renders.
@@ -206,21 +206,38 @@ fn valid_preview_is_transient_and_selection_change_clears_it() {
     assert_eq!(revision_after.revision, revision_before.revision);
     assert_eq!(revision_after.nodes, revision_before.nodes);
 
-    // Selection change clears the stale preview.
+    // Selection change resolves the pending preview as exactly one
+    // commit (alpha.7 flicker fix): the frame after selection equals
+    // the previewed frame, never the stale baseline.
     engine.select_node(Some(rect_id.to_string())).unwrap();
     assert_eq!(
         engine.render_cpu_rgba_snapshot(),
-        baseline,
-        "selection change must clear preview"
+        previewed,
+        "selection must resolve the preview, not discard it"
+    );
+    let after_resolve: Document =
+        serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    assert_eq!(after_resolve.revision, revision_before.revision + 1);
+    assert!(
+        !engine.clear_inspector_preview().unwrap(),
+        "preview already resolved by selection"
     );
 
-    // Explicit clear also restores baseline rendering.
+    // Explicit clear still cancels a fresh preview without committing:
+    // rendering returns to the (now black) committed baseline.
+    let white = vec![EditorCommand::SetFill {
+        node_ids: vec![rect_id],
+        fill: RgbaColor::WHITE,
+    }];
     engine
-        .preview_inspector_commands_json(&serde_json::to_string(&commands).unwrap())
+        .preview_inspector_commands_json(&serde_json::to_string(&white).unwrap())
         .unwrap();
-    assert_ne!(engine.render_cpu_rgba_snapshot(), baseline);
+    assert_ne!(engine.render_cpu_rgba_snapshot(), previewed);
     engine.clear_inspector_preview().unwrap();
-    assert_eq!(engine.render_cpu_rgba_snapshot(), baseline);
+    assert_eq!(engine.render_cpu_rgba_snapshot(), previewed);
+    let after_clear: Document =
+        serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
+    assert_eq!(after_clear.revision, revision_before.revision + 1);
 }
 
 #[test]

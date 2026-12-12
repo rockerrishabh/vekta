@@ -46,13 +46,21 @@ editing/recovery core.
   WASM. OPFS/IndexedDB autosave with honest status labels
   (explicitly _not_ journal recovery; downloads remain the durable
   browser save). Static GitHub Pages playground:
-  <https://rockerrishabh.github.io/vekta/>.
+  <https://vekta.rockerrishabh.me/>.
 - Renderer lifecycle hardening: deterministic `device.destroy()`
   teardown on switch/reattach/unmount/disposal, intent fencing
   against spurious loss handling, event-driven (non-polling)
   idle device-loss detection rendered visible, bounded/deduped
   recovery, and always-on passive lifecycle counters
   (test-hook only in builds that enable it).
+
+### Fixed
+
+- Fill/opacity flicker on reselect: a pending inspector fill preview
+  is now resolved (committed exactly once) before any
+  selection-driven render, the hex/opacity fields share one pending
+  RGBA value, and reselecting a layer never presents stale fill or
+  adds history. Escape still cancels uncommitted previews.
 
 ### Changed
 

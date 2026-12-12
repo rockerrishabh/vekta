@@ -23,7 +23,8 @@ use vekta_core::ops::{
 use vekta_core::{
     CommittedMutation, Document, EditorCommand, EditorSession, EditorViewState, GuideAxis,
     MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, PageSurface, RecoveryRecord,
-    RecoverySnapshot, RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
+    RecoveryRecordKind, RecoverySnapshot, RgbaColor, Transaction, TransactionSummary,
+    parse_recovery_journal,
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
@@ -654,7 +655,7 @@ impl VektaWasmEngine {
     pub fn switch_page(&mut self, page_id_str: &str) -> Result<(), JsValue> {
         let page_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
-        self.inspector_preview = None;
+        self.resolve_inspector_preview();
         self.session
             .switch_page(page_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -799,6 +800,10 @@ impl VektaWasmEngine {
             .map_err(|e| JsValue::from_str(&e.to_string()));
         }
 
+        // Gesture renders ignore the Inspector preview; resolve any
+        // pending edit first so no presented frame shows stale fill.
+        // (Pan above retains the preview, which panning renders apply.)
+        self.resolve_inspector_preview();
         let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
         let mut selection_changed = false;
         let cursor;
@@ -1943,6 +1948,76 @@ impl VektaWasmEngine {
         Ok(true)
     }
 
+    /// Resolves a pending Inspector preview by committing it as exactly
+    /// one transaction (alpha.7 flicker fix). Selection-driven renders
+    /// must never discard the preview and present the stale committed
+    /// document for a frame before the frontend's blur-commit lands, so
+    /// selection/page-switch/pointer entry points call this BEFORE
+    /// changing selection or starting a gesture. Every pending edit is
+    /// committed, explicitly canceled (Escape/undo paths clear without
+    /// resolving), or rejected with an observable error — never silently
+    /// dropped: an apply failure queues an `INSPECTOR_EDIT_REJECTED`
+    /// mutation outcome for the host to surface, and selection still
+    /// proceeds. Returns whether a transaction was committed.
+    fn resolve_inspector_preview(&mut self) -> bool {
+        let Some(commands) = self.inspector_preview.take() else {
+            return false;
+        };
+        if commands.is_empty() {
+            return false;
+        }
+        let tx = Transaction::new(self.session.revision(), "Inspector Edit", commands);
+        match self.session.apply_transaction(tx.clone()) {
+            Ok(res) => {
+                self.finalize_committed_mutation(res);
+                true
+            }
+            Err(error) => {
+                self.queue_rejected_preview_outcome(
+                    &tx,
+                    format!("INSPECTOR_EDIT_REJECTED: {error}"),
+                );
+                false
+            }
+        }
+    }
+
+    /// Queues an observable rejection outcome for a preview that could
+    /// not be committed. The placeholder summary/record carry
+    /// resulting == base revision (no document change, nothing enters
+    /// the journal); the host distinguishes rejections by the
+    /// `INSPECTOR_EDIT_REJECTED:` render_error prefix.
+    fn queue_rejected_preview_outcome(&mut self, tx: &Transaction, message: String) {
+        let rev = self.session.revision();
+        let summary = TransactionSummary {
+            transaction_id: tx.transaction_id,
+            base_revision: rev,
+            resulting_revision: rev,
+            label: "Inspector Edit (rejected)".to_string(),
+            created_nodes: Vec::new(),
+            modified_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+        };
+        let recovery_record = RecoveryRecord {
+            document_id: self.session.document().id,
+            transaction_id: tx.transaction_id,
+            base_revision: rev,
+            resulting_revision: rev,
+            action: RecoveryRecordKind::ApplyTransaction {
+                transaction: tx.clone(),
+            },
+        };
+        if self.pending_mutation_outcomes.len() >= MAX_PENDING_MUTATION_OUTCOMES {
+            self.pending_mutation_outcomes.pop_front();
+        }
+        self.pending_mutation_outcomes.push_back(MutationOutcome {
+            summary,
+            view: self.session.view_state(),
+            recovery_record,
+            render_error: Some(message),
+        });
+    }
+
     /// Clears any active transient Inspector preview and re-renders the committed document.
     pub fn clear_inspector_preview(&mut self) -> Result<bool, JsValue> {
         if self.inspector_preview.take().is_some() {
@@ -2455,7 +2530,7 @@ impl VektaWasmEngine {
     pub fn toggle_select_node(&mut self, node_id: &str, shift: bool) -> Result<(), JsValue> {
         let id: NodeId = serde_json::from_str(&format!("\"{node_id}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid node_id: {e}")))?;
-        self.inspector_preview = None;
+        self.resolve_inspector_preview();
         if shift {
             let mut sel = self.session.selection().to_vec();
             if let Some(pos) = sel.iter().position(|&existing| existing == id) {
@@ -2482,7 +2557,7 @@ impl VektaWasmEngine {
     }
 
     pub fn select_node(&mut self, node_id: Option<String>) -> Result<(), JsValue> {
-        self.inspector_preview = None;
+        self.resolve_inspector_preview();
         match node_id {
             Some(s) => {
                 let id: NodeId = serde_json::from_str(&format!("\"{s}\""))

@@ -39,13 +39,14 @@ unchanged underneath.
 
 ## Static deployment
 
-`.github/workflows/pages.yml` builds the production frontend with
-`VITE_BASE_PATH=/vekta/` and deploys `dist` to GitHub Pages on
+`.github/workflows/pages.yml` builds the production frontend at
+base `/` (the custom domain serves the site root; a subpath base
+would 404 every asset there) and deploys `dist` to GitHub Pages on
 pushes to `main` touching web sources, plus manual dispatch.
 The production WASM build is reused (fault-injection exports
 asserted absent before upload). No accounts, backend, telemetry,
-or paid infrastructure. Published experimental URL (once Pages is
-enabled on the repo): <https://rockerrishabh.github.io/vekta/>.
+or paid infrastructure. Published experimental URL:
+<https://vekta.rockerrishabh.me/>.
 
 ## Explicit limitations (initial web release)
 
