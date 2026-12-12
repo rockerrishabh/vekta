@@ -400,6 +400,12 @@ pub struct LayerItemView {
     pub locked: bool,
     pub effectively_locked: bool,
     pub fill: Option<RgbaColor>,
+    /// Parent-local pose, used for canvas frame-label projection.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub rotation_deg: f64,
 }
 
 /// Selected node details for the inspector panel (`rectangle`, `frame`, or `group`).
@@ -1244,6 +1250,11 @@ impl EditorSession {
                     locked: r.locked,
                     effectively_locked: eff_lock,
                     fill: Some(r.fill),
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                    rotation_deg: r.rotation_deg,
                 }),
                 Node::Frame(f) => {
                     out.push(LayerItemView {
@@ -1261,6 +1272,11 @@ impl EditorSession {
                         locked: f.locked,
                         effectively_locked: eff_lock,
                         fill: f.fill,
+                        x: f.x,
+                        y: f.y,
+                        width: f.width,
+                        height: f.height,
+                        rotation_deg: f.rotation_deg,
                     });
                     self.collect_layer_views(f.id, &f.children, depth + 1, eff_vis, eff_lock, out);
                 }
@@ -1280,6 +1296,11 @@ impl EditorSession {
                         locked: g.locked,
                         effectively_locked: eff_lock,
                         fill: None,
+                        x: g.x,
+                        y: g.y,
+                        width: g.width,
+                        height: g.height,
+                        rotation_deg: g.rotation_deg,
                     });
                     self.collect_layer_views(g.id, &g.children, depth + 1, eff_vis, eff_lock, out);
                 }

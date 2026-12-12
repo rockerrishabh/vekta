@@ -68,14 +68,22 @@ export interface LayerItemView {
   effectively_visible: boolean;
   fill?: RgbaColor | null;
   has_children: boolean;
+  height: number;
   id: NodeId;
   index_in_parent: number;
   kind: string;
   locked: boolean;
   name: string;
   parent_id: NodeId;
+  rotation_deg: number;
   selected: boolean;
   visible: boolean;
+  width: number;
+  /**
+   * Parent-local pose, used for canvas frame-label projection.
+   */
+  x: number;
+  y: number;
   [k: string]: unknown;
 }
 /**
