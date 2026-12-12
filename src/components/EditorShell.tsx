@@ -1013,9 +1013,11 @@ export function EditorShell() {
         setGpuRecoverySignal((signal) => signal + 1);
       }
       setStatusError(
-        renderError
-          ? `Edit committed at revision ${outcome.view.revision}, but rendering failed: ${renderError}`
-          : null,
+        renderError?.startsWith("INSPECTOR_EDIT_REJECTED:")
+          ? `Pending inspector edit was rejected and discarded: ${renderError.slice("INSPECTOR_EDIT_REJECTED:".length).trim()}`
+          : renderError
+            ? `Edit committed at revision ${outcome.view.revision}, but rendering failed: ${renderError}`
+            : null,
       );
       return true;
     },
@@ -1755,7 +1757,12 @@ export function EditorShell() {
           if (exited) {
             refreshViewState();
           } else if (view?.selection.length) {
-            engineRef.current?.select_node(null);
+            try {
+              engineRef.current?.select_node(null);
+              handleTransactionCommitted();
+            } catch (err) {
+              handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+            }
             refreshViewState();
           }
         }
@@ -1789,6 +1796,7 @@ export function EditorShell() {
   }, [
     confirmConflictReload,
     dirtyGuardIntent,
+    handleTransactionCommitted,
     nativeSessionReady,
     pendingFileConflict,
     pendingRecovery,
@@ -2587,9 +2595,19 @@ export function EditorShell() {
                     // fix): the commit lands through the normal
                     // transaction path first, so no stale-fill frame
                     // can present. The engine also resolves previews
-                    // defensively on select for non-shell callers.
+                    // defensively on select for non-shell callers; a
+                    // resolve rejection surfaces via
+                    // handleTransactionCommitted instead of silently
+                    // dropping the pending edit.
                     commitInspectorRef.current?.();
-                    engine.toggle_select_node(layerId, shiftKey);
+                    try {
+                      engine.toggle_select_node(layerId, shiftKey);
+                      // Drain any engine-implicit commit outcome
+                      // (journal + autosave) before syncing.
+                      handleTransactionCommitted();
+                    } catch (err) {
+                      handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+                    }
                     refreshViewState();
                   }}
                   onEnterScope={(containerId) => {
@@ -2675,7 +2693,14 @@ export function EditorShell() {
               }}
               onToolSync={setTool}
               onToggleGuides={handleToggleGuides}
-              onViewStateSync={refreshViewState}
+              onViewStateSync={() => {
+                // Canvas selection can implicitly commit a pending
+                // inspector preview inside the engine (pointer-down
+                // resolve). Drain its outcome (journal/autosave/status)
+                // before syncing; a no-op when nothing is pending.
+                handleTransactionCommitted();
+                refreshViewState();
+              }}
               onTransactionCommitted={handleTransactionCommitted}
               onZoomChange={setZoomPercent}
             />
