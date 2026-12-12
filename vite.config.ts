@@ -6,6 +6,9 @@ import { defineConfig } from "vite";
 const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
+  // Static hosting (GitHub Pages) sets VITE_BASE_PATH=/vekta/; Tauri
+  // production/development builds keep the default "/".
+  base: process.env.VITE_BASE_PATH ?? "/",
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
