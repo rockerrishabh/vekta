@@ -47,6 +47,10 @@
     "page_name": {
       "type": "string"
     },
+    "page_surface": {
+      "description": "\"legacy_bounded\" | \"infinite\" (schema v3 page surface mode).",
+      "type": "string"
+    },
     "page_width": {
       "type": "number",
       "format": "double"
@@ -142,6 +146,7 @@
     "page_name",
     "page_width",
     "page_height",
+    "page_surface",
     "page_background",
     "layers",
     "selection",

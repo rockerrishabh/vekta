@@ -111,6 +111,8 @@ type EditorAction =
   | "zoom-100"
   | "zoom-selection"
   | "fit-page"
+  | "fit-content"
+  | "fit-frame"
   | "toggle-guides"
   | "toggle-ui"
   | "tool-select"
@@ -1385,6 +1387,20 @@ export function EditorShell() {
           engineRef.current?.fit_active_page();
           canvasHandleRef.current?.syncCamera();
           break;
+        case "fit-content":
+          engineRef.current?.fit_content();
+          canvasHandleRef.current?.syncCamera();
+          break;
+        case "fit-frame": {
+          const eng = engineRef.current;
+          if (eng) {
+            const current = JSON.parse(eng.view_state_json()) as EditorViewState;
+            const frameId = current.selection[0];
+            if (frameId) eng.fit_frame(frameId);
+          }
+          canvasHandleRef.current?.syncCamera();
+          break;
+        }
         case "toggle-guides":
           handleToggleGuides();
           break;
@@ -1509,12 +1525,14 @@ export function EditorShell() {
         runEditorAction("zoom-out");
         return;
       }
-      if (
-        (mod && (e.code === "Digit0" || e.code === "Numpad0" || e.key === "0")) ||
-        (!mod && !e.altKey && e.shiftKey && e.code === "Digit1")
-      ) {
+      if (mod && (e.code === "Digit0" || e.code === "Numpad0" || e.key === "0")) {
         e.preventDefault();
         runEditorAction("fit-page");
+        return;
+      }
+      if (!mod && !e.altKey && e.shiftKey && e.code === "Digit1") {
+        e.preventDefault();
+        runEditorAction("fit-content");
         return;
       }
       if (!mod && !e.altKey && e.shiftKey && e.code === "Digit2") {
@@ -1931,6 +1949,12 @@ export function EditorShell() {
           disabled: !view.selection.length,
         },
         { label: "Fit Page", action: "fit-page", shortcut: "Ctrl+0" },
+        { label: "Fit Content", action: "fit-content", shortcut: "Shift+1" },
+        {
+          label: "Fit Frame",
+          action: "fit-frame",
+          disabled: !(view.selection.length === 1 && view.selected_node?.kind === "frame"),
+        },
         {
           label: uiHidden ? "Show UI" : "Hide UI",
           action: "toggle-ui",
@@ -2121,6 +2145,14 @@ export function EditorShell() {
                           disabled: !view.selection.length,
                         },
                         { label: "Fit Page", action: "fit-page", shortcut: "Ctrl+0" },
+                        { label: "Fit Content", action: "fit-content", shortcut: "Shift+1" },
+                        {
+                          label: "Fit Frame",
+                          action: "fit-frame",
+                          disabled: !(
+                            view.selection.length === 1 && view.selected_node?.kind === "frame"
+                          ),
+                        },
                       ] as const
                     ).map((item) => (
                       <button
@@ -2137,7 +2169,9 @@ export function EditorShell() {
                               | "zoom-out"
                               | "zoom-100"
                               | "zoom-selection"
-                              | "fit-page",
+                              | "fit-page"
+                              | "fit-content"
+                              | "fit-frame",
                           );
                         }}
                       >
@@ -2348,7 +2382,7 @@ export function EditorShell() {
                   }}
                   onCreatePage={() => {
                     try {
-                      engine.create_page(null);
+                      engine.create_page(null, "infinite");
                       handleTransactionCommitted();
                     } catch (err) {
                       handleTransactionCommitted(err instanceof Error ? err.message : String(err));

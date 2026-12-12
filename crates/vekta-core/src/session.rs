@@ -118,6 +118,9 @@ impl RecoverySnapshot {
         let mut document = self.document.clone();
         document.id = new_id;
         document.revision = 0;
+        // The source snapshot was validated by the caller before this
+        // fresh-identity copy was built; normalize its schema here too.
+        document.schema_version = crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION;
         RecoverySnapshot {
             document_id: new_id,
             file_path: None,
@@ -359,6 +362,8 @@ pub struct EditorViewState {
     pub page_name: String,
     pub page_width: f64,
     pub page_height: f64,
+    /// "legacy_bounded" | "infinite" (schema v3 page surface mode).
+    pub page_surface: String,
     pub page_background: RgbaColor,
     pub layers: Vec<LayerItemView>,
     pub selection: Vec<NodeId>,
@@ -461,7 +466,11 @@ impl EditorSession {
 
     /// Creates a session from a loaded document, seeding active page from legacy `v1` hint or `pages[0]`.
     #[must_use]
-    pub fn from_document(document: Document, is_clean: bool) -> Self {
+    pub fn from_document(mut document: Document, is_clean: bool) -> Self {
+        // Normalize older-schema documents (e.g. recovered v2 snapshots)
+        // to the current schema; migration is additive (v2 -> v3 adds
+        // serde-defaulted page surfaces only).
+        document.schema_version = crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION;
         let active_page = document.initial_active_page().unwrap_or_default();
         Self {
             document,
@@ -479,11 +488,20 @@ impl EditorSession {
 
     /// Restores a session from a recovery snapshot and replays any newer journal records.
     pub fn from_recovery(
-        snapshot: RecoverySnapshot,
+        mut snapshot: RecoverySnapshot,
         records: &[RecoveryRecord],
     ) -> Result<Self, CoreError> {
         let mut meter = RecoveryWorkMeter::new();
         snapshot.validate_with_meter(&mut meter)?;
+        // Normalize ONLY after validation at the snapshot's own schema
+        // version has passed (validation rejects future versions, so
+        // this can never conceal an unsupported newer document):
+        // recovered sessions continue on the current schema lineage,
+        // matching from_document, so checkpoints/saves written from a
+        // recovered v2 session are authored as v3.
+        if snapshot.document.schema_version < crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION {
+            snapshot.document.schema_version = crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION;
+        }
         let initial_page = snapshot
             .active_page
             .filter(|id| {
@@ -999,24 +1017,30 @@ impl EditorSession {
             .collect();
 
         let page = self.active_page_node();
-        let (page_name, page_width, page_height, page_background, guides, children) = match page {
-            Ok(p) => (
-                p.name.clone(),
-                p.width,
-                p.height,
-                p.background,
-                p.guides.clone(),
-                p.children.as_slice(),
-            ),
-            Err(_) => (
-                "Page 1".to_string(),
-                Document::DEFAULT_PAGE_WIDTH,
-                Document::DEFAULT_PAGE_HEIGHT,
-                RgbaColor::WHITE,
-                Vec::new(),
-                &[][..],
-            ),
-        };
+        let (page_name, page_width, page_height, page_surface, page_background, guides, children) =
+            match page {
+                Ok(p) => (
+                    p.name.clone(),
+                    p.width,
+                    p.height,
+                    match p.surface {
+                        crate::model::PageSurface::Infinite => "infinite".to_string(),
+                        crate::model::PageSurface::LegacyBounded => "legacy_bounded".to_string(),
+                    },
+                    p.background,
+                    p.guides.clone(),
+                    p.children.as_slice(),
+                ),
+                Err(_) => (
+                    "Page 1".to_string(),
+                    Document::DEFAULT_PAGE_WIDTH,
+                    Document::DEFAULT_PAGE_HEIGHT,
+                    "legacy_bounded".to_string(),
+                    RgbaColor::WHITE,
+                    Vec::new(),
+                    &[][..],
+                ),
+            };
 
         let mut layers = Vec::new();
         self.collect_layer_views(self.active_page, children, 0, true, false, &mut layers);
@@ -1148,6 +1172,7 @@ impl EditorSession {
             page_name,
             page_width,
             page_height,
+            page_surface,
             page_background,
             layers,
             selection: self.selection.clone(),

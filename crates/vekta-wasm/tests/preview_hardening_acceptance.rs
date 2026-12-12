@@ -87,6 +87,7 @@ fn structural_and_mutation_commands_rejected_from_preview() {
             width: 100.0,
             height: 100.0,
             background: RgbaColor::WHITE,
+            surface: vekta_core::PageSurface::LegacyBounded,
         },
         EditorCommand::CreateRectangle {
             id: NodeId::new(),

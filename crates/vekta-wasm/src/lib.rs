@@ -22,8 +22,8 @@ use vekta_core::ops::{
 };
 use vekta_core::{
     CommittedMutation, Document, EditorCommand, EditorSession, EditorViewState, GuideAxis,
-    MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, RecoveryRecord, RecoverySnapshot,
-    RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
+    MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, PageSurface, RecoveryRecord,
+    RecoverySnapshot, RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
@@ -595,11 +595,51 @@ impl VektaWasmEngine {
     }
 
     /// Fits and centers the active page within the canvas CSS bounds.
+    /// Infinite pages fit their content instead (there is no finite
+    /// page rectangle); an empty infinite page falls back to a
+    /// deterministic 800x600 framing at the origin.
     pub fn fit_page(&mut self, css_width: f64, css_height: f64) -> Result<(), JsValue> {
         self.sync_page_camera();
         if let Ok(page) = self.session.active_page_node() {
-            self.viewport
-                .fit_page(page.width, page.height, css_width, css_height);
+            match page.surface {
+                PageSurface::LegacyBounded => {
+                    self.viewport
+                        .fit_page(page.width, page.height, css_width, css_height);
+                }
+                PageSurface::Infinite => {
+                    let bounds = self
+                        .roots_world_aabb(&page.children)
+                        .unwrap_or_else(|| Rect::new(0.0, 0.0, 800.0, 600.0));
+                    self.viewport.fit_rect(bounds, css_width, css_height, 8.0);
+                }
+            }
+            self.save_active_camera();
+        }
+        self.render()
+    }
+
+    /// Fits all top-level content on the active page (either surface mode).
+    pub fn fit_content(&mut self) -> Result<(), JsValue> {
+        self.sync_page_camera();
+        let (css_w, css_h) = self.viewport.css_size();
+        if let Ok(page) = self.session.active_page_node() {
+            let bounds = self
+                .roots_world_aabb(&page.children)
+                .unwrap_or_else(|| Rect::new(0.0, 0.0, 800.0, 600.0));
+            self.viewport.fit_rect(bounds, css_w, css_h, 8.0);
+            self.save_active_camera();
+        }
+        self.render()
+    }
+
+    /// Fits a single frame (by id) into the viewport.
+    pub fn fit_frame(&mut self, frame_id_str: &str) -> Result<(), JsValue> {
+        let frame_id: NodeId = serde_json::from_str(&format!("\"{frame_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid frame_id: {e}")))?;
+        self.sync_page_camera();
+        let (css_w, css_h) = self.viewport.css_size();
+        if let Some(bounds) = self.roots_world_aabb(&[frame_id]) {
+            self.viewport.fit_rect(bounds, css_w, css_h, 8.0);
             self.save_active_camera();
         }
         self.render()
@@ -2186,17 +2226,37 @@ impl VektaWasmEngine {
         Ok(true)
     }
 
-    pub fn create_page(&mut self, name: Option<String>) -> Result<String, JsValue> {
+    pub fn create_page(
+        &mut self,
+        name: Option<String>,
+        surface: Option<String>,
+    ) -> Result<String, JsValue> {
         let page_id = NodeId::new();
+        let (width, height, background, surface) =
+            match surface.as_deref().unwrap_or("legacy_bounded") {
+                "infinite" => (
+                    0.0,
+                    0.0,
+                    Document::DEFAULT_CANVAS_BACKGROUND,
+                    PageSurface::Infinite,
+                ),
+                _ => (
+                    Document::DEFAULT_PAGE_WIDTH,
+                    Document::DEFAULT_PAGE_HEIGHT,
+                    RgbaColor::WHITE,
+                    PageSurface::LegacyBounded,
+                ),
+            };
         let tx = Transaction::new(
             self.session.revision(),
             "Create Page",
             vec![EditorCommand::CreatePage {
                 id: page_id,
                 name,
-                width: Document::DEFAULT_PAGE_WIDTH,
-                height: Document::DEFAULT_PAGE_HEIGHT,
-                background: RgbaColor::WHITE,
+                width,
+                height,
+                background,
+                surface,
             }],
         );
         let res = self

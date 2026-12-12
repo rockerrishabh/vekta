@@ -503,6 +503,11 @@
                 "null"
               ]
             },
+            "surface": {
+              "description": "Page surface mode; defaults to LegacyBounded so historical\n(v2-era) journals replay with identical semantics.",
+              "$ref": "#/$defs/PageSurface",
+              "default": "legacy_bounded"
+            },
             "type": {
               "type": "string",
               "const": "create_page"
@@ -1037,6 +1042,10 @@
         "name": {
           "type": "string"
         },
+        "surface": {
+          "$ref": "#/$defs/PageSurface",
+          "default": "legacy_bounded"
+        },
         "width": {
           "type": "number",
           "format": "double"
@@ -1049,6 +1058,21 @@
         "height",
         "background",
         "children"
+      ]
+    },
+    "PageSurface": {
+      "description": "Page surface presentation mode (schema v3, additive).",
+      "oneOf": [
+        {
+          "description": "Finite artboard with stored dimensions (all v1/v2 pages;\nthe serde default for documents without the field).",
+          "type": "string",
+          "const": "legacy_bounded"
+        },
+        {
+          "description": "Continuous canvas: stored dimensions are ignored (0x0) and\n`background` is the canvas background color.",
+          "type": "string",
+          "const": "infinite"
+        }
       ]
     },
     "RectNode": {

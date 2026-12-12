@@ -12,7 +12,7 @@ use crate::math::{
 };
 
 /// Current schema version for serialized `Document` payloads.
-pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 3;
 pub const MAX_DOCUMENT_NODES: usize = 100_000;
 pub const MAX_HIERARCHY_DEPTH: usize = 256;
 pub const MAX_DOCUMENT_GUIDES: usize = 100_000;
@@ -247,6 +247,19 @@ pub struct Guide {
     pub position: f64,
 }
 
+/// Page surface presentation mode (schema v3, additive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PageSurface {
+    /// Finite artboard with stored dimensions (all v1/v2 pages;
+    /// the serde default for documents without the field).
+    #[default]
+    LegacyBounded,
+    /// Continuous canvas: stored dimensions are ignored (0x0) and
+    /// `background` is the canvas background color.
+    Infinite,
+}
+
 /// A top-level page artboard in the document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PageNode {
@@ -255,6 +268,8 @@ pub struct PageNode {
     pub width: f64,
     pub height: f64,
     pub background: RgbaColor,
+    #[serde(default)]
+    pub surface: PageSurface,
     /// Ordered bottom-to-top child node IDs on this page.
     pub children: Vec<NodeId>,
     /// Optional per-page alignment guides in page coordinates.
@@ -561,7 +576,21 @@ impl Document {
 
             match node {
                 Node::Page(page) => {
-                    validate_dimensions(page.id, page.width, page.height)?;
+                    match page.surface {
+                        PageSurface::LegacyBounded => {
+                            validate_dimensions(page.id, page.width, page.height)?;
+                        }
+                        PageSurface::Infinite => {
+                            // Canonical form: infinite pages carry exactly
+                            // zero dimensions (see CreatePage invariant).
+                            if page.width != 0.0 || page.height != 0.0 {
+                                return Err(CoreError::InvalidGeometry {
+                                    node_id: page.id,
+                                    reason: "infinite page dimensions must be zero".to_string(),
+                                });
+                            }
+                        }
+                    }
                     if !page_ids.contains(&page.id) {
                         return Err(invalid(format!(
                             "page node {} is missing from the page list",
@@ -740,16 +769,20 @@ impl Document {
         Ok(())
     }
 
-    /// Creates a new blank document with one default 1440x900 white `Page 1`.
+    /// Default canvas background for infinite pages in new documents.
+    pub const DEFAULT_CANVAS_BACKGROUND: RgbaColor = RgbaColor::rgb(232, 232, 232);
+
+    /// Creates a new blank document with one infinite-canvas `Page 1`.
     #[must_use]
     pub fn new_default(title: impl Into<String>) -> Self {
         let page_id = NodeId::new();
         let page = PageNode {
             id: page_id,
             name: "Page 1".to_string(),
-            width: Self::DEFAULT_PAGE_WIDTH,
-            height: Self::DEFAULT_PAGE_HEIGHT,
-            background: RgbaColor::WHITE,
+            width: 0.0,
+            height: 0.0,
+            background: Self::DEFAULT_CANVAS_BACKGROUND,
+            surface: PageSurface::Infinite,
             children: Vec::new(),
             guides: Vec::new(),
         };
@@ -1321,11 +1354,12 @@ impl Document {
             return PASTEBOARD;
         };
         let doc_pt = Point::new(doc_x, doc_y);
-        let mut color = if page.to_kurbo_rect().contains(doc_pt) {
-            page.background.composite_over(PASTEBOARD)
-        } else {
-            PASTEBOARD
-        };
+        let mut color =
+            if page.surface == PageSurface::Infinite || page.to_kurbo_rect().contains(doc_pt) {
+                page.background.composite_over(PASTEBOARD)
+            } else {
+                PASTEBOARD
+            };
         for &child_id in &page.children {
             self.composite_surface_color_at(child_id, Affine::IDENTITY, doc_pt, &mut color);
         }

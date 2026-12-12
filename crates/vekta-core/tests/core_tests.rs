@@ -4,9 +4,9 @@ use std::io::Cursor;
 use vekta_core::math::{NodePose, resize_with_fixed_anchor, world_delta_to_local};
 use vekta_core::{
     COMMAND_SCHEMA_VERSION, CoreError, Document, EditorCommand, EditorSession, FrameNode,
-    MAX_HIERARCHY_DEPTH, Node, NodeId, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot,
-    RgbaColor, Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage,
-    parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
+    MAX_HIERARCHY_DEPTH, Node, NodeId, PageSurface, RecoveryRecord, RecoveryRecordKind,
+    RecoverySnapshot, RgbaColor, Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest,
+    VektaPackage, parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
     write_vekta_archive_json,
 };
 
@@ -844,7 +844,7 @@ fn v1_fixture_migration_and_alpha3_forward_rejection_gate() {
     // M02 opens v1 cleanly: defaults applied, active_page seeded, assets preserved
     let pkg_loaded = read_vekta_archive(v1_buf).expect("M02 must open v1 fixture");
     assert_eq!(pkg_loaded.manifest.format_version, 1);
-    assert_eq!(pkg_loaded.document.schema_version, 2);
+    assert_eq!(pkg_loaded.document.schema_version, 3);
     let session = EditorSession::from_document(pkg_loaded.document.clone(), true);
     assert_eq!(session.active_page(), page2_id);
     assert_eq!(pkg_loaded.assets.get(&asset_sha), Some(&asset_bytes));
@@ -937,6 +937,7 @@ fn active_page_ownership_isolation_and_last_page_guard() {
                     width: 800.0,
                     height: 600.0,
                     background: RgbaColor::WHITE,
+                    surface: PageSurface::LegacyBounded,
                 },
                 EditorCommand::CreateRectangle {
                     id: rect2_id,
@@ -1737,6 +1738,7 @@ fn page_reorder_and_layer_tree_view_metadata() {
                     width: 800.0,
                     height: 600.0,
                     background: RgbaColor::WHITE,
+                    surface: PageSurface::LegacyBounded,
                 },
                 EditorCommand::CreatePage {
                     id: p3,
@@ -1744,6 +1746,7 @@ fn page_reorder_and_layer_tree_view_metadata() {
                     width: 800.0,
                     height: 600.0,
                     background: RgbaColor::WHITE,
+                    surface: PageSurface::LegacyBounded,
                 },
                 EditorCommand::CreateFrame {
                     id: frame_id,
@@ -2270,12 +2273,42 @@ fn inspector_precision_group_transforms_frame_clear_fill_locked_reject_and_page_
     assert!(multi_view.selection_fill_mixed);
     assert_eq!(multi_view.selection_fill, None);
 
+    // The default page is now infinite: resizing it is rejected.
+    // Page resize applies to legacy bounded pages (explicit fixture below).
+    assert!(matches!(
+        session.apply_transaction(Transaction::new(
+            session.revision(),
+            "Resize Infinite Page",
+            vec![EditorCommand::ResizePage {
+                page_id,
+                width: 1920.0,
+                height: 1080.0,
+            }],
+        )),
+        Err(CoreError::InvalidDocument(_))
+    ));
+    let legacy_page_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Add Legacy Page",
+            vec![EditorCommand::CreatePage {
+                id: legacy_page_id,
+                name: Some("Legacy".to_string()),
+                width: 1440.0,
+                height: 900.0,
+                background: RgbaColor::WHITE,
+                surface: PageSurface::LegacyBounded,
+            }],
+        ))
+        .unwrap();
+    session.switch_page(legacy_page_id).unwrap();
     session
         .apply_transaction(Transaction::new(
             session.revision(),
             "Resize Page",
             vec![EditorCommand::ResizePage {
-                page_id,
+                page_id: legacy_page_id,
                 width: 1920.0,
                 height: 1080.0,
             }],
@@ -4921,5 +4954,293 @@ fn set_document_title_undo_redo_and_validation() {
         ));
         assert_eq!(session.revision(), rev_before);
         assert_eq!(session.document().title, "My Doc");
+    }
+}
+
+#[test]
+fn schema_v3_surface_migration_defaults_and_journal_compat() {
+    // v2 scene (no surface field, schema_version 2) migrates to v3 with
+    // LegacyBounded surfaces and preserved dimensions.
+    let mut doc = Document::new_default("Migration");
+    let page_id = doc.pages[0];
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.width = 800.0;
+        page.height = 600.0;
+        page.background = RgbaColor::WHITE;
+        page.surface = PageSurface::LegacyBounded;
+    }
+    let mut value = serde_json::to_value(&doc).unwrap();
+    value["schema_version"] = serde_json::json!(2);
+    let nodes = value["nodes"].as_object_mut().unwrap();
+    for node in nodes.values_mut() {
+        node.as_object_mut().unwrap().remove("surface");
+    }
+    let migrated = vekta_core::format::migrate_scene_value(2, value).expect("v2 -> v3 migration");
+    assert_eq!(migrated.schema_version, 3);
+    match migrated.nodes.get(&page_id) {
+        Some(Node::Page(p)) => {
+            assert_eq!(p.surface, PageSurface::LegacyBounded);
+            assert_eq!(p.width, 800.0);
+            assert_eq!(p.height, 600.0);
+        }
+        other => panic!("expected migrated page, got {other:?}"),
+    }
+
+    // New documents default to one infinite page.
+    let fresh = Document::new_default("Fresh");
+    match fresh.nodes.get(&fresh.pages[0]) {
+        Some(Node::Page(p)) => {
+            assert_eq!(p.surface, PageSurface::Infinite);
+            assert_eq!(p.width, 0.0);
+            assert_eq!(p.height, 0.0);
+        }
+        other => panic!("expected fresh page, got {other:?}"),
+    }
+    fresh.validate().expect("infinite default page validates");
+
+    // Historical CreatePage JSON without `surface` deserializes as
+    // LegacyBounded (journal replay fidelity for v2-era records).
+    let legacy_cmd: EditorCommand = serde_json::from_value(serde_json::json!({
+        "type": "create_page",
+        "id": NodeId::new().to_string(),
+        "name": null,
+        "width": 800.0,
+        "height": 600.0,
+        "background": {"r": 255, "g": 255, "b": 255, "a": 255}
+    }))
+    .expect("legacy create-page JSON parses");
+    assert!(matches!(
+        legacy_cmd,
+        EditorCommand::CreatePage {
+            surface: PageSurface::LegacyBounded,
+            ..
+        }
+    ));
+
+    // Infinite CreatePage requires zero dimensions.
+    let mut session = EditorSession::new_untitled();
+    let bad = Transaction::new(
+        session.revision(),
+        "Bad Infinite Page",
+        vec![EditorCommand::CreatePage {
+            id: NodeId::new(),
+            name: None,
+            width: 100.0,
+            height: 100.0,
+            background: RgbaColor::WHITE,
+            surface: PageSurface::Infinite,
+        }],
+    );
+    assert!(matches!(
+        session.apply_transaction(bad),
+        Err(CoreError::InvalidDocument(_))
+    ));
+}
+
+#[test]
+fn recovery_v2_snapshot_normalizes_replays_and_upgrades_lineage() {
+    // Live legacy session: v3 code, but the page is a legacy bounded
+    // 800x600 white board (as a migrated v2 document would be).
+    let mut doc = Document::new_default("Legacy Live");
+    let page_id = doc.pages[0];
+    if let Some(Node::Page(p)) = doc.nodes.get_mut(&page_id) {
+        p.width = 800.0;
+        p.height = 600.0;
+        p.background = RgbaColor::WHITE;
+        p.surface = PageSurface::LegacyBounded;
+    }
+    let mut live = EditorSession::from_document(doc, true);
+    let base_snapshot = live.to_recovery_snapshot(None, None);
+
+    // Downgrade the snapshot to genuine v2 bytes: schema_version 2 and
+    // no `surface` fields anywhere (serde fills LegacyBounded on read).
+    let downgraded = |snap: &RecoverySnapshot| -> RecoverySnapshot {
+        let mut value = serde_json::to_value(snap).unwrap();
+        value["document"]["schema_version"] = serde_json::json!(2);
+        let nodes = value["document"]["nodes"].as_object_mut().unwrap();
+        for node in nodes.values_mut() {
+            node.as_object_mut().unwrap().remove("surface");
+        }
+        serde_json::from_value(value).expect("v2 snapshot bytes parse")
+    };
+    let v2_snapshot = downgraded(&base_snapshot);
+    assert_eq!(v2_snapshot.document.schema_version, 2);
+
+    // Historical journal: create + move + undo on the live session.
+    let rect_id = NodeId::new();
+    let m1 = live
+        .apply_transaction(Transaction::new(
+            live.revision(),
+            "Create Rect",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 20.0,
+                y: 30.0,
+                width: 100.0,
+                height: 60.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            }],
+        ))
+        .unwrap();
+    let m2 = live
+        .apply_transaction(Transaction::new(
+            live.revision(),
+            "Move Rect",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 55.0,
+                dy: 25.0,
+            }],
+        ))
+        .unwrap();
+    let m3 = live.undo().unwrap();
+    let records = vec![
+        m1.recovery_record.clone(),
+        m2.recovery_record.clone(),
+        m3.recovery_record.clone(),
+    ];
+
+    // Recovery normalizes the validated v2 lineage to v3 (this failed
+    // before the from_recovery normalization fix: schema stayed 2).
+    let recovered =
+        EditorSession::from_recovery(v2_snapshot.clone(), &records).expect("v2 recovery");
+    assert_eq!(recovered.document().schema_version, 3);
+    assert_eq!(recovered.document().nodes, live.document().nodes);
+    assert_eq!(recovered.document().revision, live.document().revision);
+    match recovered.document().nodes.get(&page_id) {
+        Some(Node::Page(p)) => {
+            assert_eq!(p.surface, PageSurface::LegacyBounded);
+            assert_eq!((p.width, p.height), (800.0, 600.0));
+            assert_eq!(p.background, RgbaColor::WHITE);
+        }
+        other => panic!("expected legacy page, got {other:?}"),
+    }
+
+    // Interruption before any v3 checkpoint: re-recovering the same v2
+    // inputs is idempotent and yields the same normalized document.
+    let recovered_again =
+        EditorSession::from_recovery(v2_snapshot.clone(), &records).expect("v2 re-recovery");
+    assert_eq!(recovered_again.document().schema_version, 3);
+    assert_eq!(recovered_again.document().nodes, recovered.document().nodes);
+
+    // The recovered lineage can author v3 content; schema stays v3.
+    let mut recovered = recovered;
+    let infinite_id = NodeId::new();
+    recovered
+        .apply_transaction(Transaction::new(
+            recovered.revision(),
+            "Add Infinite Page",
+            vec![EditorCommand::CreatePage {
+                id: infinite_id,
+                name: Some("Canvas".to_string()),
+                width: 0.0,
+                height: 0.0,
+                background: Document::DEFAULT_CANVAS_BACKGROUND,
+                surface: PageSurface::Infinite,
+            }],
+        ))
+        .expect("infinite page on recovered lineage");
+    assert_eq!(recovered.document().schema_version, 3);
+    recovered.undo().expect("undo infinite page");
+    assert!(!recovered.document().pages.contains(&infinite_id));
+    recovered.redo().expect("redo infinite page");
+    assert!(recovered.document().pages.contains(&infinite_id));
+
+    // Checkpoint export is authored as v3 (old readers reject explicitly).
+    let checkpoint = recovered.to_recovery_snapshot(None, None);
+    assert_eq!(checkpoint.document.schema_version, 3);
+    let checkpoint_json = serde_json::to_string(&checkpoint).unwrap();
+    assert!(checkpoint_json.contains("\"schema_version\":3"));
+
+    // Save + reopen preserves legacy geometry and the infinite page.
+    let pkg = VektaPackage::from_document(
+        recovered.document().clone(),
+        "0.2.0-alpha.6",
+        1_700_000_000_000,
+        1_700_000_002_000,
+        BTreeMap::new(),
+    );
+    let mut buf = Cursor::new(Vec::new());
+    write_vekta_archive(&mut buf, &pkg).unwrap();
+    buf.set_position(0);
+    let reopened = read_vekta_archive(buf).unwrap();
+    assert_eq!(reopened.document.schema_version, 3);
+    assert_eq!(reopened.document.nodes, recovered.document().nodes);
+
+    // Recovering again from the v3 checkpoint reproduces the document.
+    let recovered2 = EditorSession::from_recovery(checkpoint, &[]).expect("v3 checkpoint recovery");
+    assert_eq!(recovered2.document().nodes, recovered.document().nodes);
+    assert_eq!(
+        recovered2.document().revision,
+        recovered.document().revision
+    );
+
+    // Future schema versions are rejected by validation BEFORE any
+    // normalization could conceal them.
+    let mut future = v2_snapshot.clone();
+    future.document.schema_version = 99;
+    assert!(matches!(
+        EditorSession::from_recovery(future, &records),
+        Err(CoreError::UnsupportedNewerFormat { found: 99, .. })
+    ));
+}
+
+#[test]
+fn infinite_page_dimensions_are_canonical_zero_everywhere() {
+    // Document validation rejects non-zero infinite dimensions.
+    let mut doc = Document::new_default("Bad Infinite");
+    let page_id = doc.pages[0];
+    if let Some(Node::Page(p)) = doc.nodes.get_mut(&page_id) {
+        p.width = 100.0;
+    }
+    assert!(matches!(
+        doc.validate(),
+        Err(CoreError::InvalidGeometry { .. })
+    ));
+
+    // Archive loading rejects them too (migrate -> validate).
+    let mut value = serde_json::to_value(&doc).unwrap();
+    value["schema_version"] = serde_json::json!(3);
+    assert!(matches!(
+        vekta_core::format::migrate_scene_value(2, value),
+        Err(CoreError::InvalidGeometry { .. })
+    ));
+
+    // Recovery loading rejects them (snapshot validation).
+    let mut bad_doc = Document::new_default("Bad Snapshot");
+    let snap_page = bad_doc.pages[0];
+    if let Some(Node::Page(p)) = bad_doc.nodes.get_mut(&snap_page) {
+        p.height = 42.0;
+    }
+    let bad_session = EditorSession::from_document(bad_doc, false);
+    let bad_snapshot = bad_session.to_recovery_snapshot(None, None);
+    assert!(matches!(
+        EditorSession::from_recovery(bad_snapshot, &[]),
+        Err(CoreError::InvalidGeometry { .. })
+    ));
+
+    // Duplicating an infinite page preserves zero dimensions/surface.
+    let mut session = EditorSession::new_untitled();
+    let src = session.active_page();
+    let new_page = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Duplicate Infinite",
+            vec![EditorCommand::DuplicatePage {
+                source_page_id: src,
+                node_replacements: vec![(src, new_page)],
+                guide_replacements: Vec::new(),
+            }],
+        ))
+        .expect("duplicate infinite page");
+    match session.document().nodes.get(&new_page) {
+        Some(Node::Page(p)) => {
+            assert_eq!(p.surface, PageSurface::Infinite);
+            assert_eq!((p.width, p.height), (0.0, 0.0));
+        }
+        other => panic!("expected duplicated infinite page, got {other:?}"),
     }
 }

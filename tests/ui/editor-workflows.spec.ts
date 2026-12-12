@@ -13,7 +13,9 @@ import {
 } from "./fixtures";
 
 const DEFAULT_BLUE: [number, number, number] = [59, 130, 246];
-const WHITE_PAGE: [number, number, number] = [255, 255, 255];
+// New documents default to an infinite page (schema v3) whose canvas
+// background is DEFAULT_CANVAS_BACKGROUND (232 gray), not legacy white.
+const CANVAS_BACKGROUND: [number, number, number] = [232, 232, 232];
 
 test.describe("Vekta Studio core UI workflows", () => {
   test("global shortcuts do not edit the document behind a modal dialog", async ({
@@ -328,7 +330,7 @@ test.describe("Vekta Studio core UI workflows", () => {
     await expect(layerBtn).toBeHidden();
     await expect(page.getByLabel("Page name")).toBeVisible();
     const pixelAfterUndo = await sampleCanvasPixelAtClient(page, centerX, centerY);
-    expect(pixelAfterUndo.slice(0, 3)).toEqual(WHITE_PAGE);
+    expect(pixelAfterUndo.slice(0, 3)).toEqual(CANVAS_BACKGROUND);
 
     // Redo restores shape across canvas, Layers, and Inspector.
     await page.keyboard.press("Control+Shift+z");

@@ -3,7 +3,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use kurbo::{Point, Rect};
-use vekta_core::{EditorCommand, EditorSession, NodeId, RgbaColor, Transaction};
+use vekta_core::{EditorCommand, EditorSession, NodeId, PageSurface, RgbaColor, Transaction};
 use vekta_render::{CpuRenderer, GpuRenderer, MAX_ZOOM, MIN_ZOOM, Viewport, compare_rgba_images};
 
 fn noop_block_on<F: Future>(fut: F) -> F::Output {
@@ -32,7 +32,24 @@ fn sample_rgba(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn cpu_renderer_draws_page_and_rectangle_accurately() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.active_page();
+    // Legacy bounded page fixture: board/pasteboard assertions below
+    // describe the legacy presentation (new defaults are infinite).
+    let page_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Legacy Page",
+            vec![EditorCommand::CreatePage {
+                id: page_id,
+                name: Some("Legacy".to_string()),
+                width: 1440.0,
+                height: 900.0,
+                background: RgbaColor::WHITE,
+                surface: PageSurface::LegacyBounded,
+            }],
+        ))
+        .unwrap();
+    session.switch_page(page_id).unwrap();
     let rect_id = NodeId::new();
     let fill = RgbaColor::rgb(220, 38, 38);
 
@@ -236,7 +253,23 @@ fn fit_rect_and_zoom_steps_respect_bounds() {
 #[test]
 fn clipped_frame_and_visibility_render_accurately() {
     let mut session = EditorSession::new_untitled();
-    let page_id = session.active_page();
+    // Legacy bounded white page fixture (see cpu_renderer test above).
+    let page_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Legacy Page",
+            vec![EditorCommand::CreatePage {
+                id: page_id,
+                name: Some("Legacy".to_string()),
+                width: 1440.0,
+                height: 900.0,
+                background: RgbaColor::WHITE,
+                surface: PageSurface::LegacyBounded,
+            }],
+        ))
+        .unwrap();
+    session.switch_page(page_id).unwrap();
     let frame_id = NodeId::new();
     let clipped_child = NodeId::new();
     let hidden_child = NodeId::new();
