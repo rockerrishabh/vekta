@@ -4771,3 +4771,155 @@ fn archive_rejects_unmanifested_unexpected_and_duplicate_entries() {
     // them itself); the reader-side duplicate check remains as defense
     // for hand-crafted archives and is source-verified, not fixture-tested.
 }
+
+#[test]
+fn duplicate_page_fresh_ids_hierarchy_and_guides_undo_redo() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let frame_id = NodeId::new();
+    let rect_id = NodeId::new();
+    let guide_id = NodeId::new();
+
+    let mut tx = Transaction::new(
+        session.revision(),
+        "Seed",
+        vec![
+            EditorCommand::CreateFrame {
+                id: frame_id,
+                parent_id: page_id,
+                name: Some("Artboard".to_string()),
+                x: 10.0,
+                y: 20.0,
+                width: 300.0,
+                height: 200.0,
+                rotation_deg: 15.0,
+                fill: None,
+                clip_content: false,
+            },
+            EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id: frame_id,
+                name: Some("Inner".to_string()),
+                x: 5.0,
+                y: 6.0,
+                width: 50.0,
+                height: 40.0,
+                fill: RgbaColor::DEFAULT_RECT_FILL,
+            },
+            EditorCommand::CreateGuide {
+                id: guide_id,
+                page_id,
+                axis: vekta_core::GuideAxis::Vertical,
+                position: 320.0,
+            },
+        ],
+    );
+    tx.transaction_id = TransactionId::new();
+    session.apply_transaction(tx).expect("seed");
+
+    let new_page_id = NodeId::new();
+    let new_frame_id = NodeId::new();
+    let new_rect_id = NodeId::new();
+    let new_guide_id = NodeId::new();
+    let mut dup = Transaction::new(
+        session.revision(),
+        "Duplicate Page",
+        vec![EditorCommand::DuplicatePage {
+            source_page_id: page_id,
+            node_replacements: vec![
+                (page_id, new_page_id),
+                (frame_id, new_frame_id),
+                (rect_id, new_rect_id),
+            ],
+            guide_replacements: vec![(guide_id, new_guide_id)],
+        }],
+    );
+    dup.transaction_id = TransactionId::new();
+    session.apply_transaction(dup).expect("duplicate");
+
+    let doc = session.document();
+    assert_eq!(doc.pages, vec![page_id, new_page_id]);
+    let Node::Page(new_page) = doc.nodes.get(&new_page_id).expect("new page") else {
+        panic!("expected page");
+    };
+    assert_eq!(new_page.children, vec![new_frame_id]);
+    assert_eq!(new_page.guides.len(), 1);
+    assert_eq!(new_page.guides[0].id, new_guide_id);
+    assert_eq!(new_page.guides[0].position, 320.0);
+    let Node::Frame(new_frame) = doc.nodes.get(&new_frame_id).expect("new frame") else {
+        panic!("expected frame");
+    };
+    assert_eq!(new_frame.name, "Artboard");
+    assert_eq!(new_frame.rotation_deg, 15.0);
+    assert_eq!(new_frame.children, vec![new_rect_id]);
+    assert!(matches!(
+        doc.nodes.get(&new_rect_id),
+        Some(Node::Rect(r)) if r.name == "Inner"
+    ));
+
+    // Incomplete replacement map is rejected atomically.
+    let rev_before = session.revision();
+    let mut bad = Transaction::new(
+        session.revision(),
+        "Duplicate Page Bad",
+        vec![EditorCommand::DuplicatePage {
+            source_page_id: page_id,
+            node_replacements: vec![(page_id, NodeId::new())],
+            guide_replacements: vec![(guide_id, NodeId::new())],
+        }],
+    );
+    bad.transaction_id = TransactionId::new();
+    assert!(matches!(
+        session.apply_transaction(bad),
+        Err(CoreError::InvalidDocument(_))
+    ));
+    assert_eq!(session.revision(), rev_before);
+    assert_eq!(session.document().pages.len(), 2);
+
+    // Undo removes exactly the duplicated subtree (same fresh ids on redo).
+    session.undo().expect("undo duplicate");
+    assert_eq!(session.document().pages, vec![page_id]);
+    assert!(!session.document().nodes.contains_key(&new_page_id));
+    assert!(!session.document().nodes.contains_key(&new_rect_id));
+    session.redo().expect("redo duplicate");
+    assert_eq!(session.document().pages, vec![page_id, new_page_id]);
+    assert!(session.document().nodes.contains_key(&new_rect_id));
+}
+
+#[test]
+fn set_document_title_undo_redo_and_validation() {
+    let mut session = EditorSession::new_untitled();
+    assert_eq!(session.document().title, "Untitled");
+
+    let mut tx = Transaction::new(
+        session.revision(),
+        "Rename Document",
+        vec![EditorCommand::SetDocumentTitle {
+            title: "  My Doc  ".to_string(),
+        }],
+    );
+    tx.transaction_id = TransactionId::new();
+    session.apply_transaction(tx).expect("set title");
+    assert_eq!(session.document().title, "My Doc");
+
+    session.undo().expect("undo title");
+    assert_eq!(session.document().title, "Untitled");
+    session.redo().expect("redo title");
+    assert_eq!(session.document().title, "My Doc");
+
+    for bad_title in ["   ".to_string(), "x".repeat(1025)] {
+        let rev_before = session.revision();
+        let mut bad = Transaction::new(
+            session.revision(),
+            "Rename Bad",
+            vec![EditorCommand::SetDocumentTitle { title: bad_title }],
+        );
+        bad.transaction_id = TransactionId::new();
+        assert!(matches!(
+            session.apply_transaction(bad),
+            Err(CoreError::InvalidDocument(_))
+        ));
+        assert_eq!(session.revision(), rev_before);
+        assert_eq!(session.document().title, "My Doc");
+    }
+}

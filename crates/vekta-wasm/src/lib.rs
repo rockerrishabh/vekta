@@ -509,6 +509,11 @@ impl VektaWasmEngine {
         self.render()
     }
 
+    /// Current viewport zoom factor (1.0 = 100%) for chrome readouts.
+    pub fn zoom_level(&self) -> f64 {
+        self.viewport.zoom
+    }
+
     /// Zooms to exact `zoom` centered on canvas CSS point `(css_x, css_y)`.
     pub fn zoom_to_at(&mut self, css_x: f64, css_y: f64, zoom: f64) -> Result<(), JsValue> {
         self.sync_page_camera();
@@ -2070,6 +2075,62 @@ impl VektaWasmEngine {
             .switch_page(page_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(page_id.to_string())
+    }
+
+    pub fn duplicate_page(&mut self, page_id_str: &str) -> Result<String, JsValue> {
+        let source_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
+            .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
+        // Build the deterministic replacement map (preorder node ids,
+        // then guide ids) from owned data before mutating the session.
+        let (node_replacements, guide_replacements, new_page_id) = {
+            let doc = self.session.document();
+            let mut subtree_ids: Vec<NodeId> = Vec::new();
+            let mut stack: Vec<NodeId> = vec![source_id];
+            while let Some(id) = stack.pop() {
+                subtree_ids.push(id);
+                let children: Vec<NodeId> = match doc.nodes.get(&id) {
+                    Some(Node::Page(p)) => p.children.clone(),
+                    Some(Node::Frame(f)) => f.children.clone(),
+                    Some(Node::Group(g)) => g.children.clone(),
+                    _ => Vec::new(),
+                };
+                stack.extend(children.iter().rev().copied());
+            }
+            let node_replacements: Vec<(NodeId, NodeId)> = subtree_ids
+                .iter()
+                .map(|old| (*old, NodeId::new()))
+                .collect();
+            let guide_replacements: Vec<(NodeId, NodeId)> = match doc.nodes.get(&source_id) {
+                Some(Node::Page(p)) => p.guides.iter().map(|g| (g.id, NodeId::new())).collect(),
+                _ => Vec::new(),
+            };
+            let new_page_id = node_replacements
+                .first()
+                .map(|(_, new_id)| *new_id)
+                .unwrap_or(source_id);
+            (node_replacements, guide_replacements, new_page_id)
+        };
+        let tx = Transaction::new(
+            self.session.revision(),
+            "Duplicate Page",
+            vec![EditorCommand::DuplicatePage {
+                source_page_id: source_id,
+                node_replacements,
+                guide_replacements,
+            }],
+        );
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        // Finalize BEFORE switching to the duplicate (same 3.2 contract
+        // as create_page): a navigation failure must never strand the
+        // committed duplication without its recovery record.
+        self.finalize_committed_mutation(res);
+        self.session
+            .switch_page(new_page_id)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(new_page_id.to_string())
     }
 
     pub fn delete_page(&mut self, page_id_str: &str) -> Result<(), JsValue> {

@@ -538,6 +538,74 @@
           ]
         },
         {
+          "description": "Duplicates a page and its whole subtree with fresh identifiers.\n`node_replacements` maps every node in the source subtree\n(including the page itself) to its fresh id, in preorder;\n`guide_replacements` does the same for the page's guides.\nCarrying the full map in the command keeps replay deterministic.",
+          "type": "object",
+          "properties": {
+            "guide_replacements": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "$ref": "#/$defs/NodeId"
+                  },
+                  {
+                    "$ref": "#/$defs/NodeId"
+                  }
+                ]
+              }
+            },
+            "node_replacements": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "$ref": "#/$defs/NodeId"
+                  },
+                  {
+                    "$ref": "#/$defs/NodeId"
+                  }
+                ]
+              }
+            },
+            "source_page_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "type": {
+              "type": "string",
+              "const": "duplicate_page"
+            }
+          },
+          "required": [
+            "type",
+            "source_page_id",
+            "node_replacements",
+            "guide_replacements"
+          ]
+        },
+        {
+          "description": "Sets the document title (trimmed; non-empty; bounded length).",
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_document_title"
+            }
+          },
+          "required": [
+            "type",
+            "title"
+          ]
+        },
+        {
           "description": "Reorders a page to `new_index` in `Document.pages`.",
           "type": "object",
           "properties": {
