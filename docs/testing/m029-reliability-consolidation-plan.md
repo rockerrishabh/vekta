@@ -5,13 +5,30 @@ Plan first, per maintainer direction. No new features, no schema changes,
 no dependency upgrades in this milestone. All document/command/inverse/
 journal/recovery invariants preserved.
 
-Relationship to alpha.7: the fill/opacity flicker fix (PR #51) and the
-Pages custom-domain fix are already implemented and must land before the
-alpha.7 tag. Findings below that remain open after PR #51 land in
-alpha.8 and are listed as known issues in the alpha.7 release notes if
-alpha.7 tags first. If the A5 investigation (P0) attributes the failure
-to the application rather than dialog automation, the alpha.7 tag is
-blocked on that fix regardless of this sequencing.
+**Release sequencing decision (maintainer, 2026-12-12): alpha.7 tag is
+HELD.** Confirmed save deadlocks and browser data-loss risks are not
+documentation-only known issues. Alpha.7 blockers: unattributed A5
+failure (P0), recursive save-queue deadlock (#1/P4), native save-dialog
+error handling (#5/P4), browser download falsely establishing saved
+state (#2/P2), browser autosave lifecycle race (#3/P3), browser
+file-picker lifecycle deadlock (#4/P3), unbounded browser archive
+ingress (#8/P5). Once P0/P1/P4/P2/P3/P5 land, alpha.7 ships with renewed
+qualification; alpha.8 completes the remaining consolidation (P6–P8).
+Alternatively affected experimental browser functionality may be
+temporarily disabled rather than shipping a known data-loss path — that
+choice is recorded in P2/P3 acceptance if taken. No release tags before
+explicit maintainer approval. Phase 4 remains blocked until M02.9 exit
+criteria are met.
+
+PR #51 final review outcome: `resolve_inspector_preview` no longer
+discards failed commits silently. An apply failure queues an observable
+`INSPECTOR_EDIT_REJECTED` outcome (frontend surfaces it as a rejected,
+discarded edit; nothing is journaled), selection still proceeds, and
+the preview is consumed exactly once. Duplicate frontend blur-commits
+after engine resolve are core no-ops (tested). Outcomes from
+engine-implicit commits are drained on canvas/Layers selection sync.
+Escape/undo/redo/document-switch semantics are covered by acceptance
+tests (oversized-dialog `Err(_) => false` pattern eliminated).
 
 ## A5 investigation (Save-As dialog timeouts in native harness)
 
@@ -35,24 +52,33 @@ Boundary map for a native Save-As (all must succeed for the file to exist):
 
 Evidence to date (fixed binary = PR #51 tree, SHA-256 `711EA09E…7A2`):
 
-| Run                                                         | Result                                                           |
-| ----------------------------------------------------------- | ---------------------------------------------------------------- |
-| Pre-fix binary (`370abcf`), full harness                    | 26/26 PASS                                                       |
-| Fixed binary, full harness run 1                            | A5/A6 timeout → A7/A8 cascade; N10–N13 session failures (7 FAIL) |
-| Fixed binary, full harness run 2                            | Same A5 cluster (7 FAIL)                                         |
-| Fixed binary, full harness run 3                            | A5 cluster only (3 FAIL); N10 degraded Save-As passed            |
-| Fixed binary, isolated probe (boot → Ctrl+Shift+S → UIA) ×2 | PASS both (file written, 655/652 bytes)                          |
-| Fixed binary, probe replicating A1–A4 verbatim then A5      | PASS (file written, 926 bytes; dialog query+type both found it)  |
-| Fixed binary, full harness run 4                            | Pending at time of writing                                       |
+| Run                                                         | Result                                                                                   |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Pre-fix binary (`370abcf`), full harness                    | 26/26 PASS                                                                               |
+| Fixed binary, full harness run 1                            | A5/A6 timeout → A7/A8 cascade; N10–N13 session failures (7 FAIL)                         |
+| Fixed binary, full harness run 2                            | Same A5 cluster (7 FAIL)                                                                 |
+| Fixed binary, full harness run 3                            | A5 cluster only (3 FAIL); N10 degraded Save-As passed                                    |
+| Fixed binary, isolated probe (boot → Ctrl+Shift+S → UIA) ×2 | PASS both (file written, 655/652 bytes)                                                  |
+| Fixed binary, probe replicating A1–A4 verbatim then A5      | PASS (file written, 926 bytes; dialog query+type both found it)                          |
+| Fixed binary, full harness run 4                            | 25 scenarios, 1 FAIL: A5 20 s timeout; A8 hash-match PASS (late but correct persistence) |
 
 What this proves and does not prove: boundaries 2–6 work correctly when
-exercised standalone, including after the exact A1–A4 sequence. It does
-not prove boundaries 1–3 under full-harness session conditions (driver
-session age, machine load from accumulated WebView2 orphans, antivirus
-scanning of the fresh binary). Runs 1–3 are **not** independent
-reproductions of an application fault: run 2 started in run 1's wedged
-state, and none of them captured the UIA result dict on the failure path
-(the harness records only the exception).
+exercised standalone, including after the exact A1–A4 sequence. Run 4
+further proves persistence eventually completes correctly under full
+harness conditions (A8 hash match), narrowing the likely fault window
+to dialog-side timing/ownership (boundary 1) or save latency under
+load — but per maintainer direction this is NOT attribution yet: UIA
+reporting "Save clicked" does not confirm dialog dismissal, returned
+path, IPC admission, or persistence independently. Runs 1–3 are **not**
+independent reproductions of an application fault: run 2 started in
+run 1's wedged state, and none captured the UIA result dict on the
+failure path. P0 proceeds regardless of run 4's partial pass — an
+intermittent pass does not explain the earlier failures — and no
+application-code bisect happens until evidence identifies an
+application-side failure. P0 capture (in progress at time of writing):
+external watcher polling dialog presence + target-file existence/size
+with timestamps alongside a full harness run on the PR #51
+final-review binary (SHA-256 `44BC0749…CE6C51`).
 
 ### P0 — instrumented capture (harness-only, no app change)
 
@@ -237,23 +263,91 @@ PR #51** = addressed there, needs locking tests only.
 - Acceptance: no behavior change; files under agreed size budgets;
   suites green per extraction.
 
-## Dependency-ordered PR sequence
+## Additional maintainer-directed items (plan amendments)
 
-| PR  | Content                                                                                                 | Depends on                                            |
-| --- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| P0  | A5 instrumented capture (harness-only diagnostics run; decision recorded here)                          | —                                                     |
-| P1  | Harness hardening (finding 7): exit codes, dialog ownership, value read-back, evidence on failure paths | P0                                                    |
-| P2  | Browser save-state honesty (finding 2)                                                                  | —                                                     |
-| P3  | Browser autosave fencing/serialization (3) + picker-cancel settlement (4)                               | P2 (same surface)                                     |
-| P4  | Save pipeline: recursive-admission deadlock (1) + picker error boundary (5)                             | — (sequence after P2/P3 to avoid same-file conflicts) |
-| P5  | Archive ingress bounds (8)                                                                              | —                                                     |
-| P6  | Retirement ordering + conflict review fixes/tests (9)                                                   | P4                                                    |
-| P7  | Inspector reselect residual tests (6)                                                                   | PR #51                                                |
-| P8  | Module extractions (10), incremental                                                                    | P1–P7                                                 |
+- **Browser storage-health reporting and dynamic fallback** (P3):
+  capability detection currently checks API presence only. Health must
+  be proven by an actual write/read/remove probe at boot and on first
+  use, with runtime demotion OPFS → IndexedDB → memory-only when a
+  write fails (quota, private mode), plus `navigator.storage.estimate`
+  quota reporting in diagnostics. The header/diagnostics label must
+  reflect the _effective_ backend, including mid-session demotion.
+  Acceptance: forced OPFS failure (test seam) demotes visibly and
+  editing/saving continues via downloads; estimate shown in diagnostics.
+- **Consistent browser autosave preference enforcement** (P3): the
+  Autosave toggle currently gates scheduling, but boot-time restore
+  ignores the preference and New-document clearing is unconditional.
+  Decide and enforce one rule everywhere (restore only when the
+  preference is on; turning it off stops writes — and state whether it
+  also clears the stored snapshot). Acceptance: preference off → no
+  restore, no writes; preference on → restore with notice (existing).
+- **Dirty-document guard with unconfirmed download persistence** (P2):
+  guards (New/Open/Close) key off `dirty`. Until P2 lands, the browser
+  branch clears dirty on download click, bypassing the guard for a
+  file that may never persist. P2 must keep the guard honest: dirty
+  remains set (or an explicit unsaved-download state) until persistence
+  is confirmed, so Close/New/Open prompt accurately.
+- **Actual session-generation advancement in browser transitions**
+  (P3): native recovery ops are generation-fenced
+  (`sessionGenerationRef`); browser document transitions (New, import,
+  boot restore) must advance the same counter so P3 fencing can reject
+  stale async completions. Today several browser branches never touch
+  it. Acceptance: stale-generation browser writes are dropped (test).
+- **Immutable, uniquely identified qualification evidence** (P1):
+  `native-qualification-results.json` is overwritten per run with no run
+  identity beyond the binary hash. Evidence must become append-only per
+  run: unique run id (timestamp + short commit SHA), binary SHA-256,
+  host/toolchain versions, and per-scenario records written once —
+  never overwritten by a later run. Latest-run pointer may remain, but
+  history is immutable.
+- **Fingerprint fencing limitations, stated precisely** (P6):
+  fenced save is _detection_, not prevention: an external writer racing
+  between the pre-write fingerprint check and the rename can still lose
+  or clobber; post-write verification detects mismatch after the fact
+  and reports the document unsaved. It is **not** an atomic
+  compare-and-swap against arbitrary external writers (no lock is held
+  across the window on foreign files). Document this guarantee boundary
+  in `release-integrity.md`/runbook terms and in P6 tests; do not claim
+  CAS semantics.
+- **Shared appearance contract before M03a** (gate, with P8): default
+  fill/stroke/opacity/corner-radius values must have one source of
+  truth consumed by engine and frontend. Today `DEFAULT_FALLBACK_SOLID`
+  (59,130,246) is duplicated in `InspectorPanel.tsx` alongside the
+  engine default fill and curated swatches. Phase 4 shapes must not
+  fork these values. Acceptance: single core/frontend-shared constants
+  module (generated or mirrored with a consistency test) before M03a.
+- **1,000-line maintainability ratchet** (P8, enforced from P1):
+  agreed threshold is 1,000 lines per implementation file. Files
+  already over (EditorShell, InspectorPanel, wasm lib) may not grow —
+  net-positive diffs to an over-threshold file fail a lightweight
+  check (`xtask check-file-sizes` or CI script) unless the PR performs
+  extraction. New files must land under threshold. P8 extraction PRs
+  bring the three oversized files under threshold incrementally.
 
-Sequencing rule: P0 first (it may reprioritize everything if the A5
-fault is app-side). P2–P5 are independent of each other except for
-same-file ordering in `EditorShell.tsx` (P2 → P3 → P4).
+## Dependency-ordered PR sequence (revised)
+
+| PR  | Content                                                                                               | Depends on                                   |
+| --- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| P0  | A5 instrumented capture (watcher + harness; decision recorded here)                                   | —                                            |
+| P1  | Harness hardening (7): exit codes, dialog ownership, value read-back, immutable evidence              | P0                                           |
+| P4  | Native save pipeline: recursive-admission deadlock (1) + picker error boundary (5)                    | P0                                           |
+| P2  | Browser save-state correctness (2) + dirty-guard honesty                                              | P4 (sequenced first by maintainer direction) |
+| P3  | Browser autosave fencing/serialization (3) + picker-cancel (4) + storage health/fallback + generation | P2                                           |
+| P5  | Browser archive ingress bounds (8)                                                                    | —                                            |
+| P6  | Retirement ordering (9) + fingerprint-guarantee documentation                                         | P4                                           |
+| P7  | Inspector reselect residual tests (6)                                                                 | PR #51                                       |
+| P8  | Module extractions (10) + appearance contract, incremental; 1,000-line ratchet enforced from P1       | P1–P7                                        |
+
+Sequencing rule: correctness over avoiding minor same-file merge
+conflicts — order is P0 → P1 → P4 → P2 → P3 → P5 → P6 → P7 → P8 per
+maintainer direction. Alpha.7 blockers are P0 (attribution), P4, P2,
+P3, P5; alpha.7 tags only after those land and qualification renews on
+the exact candidate. P6–P8 may complete in alpha.8.
+
+Non-negotiables: no new features; no unrelated dependency upgrades; no
+speculative rewrites; no weakening validation/recovery invariants; no
+silent failures or undocumented waivers; no tags before explicit
+maintainer approval; Phase 4 blocked until exit criteria are met.
 
 ## M02.9 exit criteria
 
@@ -262,6 +356,16 @@ same-file ordering in `EditorShell.tsx` (P2 → P3 → P4).
 - Findings 1–5 fixed with regression tests; 6 locked by tests; 7–8
   hardened; 9 reviewed with tests; 10 at least the save-pipeline
   extraction landed.
+- Browser storage health is probed and honestly reported with dynamic
+  fallback; autosave preference enforced consistently; dirty guard
+  accurate under unconfirmed downloads; browser session generation
+  actually advances on transitions.
+- Native qualification evidence is immutable and uniquely identified
+  per run; harness exit code is honest.
+- Fingerprint fencing guarantees documented at their true strength
+  (detection, not atomic CAS).
+- Shared appearance contract landed before M03a; 1,000-line ratchet
+  enforced (no over-threshold file grows).
 - Full local + hosted suites green on the alpha.8 candidate, including
   renewed native qualification (26/26) and installed-app smoke.
 - No schema, command, journal, or recovery-format changes.
