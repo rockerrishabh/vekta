@@ -22,8 +22,8 @@ use vekta_core::ops::{
 };
 use vekta_core::{
     CommittedMutation, Document, EditorCommand, EditorSession, EditorViewState, GuideAxis,
-    MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, RecoveryRecord, RecoverySnapshot,
-    RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
+    MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, PageSurface, RecoveryRecord,
+    RecoverySnapshot, RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
@@ -2186,17 +2186,37 @@ impl VektaWasmEngine {
         Ok(true)
     }
 
-    pub fn create_page(&mut self, name: Option<String>) -> Result<String, JsValue> {
+    pub fn create_page(
+        &mut self,
+        name: Option<String>,
+        surface: Option<String>,
+    ) -> Result<String, JsValue> {
         let page_id = NodeId::new();
+        let (width, height, background, surface) =
+            match surface.as_deref().unwrap_or("legacy_bounded") {
+                "infinite" => (
+                    0.0,
+                    0.0,
+                    Document::DEFAULT_CANVAS_BACKGROUND,
+                    PageSurface::Infinite,
+                ),
+                _ => (
+                    Document::DEFAULT_PAGE_WIDTH,
+                    Document::DEFAULT_PAGE_HEIGHT,
+                    RgbaColor::WHITE,
+                    PageSurface::LegacyBounded,
+                ),
+            };
         let tx = Transaction::new(
             self.session.revision(),
             "Create Page",
             vec![EditorCommand::CreatePage {
                 id: page_id,
                 name,
-                width: Document::DEFAULT_PAGE_WIDTH,
-                height: Document::DEFAULT_PAGE_HEIGHT,
-                background: RgbaColor::WHITE,
+                width,
+                height,
+                background,
+                surface,
             }],
         );
         let res = self

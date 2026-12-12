@@ -147,6 +147,7 @@ fn per_page_camera_state_persists_and_restores_without_document_mutation() {
             width: 800.0,
             height: 600.0,
             background: RgbaColor::WHITE,
+            surface: vekta_core::PageSurface::LegacyBounded,
             children: Vec::new(),
             guides: Vec::new(),
         }),

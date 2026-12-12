@@ -13,7 +13,9 @@ fn reparent_30_frame_to_minus_20_group_ungroup_page_switch_1_undo() {
     let page1_id: NodeId = serde_json::from_value(view0["active_page_id"].clone()).unwrap();
 
     // Create Page 2, switch without dirtying Document, reorder pages, test last-page guard
-    let page2_str = engine.create_page(Some("Assets".into())).unwrap();
+    let page2_str = engine
+        .create_page(Some("Assets".into()), Some("legacy_bounded".to_string()))
+        .unwrap();
     let _: NodeId = serde_json::from_str(&format!("\"{page2_str}\"")).unwrap();
     let doc_on_p2 = engine.export_document_json().unwrap();
     let rev_before_switch = serde_json::from_str::<serde_json::Value>(
