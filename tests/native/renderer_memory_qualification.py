@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Renderer resource-lifecycle memory protocol (native WebView2).
 
-Measures process-tree memory across fresh GPU start, GPU<->CPU
-switching (50 cycles), cancelled GPU initializations, and idle CPU
-utilization, on the real Tauri application via tauri-driver.
+Measures process-tree memory across a fresh CPU-only startup
+(separate app process), fresh GPU start, GPU<->CPU switching
+(100 transitions = 50 full cycles), cancelled GPU
+initializations, and idle CPU utilization, on the real Tauri
+application via tauri-driver. For device-lifecycle counters the
+app must be built with VITE_ENABLE_TEST_HOOKS=1 (test-only window
+hook; production artifacts never set it); without the hook,
+device counts are recorded as unavailable.
 Writes JSON results to tests/native/renderer-lifecycle-results.json.
 
 Metrics are sampled from Windows CIM (Win32_Process): working set
@@ -32,7 +37,7 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 RESULTS_PATH = pathlib.Path(__file__).with_name("renderer-lifecycle-results.json")
-CYCLES = 50
+TRANSITIONS = 100  # 50 complete GPU->CPU->GPU cycles
 
 
 def ps_json(script):
@@ -171,6 +176,22 @@ def gpu_memory_for_pids(pids):
     }
 
 
+def device_counts(h):
+    """Engine device-lifecycle counters via the test hook, if present."""
+    try:
+        raw = h.wd.execute(
+            "return window.__vektaEngine ? window.__vektaEngine.gpu_device_lifecycle_counts() : null"
+        )
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
 def js_heap(h):
     try:
         v = h.wd.execute(
@@ -225,9 +246,16 @@ def settled_sample(h, settle_s=6):
     if not samples:
         return None
     gpu_mem = gpu_memory_for_pids(gpu_process_pids(h))
+    devices = device_counts(h)
+    backend = samples[-1]["backend"]
+    live_matches = None
+    if devices is not None:
+        live_matches = devices["live"] == (1 if backend == "gpu" else 0)
     return {
-        "backend": samples[-1]["backend"],
+        "backend": backend,
         "gpu_memory": gpu_mem,
+        "devices": devices,
+        "live_matches_backend": live_matches,
         "working_set_bytes": int(statistics.median(s["working_set_bytes"] for s in samples)),
         "private_bytes": int(statistics.median(s["private_bytes"] for s in samples)),
         "webview2_working_set_bytes": int(
@@ -259,6 +287,46 @@ def main():
         print("driver start FAILED")
         return 1
     try:
+        # Fresh CPU-only startup in a separate app process: new session,
+        # navigate with ?renderer=cpu as soon as the app page responds
+        # (page counters reset on reload; created must stay 0).
+        h.boot()
+        h.kill_app()
+        h.wd.new_session()
+        nav_deadline = time.time() + 30
+        while time.time() < nav_deadline:
+            try:
+                href = h.wd.execute("return location.href") or ""
+            except Exception:
+                href = ""
+            if "tauri" in href:
+                h.wd.execute("location.search = '?renderer=cpu'; return true")
+                break
+            time.sleep(0.3)
+
+        def cpu_booted():
+            try:
+                body = h.wd.execute("return document.body.innerText.slice(0,400)") or ""
+            except Exception:
+                return None
+            if "Recover unsaved work" in body:
+                return "dialog"
+            try:
+                if h.wd.execute(mod.JS_EDITOR_READY):
+                    return "editor"
+            except Exception:
+                pass
+            return None
+
+        state = mod.wait_until(cpu_booted, timeout=60, interval=0.7, desc="cpu boot")
+        if state == "dialog":
+            h.click_label("Discard recovery") or h.click_label("Discard")
+        h.wait_editor(timeout=60)
+        assert wait_backend(h, "cpu", timeout=30), "fresh CPU startup did not reach CPU backend"
+        results["phases"]["fresh_cpu"] = settled_sample(h)
+        print("fresh_cpu:", results["phases"]["fresh_cpu"], flush=True)
+
+        h.kill_app()
         h.boot()
         rect = h.wd.execute(mod.JS_CANVAS_RECT)
         h.click_label("Rectangle Tool")
@@ -278,7 +346,7 @@ def main():
         print("cpu_to_gpu:", results["phases"]["cpu_to_gpu"], flush=True)
 
         cycles = []
-        for i in range(CYCLES):
+        for i in range(TRANSITIONS):
             target = "cpu" if i % 2 == 0 else "gpu"
             toggle_backend(h)
             ok = wait_backend(h, target, timeout=15)
@@ -324,8 +392,8 @@ def main():
         results["gpu_memory_counters"] = gpu_counter_probe()
         results["wasm_linear_memory"] = "unavailable (not exposed by engine)"
         results["devices_created_retired"] = (
-            f"performed attaches={1 + CYCLES + 10} (fresh + cycles + cancelled-init attempts); "
-            "engine-internal device counters not exposed"
+            f"performed attaches≈{1 + TRANSITIONS + 10} (fresh + transitions + cancelled-init attempts); "
+            "per-phase created/attached/destroyed/live counters recorded in each settled sample when the test hook is present"
         )
 
         # Growth analysis across cycles (settled working set).

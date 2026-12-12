@@ -1,60 +1,109 @@
 {
   "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
   "phases": {
+    "fresh_cpu": {
+      "backend": "cpu",
+      "gpu_memory": {
+        "available": true,
+        "pids": [21012],
+        "local_bytes": 90783744,
+        "shared_bytes": 63254528
+      },
+      "devices": {
+        "created": 0,
+        "attached": 0,
+        "destroyed": 0,
+        "live": 0
+      },
+      "live_matches_backend": true,
+      "working_set_bytes": 527273984,
+      "private_bytes": 263618560,
+      "webview2_working_set_bytes": 485769216,
+      "js_heap_bytes": 6525631,
+      "processes": 8
+    },
     "fresh_gpu": {
       "backend": "gpu",
       "gpu_memory": {
         "available": true,
-        "pids": [21656],
-        "local_bytes": 128380928,
-        "shared_bytes": 40165376
+        "pids": [9324],
+        "local_bytes": 157515776,
+        "shared_bytes": 106815488
       },
-      "working_set_bytes": 517341184,
-      "private_bytes": 310292480,
-      "webview2_working_set_bytes": 476430336,
-      "js_heap_bytes": 5803937,
+      "devices": {
+        "created": 1,
+        "attached": 1,
+        "destroyed": 0,
+        "live": 1
+      },
+      "live_matches_backend": true,
+      "working_set_bytes": 585314304,
+      "private_bytes": 349634560,
+      "webview2_working_set_bytes": 543670272,
+      "js_heap_bytes": 6617708,
       "processes": 8
     },
     "gpu_to_cpu": {
       "backend": "cpu",
       "gpu_memory": {
         "available": true,
-        "pids": [21656],
-        "local_bytes": 145723392,
-        "shared_bytes": 42123264
+        "pids": [9324],
+        "local_bytes": 152731648,
+        "shared_bytes": 109281280
       },
-      "working_set_bytes": 566046720,
-      "private_bytes": 338423808,
-      "webview2_working_set_bytes": 522928128,
-      "js_heap_bytes": 6999035,
+      "devices": {
+        "created": 1,
+        "attached": 1,
+        "destroyed": 1,
+        "live": 0
+      },
+      "live_matches_backend": true,
+      "working_set_bytes": 623226880,
+      "private_bytes": 352829440,
+      "webview2_working_set_bytes": 581582848,
+      "js_heap_bytes": 6277863,
       "processes": 8
     },
     "cpu_to_gpu": {
       "backend": "gpu",
       "gpu_memory": {
         "available": true,
-        "pids": [21656],
-        "local_bytes": 149282816,
-        "shared_bytes": 48918528
+        "pids": [9324],
+        "local_bytes": 145620992,
+        "shared_bytes": 99823616
       },
-      "working_set_bytes": 579026944,
-      "private_bytes": 334655488,
-      "webview2_working_set_bytes": 535937024,
-      "js_heap_bytes": 5536218,
+      "devices": {
+        "created": 2,
+        "attached": 2,
+        "destroyed": 1,
+        "live": 1
+      },
+      "live_matches_backend": true,
+      "working_set_bytes": 638775296,
+      "private_bytes": 330256384,
+      "webview2_working_set_bytes": 597155840,
+      "js_heap_bytes": 5630022,
       "processes": 8
     },
     "after_cancelled_inits": {
       "backend": "gpu",
       "gpu_memory": {
         "available": true,
-        "pids": [21656],
-        "local_bytes": 206684160,
-        "shared_bytes": 90415104
+        "pids": [9324],
+        "local_bytes": 210890752,
+        "shared_bytes": 111460352
       },
-      "working_set_bytes": 633085952,
-      "private_bytes": 401567744,
-      "webview2_working_set_bytes": 590114816,
-      "js_heap_bytes": 6094326,
+      "devices": {
+        "created": 62,
+        "attached": 62,
+        "destroyed": 61,
+        "live": 1
+      },
+      "live_matches_backend": true,
+      "working_set_bytes": 691855360,
+      "private_bytes": 423026688,
+      "webview2_working_set_bytes": 647901184,
+      "js_heap_bytes": 5839637,
       "processes": 8
     }
   },
@@ -63,368 +112,718 @@
       "cycle": 1,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 583127040,
-      "private_bytes": 342724608
+      "working_set_bytes": 642228224,
+      "private_bytes": 333565952
     },
     {
       "cycle": 2,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 603746304,
-      "private_bytes": 364412928
+      "working_set_bytes": 660049920,
+      "private_bytes": 361213952
     },
     {
       "cycle": 3,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 606502912,
-      "private_bytes": 389640192
+      "working_set_bytes": 658632704,
+      "private_bytes": 359219200
     },
     {
       "cycle": 4,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 630050816,
-      "private_bytes": 390340608
+      "working_set_bytes": 659988480,
+      "private_bytes": 383172608
     },
     {
       "cycle": 5,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 628981760,
-      "private_bytes": 388444160
+      "working_set_bytes": 662315008,
+      "private_bytes": 385343488
     },
     {
       "cycle": 6,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 639795200,
-      "private_bytes": 399437824
+      "working_set_bytes": 663584768,
+      "private_bytes": 398422016
     },
     {
       "cycle": 7,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 627822592,
-      "private_bytes": 397598720
+      "working_set_bytes": 658845696,
+      "private_bytes": 392933376
     },
     {
       "cycle": 8,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 622272512,
-      "private_bytes": 392921088
+      "working_set_bytes": 661123072,
+      "private_bytes": 399040512
     },
     {
       "cycle": 9,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 620363776,
-      "private_bytes": 390144000
+      "working_set_bytes": 656678912,
+      "private_bytes": 393932800
     },
     {
       "cycle": 10,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 631504896,
-      "private_bytes": 399900672
+      "working_set_bytes": 662028288,
+      "private_bytes": 393089024
     },
     {
       "cycle": 11,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 625057792,
-      "private_bytes": 395329536
+      "working_set_bytes": 651235328,
+      "private_bytes": 383201280
     },
     {
       "cycle": 12,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 637067264,
-      "private_bytes": 399855616
+      "working_set_bytes": 656285696,
+      "private_bytes": 390410240
     },
     {
       "cycle": 13,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 634286080,
-      "private_bytes": 396328960
+      "working_set_bytes": 647184384,
+      "private_bytes": 386838528
     },
     {
       "cycle": 14,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 647278592,
-      "private_bytes": 397979648
+      "working_set_bytes": 680546304,
+      "private_bytes": 393572352
     },
     {
       "cycle": 15,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 644665344,
-      "private_bytes": 394956800
+      "working_set_bytes": 683069440,
+      "private_bytes": 392372224
     },
     {
       "cycle": 16,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 652742656,
-      "private_bytes": 397008896
+      "working_set_bytes": 708354048,
+      "private_bytes": 410030080
     },
     {
       "cycle": 17,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 648564736,
-      "private_bytes": 392450048
+      "working_set_bytes": 698781696,
+      "private_bytes": 405807104
     },
     {
       "cycle": 18,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 657973248,
-      "private_bytes": 401760256
+      "working_set_bytes": 694587392,
+      "private_bytes": 407322624
     },
     {
       "cycle": 19,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 653344768,
-      "private_bytes": 396414976
+      "working_set_bytes": 694030336,
+      "private_bytes": 395706368
     },
     {
       "cycle": 20,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 658128896,
-      "private_bytes": 401358848
+      "working_set_bytes": 688734208,
+      "private_bytes": 395571200
     },
     {
       "cycle": 21,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 651493376,
-      "private_bytes": 394055680
+      "working_set_bytes": 664748032,
+      "private_bytes": 378617856
     },
     {
       "cycle": 22,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 664199168,
-      "private_bytes": 407629824
+      "working_set_bytes": 659296256,
+      "private_bytes": 372465664
     },
     {
       "cycle": 23,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 653111296,
-      "private_bytes": 395862016
+      "working_set_bytes": 649117696,
+      "private_bytes": 359497728
     },
     {
       "cycle": 24,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 659525632,
-      "private_bytes": 402395136
+      "working_set_bytes": 652333056,
+      "private_bytes": 364953600
     },
     {
       "cycle": 25,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 659173376,
-      "private_bytes": 401879040
+      "working_set_bytes": 647770112,
+      "private_bytes": 366002176
     },
     {
       "cycle": 26,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 663392256,
-      "private_bytes": 407199744
+      "working_set_bytes": 648511488,
+      "private_bytes": 365285376
     },
     {
       "cycle": 27,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 661327872,
-      "private_bytes": 404725760
+      "working_set_bytes": 651591680,
+      "private_bytes": 367747072
     },
     {
       "cycle": 28,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 681975808,
-      "private_bytes": 408305664
+      "working_set_bytes": 663904256,
+      "private_bytes": 376680448
     },
     {
       "cycle": 29,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 678469632,
-      "private_bytes": 404377600
+      "working_set_bytes": 661958656,
+      "private_bytes": 372977664
     },
     {
       "cycle": 30,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 689725440,
-      "private_bytes": 417173504
+      "working_set_bytes": 671145984,
+      "private_bytes": 381337600
     },
     {
       "cycle": 31,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 680091648,
-      "private_bytes": 410062848
+      "working_set_bytes": 666853376,
+      "private_bytes": 375975936
     },
     {
       "cycle": 32,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 694145024,
-      "private_bytes": 427503616
+      "working_set_bytes": 674050048,
+      "private_bytes": 383791104
     },
     {
       "cycle": 33,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 681242624,
-      "private_bytes": 416079872
+      "working_set_bytes": 671920128,
+      "private_bytes": 381038592
     },
     {
       "cycle": 34,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 680153088,
-      "private_bytes": 425746432
+      "working_set_bytes": 695996416,
+      "private_bytes": 391389184
     },
     {
       "cycle": 35,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 670433280,
-      "private_bytes": 421224448
+      "working_set_bytes": 694521856,
+      "private_bytes": 388268032
     },
     {
       "cycle": 36,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 639836160,
-      "private_bytes": 402903040
+      "working_set_bytes": 692916224,
+      "private_bytes": 395534336
     },
     {
       "cycle": 37,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 631693312,
-      "private_bytes": 419467264
+      "working_set_bytes": 694304768,
+      "private_bytes": 392515584
     },
     {
       "cycle": 38,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 643551232,
-      "private_bytes": 415424512
+      "working_set_bytes": 701648896,
+      "private_bytes": 399192064
     },
     {
       "cycle": 39,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 615886848,
-      "private_bytes": 362778624
+      "working_set_bytes": 696188928,
+      "private_bytes": 392548352
     },
     {
       "cycle": 40,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 653512704,
-      "private_bytes": 416178176
+      "working_set_bytes": 704364544,
+      "private_bytes": 400896000
     },
     {
       "cycle": 41,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 612368384,
-      "private_bytes": 320573440
+      "working_set_bytes": 692817920,
+      "private_bytes": 393318400
     },
     {
       "cycle": 42,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 645128192,
-      "private_bytes": 414732288
+      "working_set_bytes": 691265536,
+      "private_bytes": 396505088
     },
     {
       "cycle": 43,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 613072896,
-      "private_bytes": 320368640
+      "working_set_bytes": 682471424,
+      "private_bytes": 390119424
     },
     {
       "cycle": 44,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 631087104,
-      "private_bytes": 415084544
+      "working_set_bytes": 688390144,
+      "private_bytes": 397127680
     },
     {
       "cycle": 45,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 634482688,
-      "private_bytes": 413261824
+      "working_set_bytes": 689750016,
+      "private_bytes": 395333632
     },
     {
       "cycle": 46,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 650612736,
-      "private_bytes": 437944320
+      "working_set_bytes": 686141440,
+      "private_bytes": 406323200
     },
     {
       "cycle": 47,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 647966720,
-      "private_bytes": 424202240
+      "working_set_bytes": 646676480,
+      "private_bytes": 341606400
     },
     {
       "cycle": 48,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 644132864,
-      "private_bytes": 417898496
+      "working_set_bytes": 667070464,
+      "private_bytes": 396926976
     },
     {
       "cycle": 49,
       "target": "cpu",
       "reached": true,
-      "working_set_bytes": 625303552,
-      "private_bytes": 387391488
+      "working_set_bytes": 662372352,
+      "private_bytes": 393306112
     },
     {
       "cycle": 50,
       "target": "gpu",
       "reached": true,
-      "working_set_bytes": 639852544,
-      "private_bytes": 420065280
+      "working_set_bytes": 668934144,
+      "private_bytes": 406753280
+    },
+    {
+      "cycle": 51,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 663527424,
+      "private_bytes": 399601664
+    },
+    {
+      "cycle": 52,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 673886208,
+      "private_bytes": 398741504
+    },
+    {
+      "cycle": 53,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 673583104,
+      "private_bytes": 396996608
+    },
+    {
+      "cycle": 54,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 684363776,
+      "private_bytes": 404455424
+    },
+    {
+      "cycle": 55,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 680542208,
+      "private_bytes": 399990784
+    },
+    {
+      "cycle": 56,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 679362560,
+      "private_bytes": 394915840
+    },
+    {
+      "cycle": 57,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 678285312,
+      "private_bytes": 393187328
+    },
+    {
+      "cycle": 58,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 691290112,
+      "private_bytes": 406818816
+    },
+    {
+      "cycle": 59,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 684265472,
+      "private_bytes": 399314944
+    },
+    {
+      "cycle": 60,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 685314048,
+      "private_bytes": 401285120
+    },
+    {
+      "cycle": 61,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 677494784,
+      "private_bytes": 399892480
+    },
+    {
+      "cycle": 62,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 642387968,
+      "private_bytes": 409460736
+    },
+    {
+      "cycle": 63,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 641986560,
+      "private_bytes": 402751488
+    },
+    {
+      "cycle": 64,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 655900672,
+      "private_bytes": 407846912
+    },
+    {
+      "cycle": 65,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 655069184,
+      "private_bytes": 405037056
+    },
+    {
+      "cycle": 66,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 672198656,
+      "private_bytes": 408809472
+    },
+    {
+      "cycle": 67,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 670064640,
+      "private_bytes": 406388736
+    },
+    {
+      "cycle": 68,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 679784448,
+      "private_bytes": 408002560
+    },
+    {
+      "cycle": 69,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 681594880,
+      "private_bytes": 407314432
+    },
+    {
+      "cycle": 70,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 689496064,
+      "private_bytes": 420155392
+    },
+    {
+      "cycle": 71,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 680562688,
+      "private_bytes": 408375296
+    },
+    {
+      "cycle": 72,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 686047232,
+      "private_bytes": 408997888
+    },
+    {
+      "cycle": 73,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 681455616,
+      "private_bytes": 408260608
+    },
+    {
+      "cycle": 74,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 678420480,
+      "private_bytes": 408043520
+    },
+    {
+      "cycle": 75,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 669900800,
+      "private_bytes": 402993152
+    },
+    {
+      "cycle": 76,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 671735808,
+      "private_bytes": 402055168
+    },
+    {
+      "cycle": 77,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 669220864,
+      "private_bytes": 399773696
+    },
+    {
+      "cycle": 78,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 680267776,
+      "private_bytes": 416632832
+    },
+    {
+      "cycle": 79,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 677003264,
+      "private_bytes": 412016640
+    },
+    {
+      "cycle": 80,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 684175360,
+      "private_bytes": 414146560
+    },
+    {
+      "cycle": 81,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 687947776,
+      "private_bytes": 412229632
+    },
+    {
+      "cycle": 82,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 695734272,
+      "private_bytes": 424124416
+    },
+    {
+      "cycle": 83,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 688443392,
+      "private_bytes": 413278208
+    },
+    {
+      "cycle": 84,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 689176576,
+      "private_bytes": 414134272
+    },
+    {
+      "cycle": 85,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 687546368,
+      "private_bytes": 411992064
+    },
+    {
+      "cycle": 86,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 689086464,
+      "private_bytes": 414035968
+    },
+    {
+      "cycle": 87,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 686587904,
+      "private_bytes": 410279936
+    },
+    {
+      "cycle": 88,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 680345600,
+      "private_bytes": 422580224
+    },
+    {
+      "cycle": 89,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 673648640,
+      "private_bytes": 419233792
+    },
+    {
+      "cycle": 90,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 681590784,
+      "private_bytes": 425926656
+    },
+    {
+      "cycle": 91,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 671125504,
+      "private_bytes": 420216832
+    },
+    {
+      "cycle": 92,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 680845312,
+      "private_bytes": 428826624
+    },
+    {
+      "cycle": 93,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 680484864,
+      "private_bytes": 425050112
+    },
+    {
+      "cycle": 94,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 692469760,
+      "private_bytes": 434622464
+    },
+    {
+      "cycle": 95,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 688529408,
+      "private_bytes": 426926080
+    },
+    {
+      "cycle": 96,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 693084160,
+      "private_bytes": 423346176
+    },
+    {
+      "cycle": 97,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 696360960,
+      "private_bytes": 425521152
+    },
+    {
+      "cycle": 98,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 704507904,
+      "private_bytes": 432250880
+    },
+    {
+      "cycle": 99,
+      "target": "cpu",
+      "reached": true,
+      "working_set_bytes": 698191872,
+      "private_bytes": 427720704
+    },
+    {
+      "cycle": 100,
+      "target": "gpu",
+      "reached": true,
+      "working_set_bytes": 703713280,
+      "private_bytes": 431017984
     }
   ],
   "idle": {
     "window_s": 10,
-    "cpu_seconds": 0.046875,
-    "pct_of_one_core": 0.47,
+    "cpu_seconds": 0.03125,
+    "pct_of_one_core": 0.31,
     "logical_cpus": 12
   },
   "gpu_memory_counters": {
     "available": true
   },
   "wasm_linear_memory": "unavailable (not exposed by engine)",
-  "devices_created_retired": "performed attaches=61 (fresh + cycles + cancelled-init attempts); engine-internal device counters not exposed",
+  "devices_created_retired": "performed attaches\u2248111 (fresh + transitions + cancelled-init attempts); per-phase created/attached/destroyed/live counters recorded in each settled sample when the test hook is present",
   "growth": {
-    "first5_median_bytes": 606502912,
-    "last5_median_bytes": 644132864,
-    "delta_bytes": 37629952,
-    "slope_bytes_per_cycle": 459837.31707082834
+    "first5_median_bytes": 659988480,
+    "last5_median_bytes": 698191872,
+    "delta_bytes": 38203392,
+    "slope_bytes_per_cycle": 236432.4506690669
   }
 }
