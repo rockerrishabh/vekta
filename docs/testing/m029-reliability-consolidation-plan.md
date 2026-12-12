@@ -61,6 +61,7 @@ Evidence to date (fixed binary = PR #51 tree, SHA-256 `711EA09E…7A2`):
 | Fixed binary, isolated probe (boot → Ctrl+Shift+S → UIA) ×2 | PASS both (file written, 655/652 bytes)                                                  |
 | Fixed binary, probe replicating A1–A4 verbatim then A5      | PASS (file written, 926 bytes; dialog query+type both found it)                          |
 | Fixed binary, full harness run 4                            | 25 scenarios, 1 FAIL: A5 20 s timeout; A8 hash-match PASS (late but correct persistence) |
+| Final-review binary (`44BC0749…`), run 5 + watcher          | 26/26 PASS; watcher: dialog dismissed → file ~1 s later (see P0 result)                  |
 
 What this proves and does not prove: boundaries 2–6 work correctly when
 exercised standalone, including after the exact A1–A4 sequence. Run 4
@@ -75,28 +76,44 @@ run 1's wedged state, and none captured the UIA result dict on the
 failure path. P0 proceeds regardless of run 4's partial pass — an
 intermittent pass does not explain the earlier failures — and no
 application-code bisect happens until evidence identifies an
-application-side failure. P0 capture (in progress at time of writing):
-external watcher polling dialog presence + target-file existence/size
-with timestamps alongside a full harness run on the PR #51
-final-review binary (SHA-256 `44BC0749…CE6C51`).
+application-side failure.
 
-### P0 — instrumented capture (harness-only, no app change)
+### P0 — instrumented capture: RESULT (watcher + full harness run 5)
 
-Before any app change, capture at each boundary in one full run:
-dialog query result before typing; UIA `set`/`clicked` values recorded
-even on timeout; filename Edit value read back after setting; header/
-status text after keys (did the app surface an error?); existence check
-across the target path **and** the dialog's default folder (misdirected
-save detection); screenshot of the desktop dialog state on timeout.
+Run 5 on the PR #51 final-review binary (SHA-256 `44BC0749…CE6C51`)
+passed 26/26. The external watcher (dialog presence + target-file
+existence/size, timestamped, no harness edits) recorded for A5:
+dialog appeared 23:50:40 → dismissed 23:50:45 → target file existed
+23:50:46 (~1 s after dismissal; nominal boundary latency ≈5 s total).
+The degraded-recovery Save-As dialog at 00:02:24 → dismissed 00:02:32
+behaved identically. Dialog dismissal, returned path, IPC admission,
+and persistence outcome are thereby independently confirmed correct in
+the passing run — not merely UIA's "Save clicked" claim.
 
-Decision rules:
+**Attribution:** fault locus is **boundary 1 (harness dialog
+automation timing/ownership)**, not the application. Evidence:
+boundaries 2–6 proven correct standalone (×2), after exact A1–A4
+replication (×1), late-but-correct under full-harness conditions
+(run 4 A8 hash match at saved revision 7), and prompt with independent
+watcher confirmation (run 5). No application-side failure was
+identified, so no application bisect was performed (per direction).
+Residual uncertainty, stated honestly: the precise delay locus _inside_
+boundary 1 during failing runs 1–4 (dialog appear vs type/dismiss vs
+clipboard race under load) was not observed — the watcher only
+instrumented the passing run, and the harness discards the UIA result
+on timeout. P1 therefore must make any recurrence self-attributing:
+tie the dialog to the app-under-test window, read back the filename
+Edit value before clicking, wait on observed dialog dismissal +
+file appearance (not a fixed 20 s from the type call), and record the
+UIA dict + timestamps on every path. The A5 file wait in P1 should be
+generous and evidence-based rather than a fixed timeout that converts
+slow-but-correct saves into failures.
 
-- Dialog found + path value correct + Save clicked, file absent, no app
-  error → fault at boundaries 2–5 (app/host). Block alpha.7 tag; bisect.
-- Dialog found + path value wrong/empty, or wrong dialog claimed →
-  harness automation fault. Fix in P1; app code untouched.
-- No dialog after keys → keystroke/focus or app command dispatch fault;
-  capture activeElement + header to attribute.
+Decision rules applied: correct path + dismissal + late/correct
+persistence across runs ⇒ harness automation fault (boundary 1), fix
+in P1, app code untouched. Had the watcher shown prompt dismissal with
+correct path but absent file, boundaries 2–5 would have been indicted
+and alpha.7 blocked on a bisect — that pattern was not observed.
 
 ## Findings
 
