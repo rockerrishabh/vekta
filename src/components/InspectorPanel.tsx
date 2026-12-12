@@ -149,6 +149,7 @@ export function InspectorPanel({
             pageName={view.page_name}
             pageWidth={view.page_width}
             pageHeight={view.page_height}
+            pageSurface={view.page_surface}
             pageBackground={view.page_background}
             guides={view.guides}
             guidesVisible={view.guides_visible}
@@ -670,6 +671,7 @@ interface PageInspectorProps {
   pageName: string;
   pageWidth: number;
   pageHeight: number;
+  pageSurface: string;
   pageBackground: RgbaColor;
   guides: EditorViewState["guides"];
   guidesVisible: boolean;
@@ -691,6 +693,7 @@ function PageInspector({
   pageName,
   pageWidth,
   pageHeight,
+  pageSurface,
   pageBackground,
   guides,
   guidesVisible,
@@ -840,6 +843,7 @@ function PageInspector({
               step="any"
               min={1}
               aria-label="Page width"
+              disabled={pageSurface === "infinite"}
               value={w}
               onFocus={() => {
                 focusedRef.current = "width";
@@ -872,6 +876,7 @@ function PageInspector({
               step="any"
               min={1}
               aria-label="Page height"
+              disabled={pageSurface === "infinite"}
               value={h}
               onFocus={() => {
                 focusedRef.current = "height";
@@ -898,11 +903,14 @@ function PageInspector({
             />
           </label>
         </div>
+        {pageSurface === "infinite" && (
+          <p className="text-[11px] text-muted-foreground">Infinite canvas — no fixed page size.</p>
+        )}
       </div>
 
       <FillSection
         key={pageId}
-        label="Background"
+        label={pageSurface === "infinite" ? "Canvas background" : "Background"}
         fill={pageBackground}
         allowNone={false}
         canClear={false}
