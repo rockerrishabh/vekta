@@ -8,7 +8,38 @@ Vekta is a desktop workspace for creating vector artwork and interface layouts. 
 
 ## Get Vekta
 
-Visit [GitHub Releases](https://github.com/rockerrishabh/vekta/releases) for available builds. For each Windows installer, review the release notes for its SHA-256 checksum, signing status, and qualification notes before installing.
+Visit [GitHub Releases](https://github.com/rockerrishabh/vekta/releases) for available builds. Alpha releases are marked as prereleases there. For each Windows installer, review the release notes for its SHA-256 checksum, signing status, and qualification notes before installing.
+
+There is also an **experimental web playground** at
+<https://rockerrishabh.github.io/vekta/> — the same editor running
+in the browser (import a `.vekta` file, edit, download to save).
+Browser autosave (OPFS/IndexedDB) is experimental and is **not** the
+qualified native recovery journal; downloads are the durable save
+in the browser. See `docs/testing/phase3w-web-support.md`.
+
+## What's new in 0.2.0-alpha.7
+
+The UI and canvas overhaul release (see [CHANGELOG.md](CHANGELOG.md)
+for the full list):
+
+- Redesigned workspace: light/dark/system themes, floating tool
+  dock, persistent Hand tool, keyboard-navigable Pages/Layers,
+  header title editing, zoom menu and diagnostics, hide-UI mode.
+- Continuous canvas: new pages are infinite; legacy bounded pages
+  keep their exact appearance. Documents move to schema v3.
+- Frame presets: versioned catalog (phone/tablet/desktop/laptop/
+  watch/presentation/paper/social) with one-click creation,
+  canvas frame labels, and identity-preserving resize.
+- Renderer lifecycle hardening: deterministic GPU teardown,
+  event-driven device-loss detection, bounded recovery.
+- Experimental web playground (above).
+
+> **Compatibility warning:** alpha.7 saves documents in file
+> format schema v3. Documents saved by alpha.7 **may not open in
+> alpha.6 or earlier**. Documents saved by older versions open in
+> alpha.7 and are upgraded in place (legacy page appearance is
+> preserved exactly). Keep a backup before relying on alpha.7 for
+> important files.
 
 ## Sample project
 
@@ -24,11 +55,15 @@ cargo run -p vekta-core --example create_sample_project
 
 ![A dashboard mockup open in the Vekta editor](docs/images/editor-dashboard.png)
 
-Captured in the Chromium CPU preview (`vello_cpu (Fallback)`), not the native Tauri app. The visible `Recovery pending (17)` status is intentional; this preview does not qualify native recovery or Windows/WebView2 behavior.
+Captured in the Chromium CPU preview (`vello_cpu (Fallback)`) via the browser file import, not the native Tauri app. This preview does not qualify native recovery or Windows/WebView2 behavior. The header shows the honest browser storage label (`Browser autosave (OPFS, experimental)`); native builds show the qualified recovery status instead.
+
+![A frame created from the preset catalog, with its canvas label and inspector preset selector](docs/testing/screenshots/phase3-frame-presets.png)
+
+Frame presets (Phase 3): one-click sized frames from the versioned catalog, canvas labels, and in-place resize that preserves the frame's identity and its children's local poses.
 
 ## Project direction
 
-The current milestone focuses on reliable editing and recovery, native Windows layer manipulation, accessibility, performance baselines, and a verifiable Windows release. New shape tools, text rendering, Boolean operations, components, auto layout, collaboration, format v3, and a browser playground are deferred.
+The current milestone focuses on reliable editing and recovery, native Windows layer manipulation, accessibility, performance baselines, and a verifiable Windows release. Alpha.7 ships the workspace overhaul, continuous canvas, frame presets, and an experimental web playground. Still deferred: new shape primitives (ellipses, stars, polygons, lines/arrows), the pen tool and Bézier editing, text, Boolean operations, components, auto layout, and collaboration.
 
 ## Build from source
 
