@@ -1990,7 +1990,7 @@ impl VektaWasmEngine {
     fn queue_rejected_preview_outcome(&mut self, tx: &Transaction, message: String) {
         let rev = self.session.revision();
         let summary = TransactionSummary {
-            transaction_id: tx.transaction_id.clone(),
+            transaction_id: tx.transaction_id,
             base_revision: rev,
             resulting_revision: rev,
             label: "Inspector Edit (rejected)".to_string(),
@@ -2000,7 +2000,7 @@ impl VektaWasmEngine {
         };
         let recovery_record = RecoveryRecord {
             document_id: self.session.document().id.clone(),
-            transaction_id: tx.transaction_id.clone(),
+            transaction_id: tx.transaction_id,
             base_revision: rev,
             resulting_revision: rev,
             action: RecoveryRecordKind::ApplyTransaction {
