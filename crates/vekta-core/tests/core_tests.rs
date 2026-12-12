@@ -4,9 +4,9 @@ use std::io::Cursor;
 use vekta_core::math::{NodePose, resize_with_fixed_anchor, world_delta_to_local};
 use vekta_core::{
     COMMAND_SCHEMA_VERSION, CoreError, Document, EditorCommand, EditorSession, FrameNode,
-    MAX_HIERARCHY_DEPTH, Node, NodeId, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot,
-    RgbaColor, Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage,
-    parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
+    MAX_HIERARCHY_DEPTH, Node, NodeId, PageSurface, RecoveryRecord, RecoveryRecordKind,
+    RecoverySnapshot, RgbaColor, Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest,
+    VektaPackage, parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
     write_vekta_archive_json,
 };
 
@@ -844,7 +844,7 @@ fn v1_fixture_migration_and_alpha3_forward_rejection_gate() {
     // M02 opens v1 cleanly: defaults applied, active_page seeded, assets preserved
     let pkg_loaded = read_vekta_archive(v1_buf).expect("M02 must open v1 fixture");
     assert_eq!(pkg_loaded.manifest.format_version, 1);
-    assert_eq!(pkg_loaded.document.schema_version, 2);
+    assert_eq!(pkg_loaded.document.schema_version, 3);
     let session = EditorSession::from_document(pkg_loaded.document.clone(), true);
     assert_eq!(session.active_page(), page2_id);
     assert_eq!(pkg_loaded.assets.get(&asset_sha), Some(&asset_bytes));
@@ -937,6 +937,7 @@ fn active_page_ownership_isolation_and_last_page_guard() {
                     width: 800.0,
                     height: 600.0,
                     background: RgbaColor::WHITE,
+                    surface: PageSurface::LegacyBounded,
                 },
                 EditorCommand::CreateRectangle {
                     id: rect2_id,
@@ -1737,6 +1738,7 @@ fn page_reorder_and_layer_tree_view_metadata() {
                     width: 800.0,
                     height: 600.0,
                     background: RgbaColor::WHITE,
+                    surface: PageSurface::LegacyBounded,
                 },
                 EditorCommand::CreatePage {
                     id: p3,
@@ -1744,6 +1746,7 @@ fn page_reorder_and_layer_tree_view_metadata() {
                     width: 800.0,
                     height: 600.0,
                     background: RgbaColor::WHITE,
+                    surface: PageSurface::LegacyBounded,
                 },
                 EditorCommand::CreateFrame {
                     id: frame_id,
@@ -2270,12 +2273,42 @@ fn inspector_precision_group_transforms_frame_clear_fill_locked_reject_and_page_
     assert!(multi_view.selection_fill_mixed);
     assert_eq!(multi_view.selection_fill, None);
 
+    // The default page is now infinite: resizing it is rejected.
+    // Page resize applies to legacy bounded pages (explicit fixture below).
+    assert!(matches!(
+        session.apply_transaction(Transaction::new(
+            session.revision(),
+            "Resize Infinite Page",
+            vec![EditorCommand::ResizePage {
+                page_id,
+                width: 1920.0,
+                height: 1080.0,
+            }],
+        )),
+        Err(CoreError::InvalidDocument(_))
+    ));
+    let legacy_page_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Add Legacy Page",
+            vec![EditorCommand::CreatePage {
+                id: legacy_page_id,
+                name: Some("Legacy".to_string()),
+                width: 1440.0,
+                height: 900.0,
+                background: RgbaColor::WHITE,
+                surface: PageSurface::LegacyBounded,
+            }],
+        ))
+        .unwrap();
+    session.switch_page(legacy_page_id).unwrap();
     session
         .apply_transaction(Transaction::new(
             session.revision(),
             "Resize Page",
             vec![EditorCommand::ResizePage {
-                page_id,
+                page_id: legacy_page_id,
                 width: 1920.0,
                 height: 1080.0,
             }],
@@ -4922,4 +4955,84 @@ fn set_document_title_undo_redo_and_validation() {
         assert_eq!(session.revision(), rev_before);
         assert_eq!(session.document().title, "My Doc");
     }
+}
+
+#[test]
+fn schema_v3_surface_migration_defaults_and_journal_compat() {
+    // v2 scene (no surface field, schema_version 2) migrates to v3 with
+    // LegacyBounded surfaces and preserved dimensions.
+    let mut doc = Document::new_default("Migration");
+    let page_id = doc.pages[0];
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.width = 800.0;
+        page.height = 600.0;
+        page.background = RgbaColor::WHITE;
+        page.surface = PageSurface::LegacyBounded;
+    }
+    let mut value = serde_json::to_value(&doc).unwrap();
+    value["schema_version"] = serde_json::json!(2);
+    let nodes = value["nodes"].as_object_mut().unwrap();
+    for node in nodes.values_mut() {
+        node.as_object_mut().unwrap().remove("surface");
+    }
+    let migrated = vekta_core::format::migrate_scene_value(2, value).expect("v2 -> v3 migration");
+    assert_eq!(migrated.schema_version, 3);
+    match migrated.nodes.get(&page_id) {
+        Some(Node::Page(p)) => {
+            assert_eq!(p.surface, PageSurface::LegacyBounded);
+            assert_eq!(p.width, 800.0);
+            assert_eq!(p.height, 600.0);
+        }
+        other => panic!("expected migrated page, got {other:?}"),
+    }
+
+    // New documents default to one infinite page.
+    let fresh = Document::new_default("Fresh");
+    match fresh.nodes.get(&fresh.pages[0]) {
+        Some(Node::Page(p)) => {
+            assert_eq!(p.surface, PageSurface::Infinite);
+            assert_eq!(p.width, 0.0);
+            assert_eq!(p.height, 0.0);
+        }
+        other => panic!("expected fresh page, got {other:?}"),
+    }
+    fresh.validate().expect("infinite default page validates");
+
+    // Historical CreatePage JSON without `surface` deserializes as
+    // LegacyBounded (journal replay fidelity for v2-era records).
+    let legacy_cmd: EditorCommand = serde_json::from_value(serde_json::json!({
+        "type": "create_page",
+        "id": NodeId::new().to_string(),
+        "name": null,
+        "width": 800.0,
+        "height": 600.0,
+        "background": {"r": 255, "g": 255, "b": 255, "a": 255}
+    }))
+    .expect("legacy create-page JSON parses");
+    assert!(matches!(
+        legacy_cmd,
+        EditorCommand::CreatePage {
+            surface: PageSurface::LegacyBounded,
+            ..
+        }
+    ));
+
+    // Infinite CreatePage requires zero dimensions.
+    let mut session = EditorSession::new_untitled();
+    let bad = Transaction::new(
+        session.revision(),
+        "Bad Infinite Page",
+        vec![EditorCommand::CreatePage {
+            id: NodeId::new(),
+            name: None,
+            width: 100.0,
+            height: 100.0,
+            background: RgbaColor::WHITE,
+            surface: PageSurface::Infinite,
+        }],
+    );
+    assert!(matches!(
+        session.apply_transaction(bad),
+        Err(CoreError::InvalidDocument(_))
+    ));
 }

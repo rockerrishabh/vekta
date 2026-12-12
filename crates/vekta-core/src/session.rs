@@ -461,7 +461,11 @@ impl EditorSession {
 
     /// Creates a session from a loaded document, seeding active page from legacy `v1` hint or `pages[0]`.
     #[must_use]
-    pub fn from_document(document: Document, is_clean: bool) -> Self {
+    pub fn from_document(mut document: Document, is_clean: bool) -> Self {
+        // Normalize older-schema documents (e.g. recovered v2 snapshots)
+        // to the current schema; migration is additive (v2 -> v3 adds
+        // serde-defaulted page surfaces only).
+        document.schema_version = crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION;
         let active_page = document.initial_active_page().unwrap_or_default();
         Self {
             document,

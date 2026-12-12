@@ -118,6 +118,11 @@ export type EditorCommand =
       height: number;
       id: NodeId;
       name?: string | null;
+      /**
+       * Page surface mode; defaults to LegacyBounded so historical
+       * (v2-era) journals replay with identical semantics.
+       */
+      surface?: "legacy_bounded" | "infinite";
       type: "create_page";
       width: number;
       [k: string]: unknown;

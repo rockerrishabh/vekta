@@ -389,7 +389,7 @@ pub fn migrate_scene_value(
             Ok(doc)
         }
         2 => {
-            let doc: Document = serde_json::from_value(raw_scene)?;
+            let mut doc: Document = serde_json::from_value(raw_scene)?;
             if doc.schema_version > CURRENT_DOCUMENT_SCHEMA_VERSION {
                 return Err(CoreError::UnsupportedNewerFormat {
                     found: doc.schema_version,
@@ -401,6 +401,9 @@ pub fn migrate_scene_value(
                     "v2 scene contains no pages".to_string(),
                 ));
             }
+            // v2 -> v3 is additive only: pages gain the serde-defaulted
+            // LegacyBounded surface; geometry and identity unchanged.
+            doc.schema_version = CURRENT_DOCUMENT_SCHEMA_VERSION;
             doc.validate()?;
             Ok(doc)
         }

@@ -30,7 +30,7 @@ pub use format::{
 pub use model::{
     CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis,
     MAX_DOCUMENT_GUIDES, MAX_DOCUMENT_NODES, MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node,
-    NodeId, PageNode, RectNode, RgbaColor, TransactionId,
+    NodeId, PageNode, PageSurface, RectNode, RgbaColor, TransactionId,
 };
 pub use ops::{
     AlignOption, DistributeAxis, SnapGuideLine, SnapOutcome, build_group_selection_commands,

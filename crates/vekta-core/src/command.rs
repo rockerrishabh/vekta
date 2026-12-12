@@ -8,8 +8,8 @@ use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
     Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_GUIDES, MAX_DOCUMENT_NODES,
-    MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, RectNode, RgbaColor,
-    TransactionId,
+    MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, PageSurface, RectNode,
+    RgbaColor, TransactionId,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -137,6 +137,10 @@ pub enum EditorCommand {
         width: f64,
         height: f64,
         background: RgbaColor,
+        /// Page surface mode; defaults to LegacyBounded so historical
+        /// (v2-era) journals replay with identical semantics.
+        #[serde(default)]
+        surface: PageSurface,
     },
     /// Deletes a page from the document (fails with `CannotDeleteLastPage` if only 1 page remains).
     DeletePage { page_id: NodeId },
@@ -1069,6 +1073,11 @@ pub(crate) fn apply_transaction_atomic(
                     Some(_) => return Err(CoreError::NotAPage(*page_id)),
                     None => return Err(CoreError::NodeNotFound(*page_id)),
                 };
+                if prev.surface == PageSurface::Infinite {
+                    return Err(CoreError::InvalidDocument(
+                        "cannot resize an infinite page".to_string(),
+                    ));
+                }
                 if let Some(Node::Page(page_mut)) = next.nodes.get_mut(page_id) {
                     page_mut.width = *width;
                     page_mut.height = *height;
@@ -1144,8 +1153,20 @@ pub(crate) fn apply_transaction_atomic(
                 width,
                 height,
                 background,
+                surface,
             } => {
-                validate_rect_geometry(*id, 0.0, 0.0, *width, *height, 0.0)?;
+                match surface {
+                    PageSurface::LegacyBounded => {
+                        validate_rect_geometry(*id, 0.0, 0.0, *width, *height, 0.0)?;
+                    }
+                    PageSurface::Infinite => {
+                        if *width != 0.0 || *height != 0.0 {
+                            return Err(CoreError::InvalidDocument(
+                                "infinite pages must have zero dimensions".to_string(),
+                            ));
+                        }
+                    }
+                }
                 if next.nodes.contains_key(id) {
                     return Err(CoreError::DuplicateNodeId(*id));
                 }
@@ -1163,6 +1184,7 @@ pub(crate) fn apply_transaction_atomic(
                         width: *width,
                         height: *height,
                         background: *background,
+                        surface: *surface,
                         children: Vec::new(),
                         guides: Vec::new(),
                     }),
