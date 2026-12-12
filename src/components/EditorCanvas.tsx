@@ -100,6 +100,18 @@ export function EditorCanvas({
     };
   }, [onBackendChange, onToolSync, onViewStateSync, onTransactionCommitted, onZoomChange]);
 
+  // Test-only observability hook: exposes the engine on window only
+  // when the frontend was built with VITE_ENABLE_TEST_HOOKS=1 (native
+  // qualification builds). Production artifacts never set it.
+  useEffect(() => {
+    if (import.meta.env.VITE_ENABLE_TEST_HOOKS !== "1") return;
+    const w = window as unknown as Record<string, unknown>;
+    w.__vektaEngine = engine;
+    return () => {
+      if (w.__vektaEngine === engine) delete w.__vektaEngine;
+    };
+  }, [engine]);
+
   const [gpuFallbackFlavor, setGpuFallbackFlavor] = useState<{
     pref: RendererPreference;
     forcedCpu: boolean;

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 #[cfg(target_arch = "wasm32")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
 
@@ -106,6 +106,18 @@ enum GestureState {
     },
 }
 
+/// Test/observability counters for Vekta-owned GPU devices created via
+/// `prepare_gpu_surface` in this page session. Incremented on device
+/// creation, successful attach, and explicit destruction (teardown or
+/// the post-creation error path); `live = created - destroyed` counts
+/// devices not yet destroyed (attached plus in-flight preparations).
+#[cfg(target_arch = "wasm32")]
+static GPU_DEVICES_CREATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static GPU_DEVICES_ATTACHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static GPU_DEVICES_DESTROYED: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
 struct GpuSurfaceState {
@@ -132,6 +144,7 @@ impl GpuSurfaceState {
         self.torn_down = true;
         self.intentional_teardown.store(true, Ordering::SeqCst);
         self.renderer.teardown();
+        GPU_DEVICES_DESTROYED.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -204,6 +217,7 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
             })
             .await
             .map_err(|e| JsValue::from_str(&format!("request WebGPU device failed: {e}")))?;
+        GPU_DEVICES_CREATED.fetch_add(1, Ordering::SeqCst);
 
         let lost_reason = Arc::new(Mutex::new(None));
         let intentional_teardown = Arc::new(AtomicBool::new(false));
@@ -255,6 +269,7 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
                 // Device already created: destroy it before failing so
                 // partially-initialized GPU resources never leak.
                 device.destroy();
+                GPU_DEVICES_DESTROYED.fetch_add(1, Ordering::SeqCst);
                 return Err(JsValue::from_str("WebGPU surface reported no formats"));
             }
         };
@@ -445,6 +460,7 @@ impl VektaWasmEngine {
                 ));
             };
             self.detach_backend();
+            GPU_DEVICES_ATTACHED.fetch_add(1, Ordering::SeqCst);
             self.viewport.width_px = prepared.width;
             self.viewport.height_px = prepared.height;
             self.backend = RenderBackend::Gpu(Box::new(state));
@@ -524,6 +540,26 @@ impl VektaWasmEngine {
                 .unwrap_or_else(|_| Some("device-loss status lock poisoned".to_string()));
         }
         None
+    }
+
+    /// JSON device-lifecycle counters for this page session:
+    /// `{"created":N,"attached":N,"destroyed":N,"live":N}` where live
+    /// counts created-but-not-destroyed devices (attached plus any
+    /// in-flight preparation). Observability only; no behavior attached.
+    #[wasm_bindgen]
+    pub fn gpu_device_lifecycle_counts(&self) -> String {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let created = GPU_DEVICES_CREATED.load(Ordering::SeqCst);
+            let attached = GPU_DEVICES_ATTACHED.load(Ordering::SeqCst);
+            let destroyed = GPU_DEVICES_DESTROYED.load(Ordering::SeqCst);
+            return format!(
+                "{{\"created\":{created},\"attached\":{attached},\"destroyed\":{destroyed},\"live\":{}}}",
+                created - destroyed
+            );
+        }
+        #[allow(unreachable_code)]
+        "{\"created\":0,\"attached\":0,\"destroyed\":0,\"live\":0}".to_string()
     }
 
     #[wasm_bindgen(getter)]
