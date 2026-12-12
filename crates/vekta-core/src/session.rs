@@ -359,6 +359,8 @@ pub struct EditorViewState {
     pub page_name: String,
     pub page_width: f64,
     pub page_height: f64,
+    /// "legacy_bounded" | "infinite" (schema v3 page surface mode).
+    pub page_surface: String,
     pub page_background: RgbaColor,
     pub layers: Vec<LayerItemView>,
     pub selection: Vec<NodeId>,
@@ -1003,24 +1005,30 @@ impl EditorSession {
             .collect();
 
         let page = self.active_page_node();
-        let (page_name, page_width, page_height, page_background, guides, children) = match page {
-            Ok(p) => (
-                p.name.clone(),
-                p.width,
-                p.height,
-                p.background,
-                p.guides.clone(),
-                p.children.as_slice(),
-            ),
-            Err(_) => (
-                "Page 1".to_string(),
-                Document::DEFAULT_PAGE_WIDTH,
-                Document::DEFAULT_PAGE_HEIGHT,
-                RgbaColor::WHITE,
-                Vec::new(),
-                &[][..],
-            ),
-        };
+        let (page_name, page_width, page_height, page_surface, page_background, guides, children) =
+            match page {
+                Ok(p) => (
+                    p.name.clone(),
+                    p.width,
+                    p.height,
+                    match p.surface {
+                        crate::model::PageSurface::Infinite => "infinite".to_string(),
+                        crate::model::PageSurface::LegacyBounded => "legacy_bounded".to_string(),
+                    },
+                    p.background,
+                    p.guides.clone(),
+                    p.children.as_slice(),
+                ),
+                Err(_) => (
+                    "Page 1".to_string(),
+                    Document::DEFAULT_PAGE_WIDTH,
+                    Document::DEFAULT_PAGE_HEIGHT,
+                    "legacy_bounded".to_string(),
+                    RgbaColor::WHITE,
+                    Vec::new(),
+                    &[][..],
+                ),
+            };
 
         let mut layers = Vec::new();
         self.collect_layer_views(self.active_page, children, 0, true, false, &mut layers);
@@ -1152,6 +1160,7 @@ impl EditorSession {
             page_name,
             page_width,
             page_height,
+            page_surface,
             page_background,
             layers,
             selection: self.selection.clone(),

@@ -1,7 +1,7 @@
 use kurbo::{Affine, BezPath, Line, Point, Rect, Shape, Stroke};
 use peniko::Color;
 use vekta_core::math::transformed_aabb;
-use vekta_core::{Document, GuideAxis, Node, NodeId, RgbaColor, SnapGuideLine};
+use vekta_core::{Document, GuideAxis, Node, NodeId, PageSurface, RgbaColor, SnapGuideLine};
 
 /// Pasteboard background color behind pages in dark studio mode (`#18181B`).
 pub const PASTEBOARD_COLOR: Color = Color::from_rgba8(24, 24, 27, 255);
@@ -406,17 +406,25 @@ pub fn render_document_to_sink_with_overlays<S: SceneSink>(
 
     // 2. Active page artboard & children
     if let Ok(page) = doc.page_node(active_page) {
-        let page_rect = page.to_kurbo_rect();
-        let shadow_offset = 6.0 * inv_zoom;
-        let shadow_rect = Rect::new(
-            page_rect.x0 + shadow_offset,
-            page_rect.y0 + shadow_offset,
-            page_rect.x1 + shadow_offset,
-            page_rect.y1 + shadow_offset,
-        );
-        sink.fill_rect(doc_xform, PAGE_SHADOW_COLOR, shadow_rect);
-        sink.fill_rect(doc_xform, page.background.to_peniko(), page_rect);
-        sink.stroke_rect(doc_xform, PAGE_BORDER_COLOR, 1.0 * inv_zoom, page_rect);
+        if page.surface == PageSurface::Infinite {
+            // Continuous canvas: the page background covers the whole
+            // visible viewport (in doc coordinates); no finite board,
+            // shadow, or border is drawn.
+            let view_rect = Rect::new(view_min.x, view_min.y, view_max.x, view_max.y);
+            sink.fill_rect(doc_xform, page.background.to_peniko(), view_rect);
+        } else {
+            let page_rect = page.to_kurbo_rect();
+            let shadow_offset = 6.0 * inv_zoom;
+            let shadow_rect = Rect::new(
+                page_rect.x0 + shadow_offset,
+                page_rect.y0 + shadow_offset,
+                page_rect.x1 + shadow_offset,
+                page_rect.y1 + shadow_offset,
+            );
+            sink.fill_rect(doc_xform, PAGE_SHADOW_COLOR, shadow_rect);
+            sink.fill_rect(doc_xform, page.background.to_peniko(), page_rect);
+            sink.stroke_rect(doc_xform, PAGE_BORDER_COLOR, 1.0 * inv_zoom, page_rect);
+        }
 
         // 3. Children bottom-to-top (including rotated, nested, and clipped nodes)
         for &child_id in &page.children {

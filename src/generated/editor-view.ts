@@ -30,6 +30,10 @@ export interface EditorViewState {
   page_background: RgbaColor;
   page_height: number;
   page_name: string;
+  /**
+   * "legacy_bounded" | "infinite" (schema v3 page surface mode).
+   */
+  page_surface: string;
   page_width: number;
   pages: PageSummaryView[];
   redo_label?: string | null;
