@@ -1209,6 +1209,37 @@ function FillSection({
   const dirtyRef = useRef<Set<"hex" | "alpha">>(new Set());
   const colorInputRef = useRef<HTMLInputElement | null>(null);
   const previewedColorRef = useRef<RgbaColor | null>(null);
+  // The complete RGBA currently being previewed. Alpha.7 flicker fix:
+  // preview and commit must operate on ONE pending color derived from
+  // both field texts, never on the stale committed `fill` prop for one
+  // channel while the other channel is mid-edit.
+  const pendingColorRef = useRef<RgbaColor | null>(null);
+
+  const pendingFromTexts = useCallback(
+    (hexText: string, alphaText: string): RgbaColor => {
+      const trimmed = hexText.trim();
+      const parsedHex = trimmed ? hexToRgba(trimmed) : null;
+      const cleanLen = trimmed.replace(/^#/, "").length;
+      const rgbSource =
+        (dirtyRef.current.has("hex") ? parsedHex : null) ??
+        previewedColorRef.current ??
+        fill ??
+        DEFAULT_FALLBACK_SOLID;
+      let a: number;
+      if (dirtyRef.current.has("hex") && parsedHex && cleanLen === 8) {
+        a = parsedHex.a;
+      } else if (dirtyRef.current.has("alpha")) {
+        const parsed = Number.parseFloat(alphaText);
+        a = Number.isFinite(parsed)
+          ? Math.round((Math.max(0, Math.min(100, parsed)) / 100) * 255)
+          : (fill?.a ?? 255);
+      } else {
+        a = fill?.a ?? 255;
+      }
+      return { r: rgbSource.r, g: rgbSource.g, b: rgbSource.b, a };
+    },
+    [fill],
+  );
 
   // Native color picker: `input` fires continuously while picking (route
   // to transient preview), `change` fires once when the picker closes
@@ -1221,13 +1252,26 @@ function FillSection({
     const onPickerChange = () => {
       if (disabled) return;
       const nextColor =
+        pendingColorRef.current ??
         previewedColorRef.current ??
         (() => {
           const picked = hexToRgba(el.value);
-          return picked ? { ...picked, a: fill ? fill.a : 255 } : null;
+          if (!picked) return null;
+          const alphaFromText = dirtyRef.current.has("alpha")
+            ? Number.parseFloat(alphaPct)
+            : Number.NaN;
+          return {
+            ...picked,
+            a: Number.isFinite(alphaFromText)
+              ? Math.round((Math.max(0, Math.min(100, alphaFromText)) / 100) * 255)
+              : fill
+                ? fill.a
+                : 255,
+          };
         })();
       if (!nextColor) return;
       previewedColorRef.current = null;
+      pendingColorRef.current = null;
       if (mixed || !fill || !sameRgba(nextColor, fill)) {
         onSolidChange(nextColor);
         onClearPreview?.();
@@ -1235,7 +1279,7 @@ function FillSection({
     };
     el.addEventListener("change", onPickerChange);
     return () => el.removeEventListener("change", onPickerChange);
-  }, [disabled, fill, mixed, onClearPreview, onSolidChange]);
+  }, [alphaPct, disabled, fill, mixed, onClearPreview, onSolidChange]);
 
   useEffect(() => {
     if (focusedRef.current !== "hex" && !dirtyRef.current.has("hex")) {
@@ -1246,11 +1290,20 @@ function FillSection({
     }
   }, [authoritativeAlpha, authoritativeHex]);
 
-  const commitHex = useCallback(() => {
-    if (disabled || !dirtyRef.current.has("hex")) return;
-    dirtyRef.current.delete("hex");
-    const trimmed = hex.trim();
-    if (!trimmed) {
+  // One unified commit for both fields: commits exactly the previewed
+  // pending RGBA as a single transaction (or clears the fill for an
+  // emptied hex field). Blur/Enter on either field and the shell's
+  // commitInspectorRef all funnel here, so preview-to-commit is atomic
+  // and a completed edit is one history entry. If the engine already
+  // resolved this preview (selection-driven resolve), the pending
+  // color now equals the committed fill and this is a no-op.
+  const commitFill = useCallback(() => {
+    if (disabled || dirtyRef.current.size === 0) return;
+    const hexDirty = dirtyRef.current.has("hex");
+    dirtyRef.current.clear();
+    if (hexDirty && !hex.trim()) {
+      pendingColorRef.current = null;
+      previewedColorRef.current = null;
       if (allowNone && canClear && onClear) {
         onClear();
       } else {
@@ -1258,53 +1311,74 @@ function FillSection({
       }
       return;
     }
-    const parsed = hexToRgba(trimmed);
-    if (!parsed) {
-      setHex(authoritativeHex);
-      return;
-    }
-    // Preserve current alpha if user entered 3- or 6-digit hex when current fill has custom alpha
-    const cleanLen = trimmed.replace(/^#/, "").length;
-    const withAlpha = cleanLen !== 8 && fill && fill.a < 255 ? { ...parsed, a: fill.a } : parsed;
-    if (mixed || !fill || !sameRgba(withAlpha, fill)) {
-      setHex(rgbaToHex(withAlpha));
-      setAlphaPct(alphaToPercentString(withAlpha.a));
-      onSolidChange(withAlpha);
+    const pending = pendingColorRef.current ?? pendingFromTexts(hex, alphaPct);
+    pendingColorRef.current = null;
+    previewedColorRef.current = null;
+    if (mixed || !fill || !sameRgba(pending, fill)) {
+      setHex(rgbaToHex(pending));
+      setAlphaPct(alphaToPercentString(pending.a));
+      onSolidChange(pending);
     } else {
       setHex(authoritativeHex);
+      setAlphaPct(authoritativeAlpha);
     }
-  }, [allowNone, authoritativeHex, canClear, disabled, fill, hex, mixed, onClear, onSolidChange]);
+  }, [
+    alphaPct,
+    allowNone,
+    authoritativeAlpha,
+    authoritativeHex,
+    canClear,
+    disabled,
+    fill,
+    hex,
+    mixed,
+    onClear,
+    onSolidChange,
+    pendingFromTexts,
+  ]);
 
-  const commitAlpha = useCallback(() => {
-    if (disabled || !dirtyRef.current.has("alpha")) return;
-    dirtyRef.current.delete("alpha");
-    const parsed = Number.parseFloat(alphaPct);
-    if (!Number.isFinite(parsed)) {
-      setAlphaPct(authoritativeAlpha);
-      return;
-    }
-    const clampedPct = Math.max(0, Math.min(100, parsed));
-    const nextAlpha = Math.round((clampedPct / 100) * 255);
-    const base = fill ?? DEFAULT_FALLBACK_SOLID;
-    const nextColor = { ...base, a: nextAlpha };
-    if (mixed || !fill || !sameRgba(nextColor, fill)) {
-      setAlphaPct(alphaToPercentString(nextAlpha));
-      setHex(rgbaToHex(nextColor));
-      onSolidChange(nextColor);
-    } else {
-      setAlphaPct(authoritativeAlpha);
-    }
-  }, [alphaPct, authoritativeAlpha, disabled, fill, mixed, onSolidChange]);
+  // Escape cancels one field's edit; the other field's pending edit (if
+  // any) stays previewed from the committed fill for the cancelled
+  // channel.
+  const cancelField = useCallback(
+    (field: "hex" | "alpha") => {
+      dirtyRef.current.delete(field);
+      if (field === "hex") {
+        setHex(authoritativeHex);
+      } else {
+        setAlphaPct(authoritativeAlpha);
+      }
+      if (dirtyRef.current.size > 0) {
+        const pending = pendingFromTexts(
+          field === "hex" ? authoritativeHex : hex,
+          field === "alpha" ? authoritativeAlpha : alphaPct,
+        );
+        pendingColorRef.current = pending;
+        onPreviewSolid?.(pending);
+      } else {
+        pendingColorRef.current = null;
+        onClearPreview?.();
+      }
+    },
+    [
+      alphaPct,
+      authoritativeAlpha,
+      authoritativeHex,
+      hex,
+      onClearPreview,
+      onPreviewSolid,
+      pendingFromTexts,
+    ],
+  );
 
   useEffect(() => {
     commitRef.current = () => {
-      commitHex();
-      commitAlpha();
+      commitFill();
     };
     return () => {
       commitRef.current = null;
     };
-  }, [commitAlpha, commitHex, commitRef]);
+  }, [commitFill, commitRef]);
 
   const isNone = !mixed && fill === null;
 
@@ -1360,9 +1434,20 @@ function FillSection({
             onInput={(e) => {
               const picked = hexToRgba(e.currentTarget.value);
               if (!picked) return;
-              const nextColor = { ...picked, a: fill ? fill.a : 255 };
+              const alphaFromText = dirtyRef.current.has("alpha")
+                ? Number.parseFloat(alphaPct)
+                : Number.NaN;
+              const nextColor = {
+                ...picked,
+                a: Number.isFinite(alphaFromText)
+                  ? Math.round((Math.max(0, Math.min(100, alphaFromText)) / 100) * 255)
+                  : fill
+                    ? fill.a
+                    : 255,
+              };
               dirtyRef.current.delete("hex");
               previewedColorRef.current = nextColor;
+              pendingColorRef.current = nextColor;
               setHex(rgbaToHex(nextColor));
               setAlphaPct(alphaToPercentString(nextColor.a));
               if (onPreviewSolid) {
@@ -1400,6 +1485,7 @@ function FillSection({
             if (disabled) return;
             const trimmed = nextHex.trim();
             if (!trimmed) {
+              pendingColorRef.current = null;
               if (allowNone && canClear && onPreviewClear) {
                 onPreviewClear();
               } else {
@@ -1407,31 +1493,28 @@ function FillSection({
               }
               return;
             }
-            const parsed = hexToRgba(trimmed);
-            if (!parsed) {
+            if (!hexToRgba(trimmed)) {
+              pendingColorRef.current = null;
               onClearPreview?.();
               return;
             }
-            const cleanLen = trimmed.replace(/^#/, "").length;
-            const withAlpha =
-              cleanLen !== 8 && fill && fill.a < 255 ? { ...parsed, a: fill.a } : parsed;
-            if (mixed || !fill || !sameRgba(withAlpha, fill)) {
-              onPreviewSolid?.(withAlpha);
+            const pending = pendingFromTexts(nextHex, alphaPct);
+            pendingColorRef.current = pending;
+            if (mixed || !fill || !sameRgba(pending, fill)) {
+              onPreviewSolid?.(pending);
             } else {
               onClearPreview?.();
             }
           }}
           onBlur={() => {
             focusedRef.current = null;
-            commitHex();
+            commitFill();
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
-              commitHex();
+              commitFill();
             } else if (e.key === "Escape") {
-              dirtyRef.current.delete("hex");
-              setHex(authoritativeHex);
-              onClearPreview?.();
+              cancelField("hex");
               (e.target as HTMLInputElement).blur();
             }
           }}
@@ -1456,32 +1539,28 @@ function FillSection({
               const nextPct = e.target.value;
               setAlphaPct(nextPct);
               if (disabled) return;
-              const parsed = Number.parseFloat(nextPct);
-              if (!Number.isFinite(parsed)) {
+              if (!Number.isFinite(Number.parseFloat(nextPct))) {
+                pendingColorRef.current = null;
                 onClearPreview?.();
                 return;
               }
-              const clampedPct = Math.max(0, Math.min(100, parsed));
-              const nextAlpha = Math.round((clampedPct / 100) * 255);
-              const base = fill ?? DEFAULT_FALLBACK_SOLID;
-              const nextColor = { ...base, a: nextAlpha };
-              if (mixed || !fill || !sameRgba(nextColor, fill)) {
-                onPreviewSolid?.(nextColor);
+              const pending = pendingFromTexts(hex, nextPct);
+              pendingColorRef.current = pending;
+              if (mixed || !fill || !sameRgba(pending, fill)) {
+                onPreviewSolid?.(pending);
               } else {
                 onClearPreview?.();
               }
             }}
             onBlur={() => {
               focusedRef.current = null;
-              commitAlpha();
+              commitFill();
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                commitAlpha();
+                commitFill();
               } else if (e.key === "Escape") {
-                dirtyRef.current.delete("alpha");
-                setAlphaPct(authoritativeAlpha);
-                onClearPreview?.();
+                cancelField("alpha");
                 (e.target as HTMLInputElement).blur();
               }
             }}
@@ -1505,6 +1584,8 @@ function FillSection({
               if (!parsed) return;
               dirtyRef.current.delete("hex");
               dirtyRef.current.delete("alpha");
+              pendingColorRef.current = null;
+              previewedColorRef.current = null;
               setHex(swatch);
               setAlphaPct("100");
               onSolidChange(parsed);

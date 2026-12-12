@@ -654,7 +654,7 @@ impl VektaWasmEngine {
     pub fn switch_page(&mut self, page_id_str: &str) -> Result<(), JsValue> {
         let page_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;
-        self.inspector_preview = None;
+        self.resolve_inspector_preview();
         self.session
             .switch_page(page_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -799,6 +799,10 @@ impl VektaWasmEngine {
             .map_err(|e| JsValue::from_str(&e.to_string()));
         }
 
+        // Gesture renders ignore the Inspector preview; resolve any
+        // pending edit first so no presented frame shows stale fill.
+        // (Pan above retains the preview, which panning renders apply.)
+        self.resolve_inspector_preview();
         let doc_pt = self.viewport.screen_css_to_doc(css_x, css_y);
         let mut selection_changed = false;
         let cursor;
@@ -1943,6 +1947,32 @@ impl VektaWasmEngine {
         Ok(true)
     }
 
+    /// Resolves a pending Inspector preview by committing it as exactly
+    /// one transaction (alpha.7 flicker fix). Selection-driven renders
+    /// must never discard the preview and present the stale committed
+    /// document for a frame before the frontend's blur-commit lands, so
+    /// selection/page-switch/pointer entry points call this BEFORE
+    /// changing selection or starting a gesture. Preview commands were
+    /// validated when set; on the unexpected apply failure the preview
+    /// is dropped rather than breaking the selection change itself.
+    /// Returns whether a transaction was committed.
+    fn resolve_inspector_preview(&mut self) -> bool {
+        let Some(commands) = self.inspector_preview.take() else {
+            return false;
+        };
+        if commands.is_empty() {
+            return false;
+        }
+        let tx = Transaction::new(self.session.revision(), "Inspector Edit", commands);
+        match self.session.apply_transaction(tx) {
+            Ok(res) => {
+                self.finalize_committed_mutation(res);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Clears any active transient Inspector preview and re-renders the committed document.
     pub fn clear_inspector_preview(&mut self) -> Result<bool, JsValue> {
         if self.inspector_preview.take().is_some() {
@@ -2455,7 +2485,7 @@ impl VektaWasmEngine {
     pub fn toggle_select_node(&mut self, node_id: &str, shift: bool) -> Result<(), JsValue> {
         let id: NodeId = serde_json::from_str(&format!("\"{node_id}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid node_id: {e}")))?;
-        self.inspector_preview = None;
+        self.resolve_inspector_preview();
         if shift {
             let mut sel = self.session.selection().to_vec();
             if let Some(pos) = sel.iter().position(|&existing| existing == id) {
@@ -2482,7 +2512,7 @@ impl VektaWasmEngine {
     }
 
     pub fn select_node(&mut self, node_id: Option<String>) -> Result<(), JsValue> {
-        self.inspector_preview = None;
+        self.resolve_inspector_preview();
         match node_id {
             Some(s) => {
                 let id: NodeId = serde_json::from_str(&format!("\"{s}\""))

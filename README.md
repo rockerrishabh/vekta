@@ -11,7 +11,7 @@ Vekta is a desktop workspace for creating vector artwork and interface layouts. 
 Visit [GitHub Releases](https://github.com/rockerrishabh/vekta/releases) for available builds. Alpha releases are marked as prereleases there. For each Windows installer, review the release notes for its SHA-256 checksum, signing status, and qualification notes before installing.
 
 There is also an **experimental web playground** at
-<https://rockerrishabh.github.io/vekta/> — the same editor running
+<https://vekta.rockerrishabh.me/> — the same editor running
 in the browser (import a `.vekta` file, edit, download to save).
 Browser autosave (OPFS/IndexedDB) is experimental and is **not** the
 qualified native recovery journal; downloads are the durable save
