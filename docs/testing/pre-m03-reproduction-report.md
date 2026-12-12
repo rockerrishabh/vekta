@@ -1109,6 +1109,52 @@ manifest level. M03 entry gates: **met** (see
 created; branches not auto-deleted; M03 feature work awaits
 explicit maintainer authorization.
 
+## Renderer lifecycle addendum (PR #46 merged, 2026-12-12)
+
+PR #46 merged via merge commit `8dcb4c37` (tree identical to
+qualified head `2899fca`); main CI on the merge commit **PASS**.
+Window: deterministic GPU teardown implemented across
+GPU↔CPU switching, reattachment, unmount, cancelled async init,
+partial-init error paths, failed attach, and engine disposal —
+`GpuRenderer::teardown()` (pipeline drop + `device.destroy()`,
+idempotent) called from intent-fenced `GpuSurfaceState::teardown`
+(intent flag set before destroy; fault injection deliberately
+does not set it, so it still exercises unexpected-loss recovery;
+stale callbacks fenced by backend identity). Loss detection is
+event-driven (`vekta:gpu-device-lost` dispatched from the lost
+callback on a browser task; frontend listener only reads state
+and schedules bounded recovery — no synchronous engine mutation
+during dispatch); the 500 ms poll is removed with render-path
+detection retained and deduplicated by the bounded-attempt guard.
+Device-lifecycle counters (created/attached/destroyed, always-on
+atomics in the WASM engine) are passive production counters;
+the `__vektaEngine` window hook used to read them in tests is
+test-only (built only with `VITE_ENABLE_TEST_HOOKS=1`, verified
+absent from production dist/binary) and is not a
+fault-injection surface. Memory protocol v2 (`tests/native/
+renderer_memory_qualification.py`): fresh CPU-only startup in a
+separate process created 0 devices; 100 transitions + 10
+cancelled inits end created=62/attached=62/destroyed=61/live=1
+with live matching backend at every settled sample; GPU local
+157MB fresh → 211MB after cycles (Chromium allocator/driver
+retention, bounded in settled samples — not characterized as
+proven cache behavior beyond the measurements); idle CPU 0.31%
+of one core after settling; WASM linear memory unavailable (not
+exposed by the engine). Native harness 26/26 on production
+binary `70425175…`; hosted Verify/MSRV/Fuzz/GPU(both loss tests,
+SwiftShader) PASS. **Retained follow-ups (narrow):** (1) deterministic
+cancellation test narrowly between device acquisition and attach
+(protocol covers rapid-toggle cancellation; the exact
+post-acquisition/pre-attach window has no dedicated deterministic
+test); (2) make lifecycle-counter availability mandatory in the
+dedicated GPU job (today the browser spec falls back to
+button-only assertions if the hook is absent; GPU workflow sets
+it); (3) counter/hook/FI separation documented here; (4) WASM
+linear-memory measurement unavailable. No claim is made that all
+GPU memory retention is eliminated or that Chromium allocator
+behavior is conclusively established. wgpu stays 30.0.2 /
+vello_gpu 0.5.0.
+
 ## Phase −1 dependency consolidation (2026-12-11)
 
 Dependabot PRs #34–#42 resolved in controlled sequence against
