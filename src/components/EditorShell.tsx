@@ -78,6 +78,12 @@ import {
   saveThemePreference,
   type ThemePreference,
 } from "@/lib/theme";
+import {
+  clearBrowserAutosave,
+  loadBrowserAutosave,
+  saveBrowserAutosave,
+} from "@/lib/browserStorage";
+import { platformStorageLabel } from "@/lib/platform";
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
 type PendingIntent = { kind: "new" } | { kind: "open" } | { kind: "close" };
@@ -239,6 +245,10 @@ export function EditorShell() {
   const [draftTitle, setDraftTitle] = useState("");
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [browserNotice, setBrowserNotice] = useState<string | null>(null);
+  const browserFileInputRef = useRef<HTMLInputElement | null>(null);
+  const browserFileResolverRef = useRef<((file: File | null) => void) | null>(null);
+  const browserAutosaveTimerRef = useRef<number | null>(null);
   const [themePreference, setThemePreference] = useState<ThemePreference>(loadThemePreference);
 
   useEffect(() => {
@@ -675,6 +685,29 @@ export function EditorShell() {
           setPendingRecovery(pending);
         } else {
           await activateNativeRecoverySession(eng, null, null);
+          if (!isTauriRuntime() && !disposed) {
+            // Experimental browser autosave restore (OPFS/IndexedDB).
+            // Whole-archive snapshot only — not journal recovery.
+            try {
+              const saved = await loadBrowserAutosave();
+              if (saved && !disposed) {
+                const payload = JSON.parse(eng.load_archive_bytes(saved)) as {
+                  document_json: string;
+                  created_at_unix_ms: number;
+                };
+                eng.load_document_json(payload.document_json, false);
+                createdAtUnixMsRef.current = payload.created_at_unix_ms;
+                setCreatedAtUnixMs(payload.created_at_unix_ms);
+                setBrowserNotice("Recovered browser autosave (experimental)");
+                syncViewFromEngine(eng);
+              }
+            } catch {
+              // Corrupt/unreadable browser autosave: clear it so it is
+              // not retried every boot, and fall through to the fresh
+              // document; downloads remain the durable save.
+              void clearBrowserAutosave();
+            }
+          }
           setNativeSessionReady(true);
         }
       } catch (err) {
@@ -719,7 +752,12 @@ export function EditorShell() {
         const generationAtStart = sessionGenerationRef.current;
 
         if (isAutosave) {
-          if (!autosaveEnabledRef.current || !currentFilePathRef.current || !currentView.dirty) {
+          if (
+            !isTauriRuntime() ||
+            !autosaveEnabledRef.current ||
+            !currentFilePathRef.current ||
+            !currentView.dirty
+          ) {
             return false;
           }
           const elapsed = Date.now() - lastCommittedAtMsRef.current;
@@ -733,6 +771,40 @@ export function EditorShell() {
           sessionGenerationRef.current === generationAtStart &&
           (JSON.parse(eng.view_state_json()) as EditorViewState).document_id ===
             currentView.document_id;
+
+        if (!isTauriRuntime()) {
+          // Browser save = download the serialized archive. The native
+          // fingerprint/conflict machinery does not apply; subsequent
+          // saves download again (Save As semantics every time).
+          if (isAutosave || !isSameDocument()) return false;
+          try {
+            const bytes = eng.export_archive_bytes(createdAtUnixMsRef.current);
+            const blob = new Blob([bytes as unknown as BlobPart], {
+              type: "application/octet-stream",
+            });
+            const fileName = `${(currentView.title || "Untitled").replace(/[\\/:*?"<>|]/g, "_")}.vekta`;
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement("a");
+            anchor.href = url;
+            anchor.download = fileName;
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            eng.mark_saved(BigInt(currentView.revision), null);
+            eng.ack_journal_revision(currentView.document_id, BigInt(currentView.revision));
+            txSinceCheckpointRef.current = 0;
+            setRecoveryError(null);
+            setStatusError(null);
+            currentFilePathRef.current = fileName;
+            setCurrentFilePath(fileName);
+            setBrowserNotice(`Saved ${fileName} (download)`);
+            return true;
+          } catch (err) {
+            setStatusError(err instanceof Error ? err.message : String(err));
+            return false;
+          }
+        }
 
         let targetPath =
           retryOptions?.targetPath ?? (forceSaveAs ? null : currentFilePathRef.current);
@@ -878,6 +950,27 @@ export function EditorShell() {
     view?.revision,
   ]);
 
+  // Browser autosave (experimental): debounced whole-archive write to
+  // OPFS/IndexedDB. Only when the user enabled autosave in the browser;
+  // native file autosave remains the Tauri path.
+  const scheduleBrowserAutosave = useCallback(() => {
+    if (isTauriRuntime() || !autosaveEnabledRef.current) return;
+    if (browserAutosaveTimerRef.current !== null) {
+      window.clearTimeout(browserAutosaveTimerRef.current);
+    }
+    browserAutosaveTimerRef.current = window.setTimeout(() => {
+      browserAutosaveTimerRef.current = null;
+      const eng = engineRef.current;
+      if (!eng) return;
+      try {
+        const bytes = eng.export_archive_bytes(createdAtUnixMsRef.current);
+        void saveBrowserAutosave(bytes);
+      } catch {
+        // Storage unavailable/full: downloads remain the durable save.
+      }
+    }, 1500);
+  }, []);
+
   const handleTransactionCommitted = useCallback(
     (operationError?: string) => {
       const eng = engineRef.current;
@@ -912,6 +1005,7 @@ export function EditorShell() {
         }
       }
       scheduleAutosaveIfEligible();
+      scheduleBrowserAutosave();
       void flushRecoveryQueue();
       const renderError =
         [...outcomes].reverse().find((o) => o.render_error)?.render_error ?? operationError;
@@ -925,7 +1019,7 @@ export function EditorShell() {
       );
       return true;
     },
-    [flushRecoveryQueue, refreshViewState, scheduleAutosaveIfEligible],
+    [flushRecoveryQueue, refreshViewState, scheduleAutosaveIfEligible, scheduleBrowserAutosave],
   );
 
   const runCommands = useCallback(
@@ -1056,6 +1150,9 @@ export function EditorShell() {
     try {
       if (isTauriRuntime()) {
         await recoveryRetireDocumentNative(prevDocId, sessionGenerationRef.current);
+      } else {
+        void clearBrowserAutosave();
+        setBrowserNotice(null);
       }
       setNativeSessionReady(false);
       eng.new_untitled();
@@ -1080,9 +1177,64 @@ export function EditorShell() {
     }
   }, [activateNativeRecoverySession, cancelPendingAutosave, syncViewFromEngine]);
 
+  const pickBrowserFile = useCallback((): Promise<File | null> => {
+    return new Promise((resolve) => {
+      // A previous pending pick (dialog cancelled without a change
+      // event) resolves as cancelled so no caller hangs or races.
+      browserFileResolverRef.current?.(null);
+      browserFileResolverRef.current = resolve;
+      browserFileInputRef.current?.click();
+    });
+  }, []);
+
   const executeOpenSession = useCallback(async () => {
     const eng = engineRef.current;
     if (!eng) return;
+
+    if (!isTauriRuntime()) {
+      const file = await pickBrowserFile();
+      if (!file) return;
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const payload = JSON.parse(eng.load_archive_bytes(bytes)) as {
+          document_json: string;
+          created_at_unix_ms: number;
+          file_fingerprint: string;
+        };
+        cancelPendingAutosave();
+        setNativeSessionReady(false);
+        eng.load_document_json(payload.document_json, true);
+        ackedUndoDepthRef.current = 0;
+        ackedRedoDepthRef.current = 0;
+        const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
+        txSinceCheckpointRef.current = 0;
+        lastRevisionTrackedRef.current = loadedView.revision;
+        createdAtUnixMsRef.current = payload.created_at_unix_ms;
+        currentFilePathRef.current = file.name;
+        currentFileFingerprintRef.current = payload.file_fingerprint;
+        setCurrentFilePath(file.name);
+        setCurrentFileFingerprint(payload.file_fingerprint);
+        setRecoveredFilePath(null);
+        degradedOriginalRef.current = null;
+        setCreatedAtUnixMs(payload.created_at_unix_ms);
+        setStatusError(null);
+        setPendingFileConflict(null);
+        setConfirmConflictReload(false);
+        setNativeSessionReady(true);
+        syncViewFromEngine(eng);
+        // Make the imported document the browser autosave immediately,
+        // so a reload restores it rather than the previous document.
+        try {
+          void saveBrowserAutosave(eng.export_archive_bytes(payload.created_at_unix_ms));
+        } catch {
+          // Downloads/import source file remain durable.
+        }
+        setBrowserNotice(`Opened ${file.name} (browser import)`);
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
 
     const chosenPath = await pickOpenVektaPath();
     if (!chosenPath) {
@@ -1129,7 +1281,7 @@ export function EditorShell() {
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));
     }
-  }, [activateNativeRecoverySession, cancelPendingAutosave, syncViewFromEngine]);
+  }, [activateNativeRecoverySession, cancelPendingAutosave, pickBrowserFile, syncViewFromEngine]);
 
   const executeCloseApp = useCallback(async () => {
     try {
@@ -2243,9 +2395,11 @@ export function EditorShell() {
                         <dt className="text-muted-foreground">Recovery</dt>
                         <dd>
                           {recoveryError ??
-                            (recoveryPendingCount > 0
-                              ? `Pending (${recoveryPendingCount})`
-                              : "Synced")}
+                            (isTauriRuntime()
+                              ? recoveryPendingCount > 0
+                                ? `Pending (${recoveryPendingCount})`
+                                : "Synced"
+                              : platformStorageLabel())}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-3">
@@ -2310,7 +2464,18 @@ export function EditorShell() {
                 Recovery pending ({recoveryPendingCount})
               </span>
             ) : (
-              <span className="text-[11px] text-muted-foreground">Recovery synced</span>
+              <span className="text-[11px] text-muted-foreground">
+                {isTauriRuntime() ? "Recovery synced" : platformStorageLabel()}
+              </span>
+            )}
+
+            {browserNotice && (
+              <span
+                className="rounded border border-border bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground"
+                title={browserNotice}
+              >
+                {browserNotice}
+              </span>
             )}
 
             <Tooltip>
@@ -2816,6 +2981,23 @@ export function EditorShell() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Browser file import (Phase 3W): native builds use dialogs. */}
+      <input
+        ref={browserFileInputRef}
+        type="file"
+        accept=".vekta"
+        aria-hidden="true"
+        tabIndex={-1}
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0] ?? null;
+          e.target.value = "";
+          const resolve = browserFileResolverRef.current;
+          browserFileResolverRef.current = null;
+          resolve?.(file);
+        }}
+      />
 
       {/* Original-evidence retirement prompt (after first save of a degraded recovery) */}
       <Dialog open={showRetireOriginalPrompt}>

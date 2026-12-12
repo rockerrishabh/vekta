@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(target_arch = "wasm32")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_arch = "wasm32")]
@@ -390,6 +390,9 @@ pub struct VektaWasmEngine {
     pending_mutation_outcomes: VecDeque<MutationOutcome>,
     internal_clipboard: Option<VektaClipboardPayload>,
     last_paste_signature: Option<(String, NodeId, usize)>,
+    /// Embedded archive assets (digest -> (mime, bytes)) retained from
+    /// the last `load_archive_bytes` for faithful re-export.
+    archive_assets: BTreeMap<String, (String, Vec<u8>)>,
 }
 
 impl Default for VektaWasmEngine {
@@ -436,6 +439,7 @@ impl VektaWasmEngine {
             pending_mutation_outcomes: VecDeque::new(),
             internal_clipboard: None,
             last_paste_signature: None,
+            archive_assets: BTreeMap::new(),
         }
     }
 
@@ -2590,6 +2594,61 @@ impl VektaWasmEngine {
                 .to_recovery_snapshot(file_path, created_at_unix_ms),
         )
         .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Parses a complete `.vekta` archive from raw bytes (browser
+    /// import), retaining embedded assets for faithful re-export.
+    /// Returns the open payload JSON shape used by the native flow:
+    /// `{document_json, created_at_unix_ms, path, file_fingerprint}`.
+    pub fn load_archive_bytes(&mut self, bytes: js_sys::Uint8Array) -> Result<String, JsValue> {
+        let raw = bytes.to_vec();
+        let pkg = vekta_core::read_vekta_archive(std::io::Cursor::new(raw.clone()))
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.archive_assets = pkg
+            .assets
+            .iter()
+            .map(|(digest, data)| {
+                let mime = pkg
+                    .manifest
+                    .assets
+                    .get(digest)
+                    .map(|entry| entry.mime_type.clone())
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                (digest.clone(), (mime, data.clone()))
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "document_json": serde_json::to_string(&pkg.document)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?,
+            "created_at_unix_ms": pkg.manifest.created_at_unix_ms,
+            "path": "",
+            "file_fingerprint": vekta_core::sha256_hex(&raw),
+        });
+        serde_json::to_string(&payload).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Serializes the current document as a complete `.vekta` archive
+    /// (browser download export), including any retained assets.
+    pub fn export_archive_bytes(
+        &mut self,
+        created_at_ms: Option<f64>,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let now = js_sys::Date::now() as u64;
+        let created = created_at_ms
+            .filter(|v| *v >= 0.0)
+            .map(|v| v as u64)
+            .unwrap_or(now);
+        let pkg = vekta_core::VektaPackage::from_document(
+            self.session.document().clone(),
+            env!("CARGO_PKG_VERSION"),
+            created,
+            now,
+            self.archive_assets.clone(),
+        );
+        let mut buf = std::io::Cursor::new(Vec::new());
+        vekta_core::write_vekta_archive(&mut buf, &pkg)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(js_sys::Uint8Array::from(&buf.into_inner()[..]))
     }
 
     pub fn mark_saved(&mut self, saved_revision: u64, title: Option<String>) {

@@ -136,11 +136,11 @@ jobs:
       - name: Fault-injection feature tests (host)
         shell: pwsh
         run: |
-          $out = cargo test -p vekta-wasm --features fault-injection --locked -- --list 2>&1
+          $out = cargo test -p vekta-wasm --features fault-injection --test fault_injection --locked -- --list 2>&1
           if ($out -notcontains "force_device_loss_without_gpu_backend_is_a_noop: test") {
             throw "fault-injection test not discovered with --features fault-injection"
           }
-          cargo test -p vekta-wasm --features fault-injection --locked
+          cargo test -p vekta-wasm --features fault-injection --test fault_injection --locked
 
       - name: Build WASM engine
         run: pnpm run wasm:build
