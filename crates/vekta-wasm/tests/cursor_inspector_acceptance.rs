@@ -14,14 +14,24 @@ fn cursor_color_syncs_with_surface_handles_and_space_pan_without_moving() {
     engine.resize(1280.0, 800.0, 1.0).unwrap();
     engine.zoom_100().unwrap();
 
+    // Legacy bounded page fixture: the pasteboard-vs-board tone
+    // assertions below describe legacy presentation (new defaults
+    // are infinite pages with no pasteboard region).
+    let page_id: NodeId = serde_json::from_str(&format!(
+        "\"{}\"",
+        engine
+            .create_page(None, Some("legacy_bounded".to_string()))
+            .unwrap()
+    ))
+    .unwrap();
     let view0: serde_json::Value =
         serde_json::from_str(&engine.view_state_json().unwrap()).unwrap();
-    let page_id: NodeId = serde_json::from_value(view0["active_page_id"].clone()).unwrap();
+    let base_revision = view0["revision"].as_u64().unwrap();
     let dark_rect = NodeId::new();
     let locked_rect = NodeId::new();
 
     let tx = Transaction::new(
-        0,
+        base_revision,
         "Create Dark And Locked Rectangles",
         vec![
             EditorCommand::CreateRectangle {
@@ -220,8 +230,9 @@ fn inspector_live_preview_updates_rendered_pixels_without_touching_history_or_jo
     let (sample_x, sample_y) = doc_to_css(&cam, 240.0, 140.0);
     let px_idx = ((sample_y.round() as usize) * 800 + (sample_x.round() as usize)) * 4;
     let base_pixel = &baseline_rgba[px_idx..px_idx + 4];
-    // (240, 140) is initially white page background outside the (100..180) rect.
-    assert_eq!(base_pixel, &[255, 255, 255, 255]);
+    // (240, 140) is initially the infinite canvas background (232 gray)
+    // outside the (100..180) rect on the default infinite page.
+    assert_eq!(base_pixel, &[232, 232, 232, 255]);
 
     // Live-preview expanding width from 80 -> 200 so (240, 140) becomes covered by red rect.
     assert!(
