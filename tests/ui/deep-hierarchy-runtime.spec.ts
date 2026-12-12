@@ -11,7 +11,9 @@ import { expect, getCanvasBox, getLayerOrder, getRevisionNumber, test } from "./
 // panel's onEnterScope path) before drawing the next.
 test.describe("WASM runtime hierarchy spot check", () => {
   test("nested frames stop atomically at the depth limit", async ({ editorPage: page }) => {
-    test.setTimeout(300_000);
+    // 256 nested creations via trusted input; observed 2.7m idle but
+    // >5m under machine load, so the budget is 10m (still bounded).
+    test.setTimeout(600_000);
     const box = await getCanvasBox(page);
     const x0 = box.x + box.width * 0.3;
     const y0 = box.y + box.height * 0.3;

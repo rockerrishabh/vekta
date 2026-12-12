@@ -4,6 +4,7 @@ import {
   Clock,
   Cpu,
   Gpu,
+  Info,
   Monitor,
   Moon,
   Redo2,
@@ -111,6 +112,7 @@ type EditorAction =
   | "zoom-selection"
   | "fit-page"
   | "toggle-guides"
+  | "toggle-ui"
   | "tool-select"
   | "tool-hand"
   | "tool-rectangle"
@@ -229,6 +231,12 @@ export function EditorShell() {
   const [view, setView] = useState<EditorViewState | null>(null);
   const [nativeSessionReady, setNativeSessionReady] = useState(() => !isTauriRuntime());
   const [tool, setTool] = useState<CanvasTool>("select");
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const [uiHidden, setUiHidden] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [themePreference, setThemePreference] = useState<ThemePreference>(loadThemePreference);
 
   useEffect(() => {
@@ -941,6 +949,27 @@ export function EditorShell() {
     [handleTransactionCommitted],
   );
 
+  const commitDocumentTitle = useCallback(() => {
+    setEditingTitle(false);
+    const trimmed = draftTitle.trim();
+    if (!trimmed || !view || trimmed === view.title) return;
+    runCommands("Rename Document", [{ type: "set_document_title", title: trimmed }]);
+  }, [draftTitle, runCommands, view]);
+
+  const handleDuplicatePage = useCallback(
+    (pageId: string) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      try {
+        eng.duplicate_page(pageId);
+        handleTransactionCommitted();
+      } catch (err) {
+        handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [handleTransactionCommitted],
+  );
+
   const handleUndo = useCallback(() => {
     const eng = engineRef.current;
     if (!eng) return;
@@ -1359,6 +1388,9 @@ export function EditorShell() {
         case "toggle-guides":
           handleToggleGuides();
           break;
+        case "toggle-ui":
+          setUiHidden((prev) => !prev);
+          break;
         case "tool-select":
           handleSelectTool("select");
           break;
@@ -1530,6 +1562,11 @@ export function EditorShell() {
       if (mod && ((e.key.toLowerCase() === "z" && e.shiftKey) || e.key.toLowerCase() === "y")) {
         e.preventDefault();
         runEditorAction("redo");
+        return;
+      }
+      if (mod && e.key === "\\") {
+        e.preventDefault();
+        setUiHidden((prev) => !prev);
         return;
       }
 
@@ -1895,6 +1932,11 @@ export function EditorShell() {
         },
         { label: "Fit Page", action: "fit-page", shortcut: "Ctrl+0" },
         {
+          label: uiHidden ? "Show UI" : "Hide UI",
+          action: "toggle-ui",
+          shortcut: "Ctrl+\\",
+        },
+        {
           label: view.guides_visible ? "Hide Guides" : "Show Guides",
           action: "toggle-guides",
           shortcut: "Ctrl+;",
@@ -1929,9 +1971,13 @@ export function EditorShell() {
 
   return (
     <TooltipProvider delayDuration={300}>
-      <div className="flex h-screen w-screen flex-col bg-background text-foreground">
+      <div
+        className={`flex h-screen w-screen flex-col bg-background text-foreground ${uiHidden ? "vekta-ui-hidden" : ""}`}
+      >
         {/* Top Studio Toolbar */}
-        <header className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-3">
+        <header
+          className={`flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-3 ${uiHidden ? "hidden" : ""}`}
+        >
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-2 pr-2">
               <VektaMark className="h-6 w-6 shrink-0" />
@@ -1990,10 +2036,38 @@ export function EditorShell() {
 
           {/* Center Document Title & Dirty Marker */}
           <div className="flex items-center gap-2 text-xs">
-            <span className="font-medium text-foreground">{view.title}</span>
+            {editingTitle ? (
+              <input
+                autoFocus
+                value={draftTitle}
+                onChange={(e) => setDraftTitle(e.target.value)}
+                onBlur={commitDocumentTitle}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setEditingTitle(false);
+                  }
+                }}
+                aria-label="Document title"
+                className="h-6 w-44 rounded border border-primary bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+            ) : (
+              <span
+                className="font-medium text-foreground cursor-text"
+                title="Double-click to rename document"
+                onDoubleClick={() => {
+                  setDraftTitle(view.title);
+                  setEditingTitle(true);
+                }}
+              >
+                {view.title}
+              </span>
+            )}
             {view.dirty && (
               <span
-                className="inline-block h-2 w-2 rounded-full bg-amber-400"
+                className="inline-block h-2 w-2 rounded-full bg-warning"
                 title="Unsaved changes"
               />
             )}
@@ -2004,6 +2078,152 @@ export function EditorShell() {
 
           {/* Right Status: Theme + Autosave + Recovery Status + Renderer Backend */}
           <div className="flex items-center gap-2">
+            <div className="relative">
+              <Button
+                variant="outline"
+                size="sm"
+                aria-haspopup="menu"
+                aria-expanded={zoomMenuOpen}
+                aria-label={`Zoom ${zoomPercent} percent. Open zoom menu.`}
+                onClick={() => {
+                  setZoomMenuOpen((prev) => !prev);
+                  setDiagnosticsOpen(false);
+                }}
+              >
+                {zoomPercent}%
+              </Button>
+              {zoomMenuOpen && (
+                <>
+                  <button
+                    type="button"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    className="fixed inset-0 z-30 cursor-default"
+                    onClick={() => setZoomMenuOpen(false)}
+                  />
+                  <div
+                    role="menu"
+                    aria-label="Zoom"
+                    className="absolute right-0 top-full z-40 mt-1 min-w-44 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setZoomMenuOpen(false);
+                    }}
+                  >
+                    {(
+                      [
+                        { label: "Zoom In", action: "zoom-in", shortcut: "Ctrl++" },
+                        { label: "Zoom Out", action: "zoom-out", shortcut: "Ctrl+-" },
+                        { label: "Zoom to 100%", action: "zoom-100", shortcut: "Ctrl+1" },
+                        {
+                          label: "Zoom to Selection",
+                          action: "zoom-selection",
+                          shortcut: "Shift+2",
+                          disabled: !view.selection.length,
+                        },
+                        { label: "Fit Page", action: "fit-page", shortcut: "Ctrl+0" },
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.action}
+                        type="button"
+                        role="menuitem"
+                        disabled={"disabled" in item ? item.disabled : false}
+                        className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-accent disabled:pointer-events-none disabled:opacity-45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        onClick={() => {
+                          setZoomMenuOpen(false);
+                          runEditorAction(
+                            item.action as
+                              | "zoom-in"
+                              | "zoom-out"
+                              | "zoom-100"
+                              | "zoom-selection"
+                              | "fit-page",
+                          );
+                        }}
+                      >
+                        <span>{item.label}</span>
+                        <span className="text-muted-foreground">
+                          {"shortcut" in item ? item.shortcut : ""}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="relative">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    aria-label="Diagnostics"
+                    aria-haspopup="true"
+                    aria-expanded={diagnosticsOpen}
+                    onClick={() => {
+                      setDiagnosticsOpen((prev) => !prev);
+                      setZoomMenuOpen(false);
+                    }}
+                  >
+                    <Info />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Diagnostics</TooltipContent>
+              </Tooltip>
+              {diagnosticsOpen && (
+                <>
+                  <button
+                    type="button"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    className="fixed inset-0 z-30 cursor-default"
+                    onClick={() => setDiagnosticsOpen(false)}
+                  />
+                  <div
+                    aria-label="Diagnostics details"
+                    tabIndex={-1}
+                    ref={(el) => el?.focus()}
+                    className="absolute right-0 top-full z-40 mt-1 w-64 rounded-md border border-border bg-popover p-3 text-xs text-popover-foreground shadow-lg focus-visible:outline-none"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setDiagnosticsOpen(false);
+                    }}
+                  >
+                    <div className="mb-2 font-medium">Diagnostics</div>
+                    <dl className="space-y-1">
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-muted-foreground">Revision</dt>
+                        <dd>r{view.revision}</dd>
+                      </div>
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-muted-foreground">Renderer</dt>
+                        <dd>{activeBackend}</dd>
+                      </div>
+                      {fallbackReason && (
+                        <div className="flex justify-between gap-3">
+                          <dt className="text-muted-foreground">Fallback</dt>
+                          <dd className="text-right">{fallbackReason}</dd>
+                        </div>
+                      )}
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-muted-foreground">Recovery</dt>
+                        <dd>
+                          {recoveryError ??
+                            (recoveryPendingCount > 0
+                              ? `Pending (${recoveryPendingCount})`
+                              : "Synced")}
+                        </dd>
+                      </div>
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-muted-foreground">Saving</dt>
+                        <dd>{view.dirty ? "Unsaved changes" : "Saved"}</dd>
+                      </div>
+                    </dl>
+                  </div>
+                </>
+              )}
+            </div>
+
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -2050,7 +2270,7 @@ export function EditorShell() {
 
             {recoveryError || recoveryPendingCount > 0 ? (
               <span
-                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300"
+                className="rounded border border-warning/40 bg-warning/10 px-2 py-0.5 text-[11px] text-warning"
                 title={recoveryError ?? "Recovery journal write pending"}
               >
                 Recovery pending ({recoveryPendingCount})
@@ -2080,7 +2300,9 @@ export function EditorShell() {
         </header>
 
         {statusError && (
-          <div className="flex items-center justify-between border-b border-destructive/40 bg-destructive/15 px-3 py-1.5 text-xs text-red-200">
+          <div
+            className={`flex items-center justify-between border-b border-destructive/40 bg-destructive/15 px-3 py-1.5 text-xs text-destructive ${uiHidden ? "hidden" : ""}`}
+          >
             <span>{statusError}</span>
             <button
               type="button"
@@ -2135,6 +2357,7 @@ export function EditorShell() {
                   onRenamePage={(pageId, name) => {
                     runCommands("Rename Page", [{ type: "rename_node", node_id: pageId, name }]);
                   }}
+                  onDuplicatePage={handleDuplicatePage}
                   onDeletePage={(pageId) => {
                     try {
                       engine.delete_page(pageId);
@@ -2247,8 +2470,9 @@ export function EditorShell() {
               onToggleGuides={handleToggleGuides}
               onViewStateSync={refreshViewState}
               onTransactionCommitted={handleTransactionCommitted}
+              onZoomChange={setZoomPercent}
             />
-            <ToolDock tool={tool} onSelectTool={handleSelectTool} />
+            {!uiHidden && <ToolDock tool={tool} onSelectTool={handleSelectTool} />}
             {contextMenuPosition && (
               <div
                 role="menu"

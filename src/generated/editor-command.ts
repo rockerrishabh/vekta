@@ -128,6 +128,18 @@ export type EditorCommand =
       [k: string]: unknown;
     }
   | {
+      guide_replacements: [unknown, unknown][];
+      node_replacements: [unknown, unknown][];
+      source_page_id: NodeId;
+      type: "duplicate_page";
+      [k: string]: unknown;
+    }
+  | {
+      title: string;
+      type: "set_document_title";
+      [k: string]: unknown;
+    }
+  | {
       new_index: number;
       page_id: NodeId;
       type: "reorder_page";

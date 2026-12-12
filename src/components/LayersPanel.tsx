@@ -110,6 +110,54 @@ export function LayersPanel({
     });
   }, [layers, layersById]);
 
+  // Reveal: ancestors of the first selected layer are treated as
+  // expanded (derived during render) and scrolled into view without
+  // stealing focus. User toggles write through via revealOverrides,
+  // keyed to the selection they were made against.
+  const revealState = useMemo(() => {
+    const first = selection[0];
+    if (!first || !layersById.has(first)) {
+      return { first: "", ancestors: new Set<string>() };
+    }
+    const ancestors = new Set<string>();
+    let cur = layersById.get(first)?.parent_id;
+    const visited = new Set<string>([first]);
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      ancestors.add(cur);
+      cur = layersById.get(cur)?.parent_id;
+    }
+    return { first, ancestors };
+  }, [selection, layersById]);
+  const [revealOverrides, setRevealOverrides] = useState<{
+    forId: string;
+    ids: Set<string>;
+  }>({ forId: "", ids: new Set() });
+  const effectiveCollapsedIds = useMemo(() => {
+    const next = new Set(collapsedIds);
+    for (const id of revealState.ancestors) next.delete(id);
+    if (revealOverrides.forId === revealState.first) {
+      for (const id of revealOverrides.ids) next.add(id);
+    }
+    return next;
+  }, [collapsedIds, revealState, revealOverrides]);
+
+  useEffect(() => {
+    const first = selection[0];
+    if (!first) return;
+    requestAnimationFrame(() => {
+      document.getElementById(`layer-row-${first}`)?.scrollIntoView({ block: "nearest" });
+    });
+  }, [selection]);
+
+  const selectionAnnouncement = useMemo(() => {
+    if (selection.length === 0) return "";
+    const names = selection
+      .map((id) => layersById.get(id)?.name)
+      .filter((name): name is string => Boolean(name));
+    return names.length > 0 ? `${names.join(", ")} selected` : "";
+  }, [selection, layersById]);
+
   const visibleRows = useMemo(() => {
     const out: LayerItemView[] = [];
     let hiddenBelowDepth: number | null = null;
@@ -120,12 +168,12 @@ export function LayersPanel({
       }
       out.push(layer);
       const isContainer = layer.kind === "frame" || layer.kind === "group";
-      if (isContainer && layer.has_children && collapsedIds.has(layer.id)) {
+      if (isContainer && layer.has_children && effectiveCollapsedIds.has(layer.id)) {
         hiddenBelowDepth = layer.depth;
       }
     }
     return out;
-  }, [collapsedIds, layers]);
+  }, [effectiveCollapsedIds, layers]);
 
   const filteredRows = useMemo(() => {
     const query = searchQuery.trim().toLocaleLowerCase();
@@ -157,15 +205,33 @@ export function LayersPanel({
   }, []);
 
   const toggleCollapse = (id: string) => {
-    setCollapsedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
+    if (effectiveCollapsedIds.has(id)) {
+      setCollapsedIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
         next.delete(id);
-      } else {
+        return next;
+      });
+      setRevealOverrides((prev) => {
+        if (prev.forId !== revealState.first || !prev.ids.has(id)) return prev;
+        const ids = new Set(prev.ids);
+        ids.delete(id);
+        return { forId: prev.forId, ids };
+      });
+    } else if (revealState.ancestors.has(id)) {
+      setRevealOverrides((prev) => {
+        const ids = prev.forId === revealState.first ? new Set(prev.ids) : new Set<string>();
+        ids.add(id);
+        return { forId: revealState.first, ids };
+      });
+    } else {
+      setCollapsedIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
         next.add(id);
-      }
-      return next;
-    });
+        return next;
+      });
+    }
   };
 
   const commitRename = (layer: LayerItemView) => {
@@ -253,7 +319,7 @@ export function LayersPanel({
 
     if (event.key === "ArrowRight" && (layer.kind === "frame" || layer.kind === "group")) {
       event.preventDefault();
-      if (collapsedIds.has(layer.id)) {
+      if (effectiveCollapsedIds.has(layer.id)) {
         toggleCollapse(layer.id);
       } else {
         const child = filteredRows[rowIndex + 1];
@@ -269,7 +335,7 @@ export function LayersPanel({
       if (
         (layer.kind === "frame" || layer.kind === "group") &&
         layer.has_children &&
-        !collapsedIds.has(layer.id)
+        !effectiveCollapsedIds.has(layer.id)
       ) {
         event.preventDefault();
         toggleCollapse(layer.id);
@@ -371,10 +437,10 @@ export function LayersPanel({
           setDropHint(null);
         }}
       >
-        <div className="mb-1 flex items-center justify-between rounded px-2 py-1 text-[11px] font-medium text-zinc-400">
+        <div className="mb-1 flex items-center justify-between rounded px-2 py-1 text-[11px] font-medium text-muted-foreground">
           <span className="truncate">{pageName}</span>
           {scopeLayer && (
-            <span className="ml-1 truncate rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-cyan-300">
+            <span className="ml-1 truncate rounded bg-secondary px-1.5 py-0.5 text-[9px] text-primary">
               In {scopeLayer.name}
             </span>
           )}
@@ -395,16 +461,20 @@ export function LayersPanel({
           />
         </label>
 
+        <div aria-live="polite" className="sr-only">
+          {selectionAnnouncement}
+        </div>
+
         {layers.length === 0 ? (
-          <div className="px-2 py-3 text-[11px] text-zinc-500">
-            No shapes yet. Press <kbd className="rounded bg-zinc-800 px-1">R</kbd> or{" "}
-            <kbd className="rounded bg-zinc-800 px-1">F</kbd> to draw on {pageName}.
+          <div className="px-2 py-3 text-[11px] text-muted-foreground">
+            No shapes yet. Press <kbd className="rounded bg-secondary px-1">R</kbd> or{" "}
+            <kbd className="rounded bg-secondary px-1">F</kbd> to draw on {pageName}.
           </div>
         ) : (
           <div role="tree" aria-label="Layers" className="space-y-0.5">
             {filteredRows.map((layer, rowIndex) => {
               const isContainer = layer.kind === "frame" || layer.kind === "group";
-              const isCollapsed = collapsedIds.has(layer.id);
+              const isCollapsed = effectiveCollapsedIds.has(layer.id);
               const isEditing = editingLayerId === layer.id;
               const isScope = layer.id === editingScopeId;
               const hintHere = dropHint?.targetId === layer.id ? dropHint.position : null;
@@ -488,10 +558,10 @@ export function LayersPanel({
                     hintHere === "inside"
                       ? "bg-primary/25 ring-1 ring-primary"
                       : layer.selected
-                        ? "bg-primary/20 text-zinc-100"
+                        ? "bg-primary/20 text-foreground"
                         : isScope
-                          ? "bg-zinc-800/60 text-zinc-200"
-                          : "text-zinc-300 hover:bg-zinc-800/70"
+                          ? "bg-accent/60 text-foreground"
+                          : "text-muted-foreground hover:bg-accent/70"
                   } ${!layer.effectively_visible ? "opacity-45" : ""} focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring`}
                 >
                   {hintHere === "before" && (
@@ -509,7 +579,7 @@ export function LayersPanel({
                         toggleCollapse(layer.id);
                       }}
                       aria-label={isCollapsed ? `Expand ${layer.name}` : `Collapse ${layer.name}`}
-                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground cursor-pointer"
                     >
                       {isCollapsed ? (
                         <ChevronRight className="size-3" />
@@ -522,9 +592,9 @@ export function LayersPanel({
                   )}
 
                   {layer.kind === "frame" ? (
-                    <Frame className="size-3 shrink-0 text-zinc-400" />
+                    <Frame className="size-3 shrink-0 text-muted-foreground" />
                   ) : layer.kind === "group" ? (
-                    <Folder className="size-3 shrink-0 text-zinc-400" />
+                    <Folder className="size-3 shrink-0 text-muted-foreground" />
                   ) : (
                     <span
                       className="h-3 w-3 shrink-0 rounded-[2px] border border-white/20"
@@ -545,7 +615,7 @@ export function LayersPanel({
                         if (e.key === "Enter") commitRename(layer);
                         if (e.key === "Escape") setEditingLayerId(null);
                       }}
-                      className="h-5 min-w-0 flex-1 rounded border border-primary bg-zinc-900 px-1 text-xs text-zinc-100 outline-none"
+                      className="h-5 min-w-0 flex-1 rounded border border-primary bg-background px-1 text-xs text-foreground outline-none"
                     />
                   ) : (
                     <button
@@ -577,8 +647,8 @@ export function LayersPanel({
                       title={layer.locked ? "Unlock" : "Lock"}
                       className={`rounded p-0.5 transition-opacity cursor-pointer ${
                         layer.locked
-                          ? "text-amber-400 opacity-100"
-                          : "text-zinc-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:text-zinc-200"
+                          ? "text-warning opacity-100"
+                          : "text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:text-foreground"
                       } focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring`}
                     >
                       {layer.locked ? <Lock className="size-3" /> : <Unlock className="size-3" />}
@@ -594,8 +664,8 @@ export function LayersPanel({
                       title={layer.visible ? "Hide" : "Show"}
                       className={`rounded p-0.5 transition-opacity cursor-pointer ${
                         !layer.visible
-                          ? "text-zinc-400 opacity-100"
-                          : "text-zinc-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:text-zinc-200"
+                          ? "text-muted-foreground opacity-100"
+                          : "text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:text-foreground"
                       } focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring`}
                     >
                       {layer.visible ? <Eye className="size-3" /> : <EyeOff className="size-3" />}

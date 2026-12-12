@@ -411,7 +411,7 @@ function NodeInspector({
             </span>
             {isLocked && (
               <span
-                className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300"
+                className="inline-flex items-center gap-1 rounded border border-warning/35 bg-warning/10 px-1.5 py-0.5 text-[10px] text-warning"
                 title={node.locked ? "Locked layer" : "Locked by parent container"}
               >
                 <Lock className="size-2.5" />
@@ -423,7 +423,7 @@ function NodeInspector({
             variant="ghost"
             size="icon"
             disabled={isLocked}
-            className="h-6 w-6 text-zinc-400 hover:text-red-400"
+            className="h-6 w-6 text-muted-foreground hover:text-destructive"
             onClick={onDelete}
             title={isLocked ? "Unlock layer to delete" : "Delete (Del)"}
           >
@@ -460,7 +460,7 @@ function NodeInspector({
         <div className="text-[11px] font-medium text-muted-foreground">Transform</div>
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">X</span>
+            <span className="text-[10px] text-muted-foreground">X</span>
             <Input
               type="number"
               step="any"
@@ -490,7 +490,7 @@ function NodeInspector({
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">Y</span>
+            <span className="text-[10px] text-muted-foreground">Y</span>
             <Input
               type="number"
               step="any"
@@ -520,7 +520,7 @@ function NodeInspector({
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">W</span>
+            <span className="text-[10px] text-muted-foreground">W</span>
             <Input
               type="number"
               step="any"
@@ -551,7 +551,7 @@ function NodeInspector({
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">H</span>
+            <span className="text-[10px] text-muted-foreground">H</span>
             <Input
               type="number"
               step="any"
@@ -582,7 +582,7 @@ function NodeInspector({
             />
           </label>
           <label className="col-span-2 space-y-1">
-            <span className="text-[10px] text-zinc-400">Rotation (°)</span>
+            <span className="text-[10px] text-muted-foreground">Rotation (°)</span>
             <Input
               type="number"
               step="any"
@@ -616,7 +616,7 @@ function NodeInspector({
 
       {node.kind === "frame" && (
         <label
-          className={`flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2.5 py-1.5 text-[11px] text-zinc-300 ${
+          className={`flex items-center justify-between rounded border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground ${
             isLocked ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
           }`}
         >
@@ -806,7 +806,7 @@ function PageInspector({
       <div className="space-y-2">
         <div className="text-[11px] font-medium text-muted-foreground">Page</div>
         <label className="block space-y-1">
-          <span className="text-[10px] text-zinc-400">Name</span>
+          <span className="text-[10px] text-muted-foreground">Name</span>
           <Input
             aria-label="Page name"
             value={name}
@@ -834,7 +834,7 @@ function PageInspector({
 
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">W</span>
+            <span className="text-[10px] text-muted-foreground">W</span>
             <Input
               type="number"
               step="any"
@@ -866,7 +866,7 @@ function PageInspector({
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[10px] text-zinc-400">H</span>
+            <span className="text-[10px] text-muted-foreground">H</span>
             <Input
               type="number"
               step="any"
@@ -921,7 +921,7 @@ function PageInspector({
             <button
               type="button"
               onClick={onToggleGuides}
-              className="text-[10px] text-cyan-400 hover:underline cursor-pointer"
+              className="text-[10px] text-primary hover:underline cursor-pointer"
             >
               {guidesVisible ? "Hide" : "Show"}
             </button>
@@ -930,16 +930,16 @@ function PageInspector({
             {guides.map((g) => (
               <div
                 key={g.id}
-                className="flex items-center justify-between rounded border border-border bg-zinc-900/40 px-2 py-1 text-[11px]"
+                className="flex items-center justify-between rounded border border-border bg-muted/40 px-2 py-1 text-[11px]"
               >
-                <span className="font-mono text-zinc-300">
+                <span className="font-mono text-muted-foreground">
                   {g.axis === "vertical" ? "X" : "Y"} {Math.round(g.position * 10) / 10}
                 </span>
                 <button
                   type="button"
                   onClick={() => onDeleteGuide(g.id)}
                   aria-label="Delete guide"
-                  className="text-zinc-500 hover:text-red-400 cursor-pointer"
+                  className="text-muted-foreground hover:text-destructive cursor-pointer"
                 >
                   <Trash2 className="size-3" />
                 </button>
@@ -949,12 +949,12 @@ function PageInspector({
         </div>
       )}
 
-      <p className="text-[11px] leading-relaxed text-zinc-500">
-        Press <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">R</kbd> or select
-        Rectangle to draw on {pageName}. Drag from rulers to add guides; use{" "}
-        <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Shift</kbd>/
-        <kbd className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">Ctrl</kbd> or marquee to
-        select.
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        Press <kbd className="rounded bg-secondary px-1 py-0.5 text-muted-foreground">R</kbd> or
+        select Rectangle to draw on {pageName}. Drag from rulers to add guides; use{" "}
+        <kbd className="rounded bg-secondary px-1 py-0.5 text-muted-foreground">Shift</kbd>/
+        <kbd className="rounded bg-secondary px-1 py-0.5 text-muted-foreground">Ctrl</kbd> or
+        marquee to select.
       </p>
     </div>
   );
@@ -1002,11 +1002,11 @@ function MultiSelectInspector({
   return (
     <div className="space-y-4 p-3 text-xs">
       <div className="flex items-center justify-between">
-        <span className="font-medium text-zinc-200">{view.selection.length} items selected</span>
+        <span className="font-medium text-foreground">{view.selection.length} items selected</span>
         <Button
           variant="ghost"
           size="icon"
-          className="h-6 w-6 text-zinc-400 hover:text-red-400"
+          className="h-6 w-6 text-muted-foreground hover:text-destructive"
           onClick={() => onDeleteNodes(view.selection)}
           title="Delete selection (Del)"
         >
@@ -1286,7 +1286,7 @@ function FillSection({
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] font-medium text-muted-foreground">{label}</span>
           {mixed && (
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+            <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
               Mixed
             </span>
           )}
@@ -1299,8 +1299,8 @@ function FillSection({
               onClick={() => onClear?.()}
               className={`px-1.5 py-0.5 cursor-pointer disabled:cursor-not-allowed ${
                 isNone
-                  ? "bg-zinc-800 font-medium text-zinc-100"
-                  : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+                  ? "bg-secondary font-medium text-foreground"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               }`}
             >
               None
@@ -1311,8 +1311,8 @@ function FillSection({
               onClick={() => onSolidChange(effectiveSolid)}
               className={`px-1.5 py-0.5 cursor-pointer disabled:cursor-not-allowed ${
                 !isNone && !mixed
-                  ? "bg-zinc-800 font-medium text-zinc-100"
-                  : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+                  ? "bg-secondary font-medium text-foreground"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               }`}
             >
               Solid
@@ -1351,7 +1351,7 @@ function FillSection({
               disabled={disabled}
               title="Transparent (click to add solid fill)"
               onClick={() => onSolidChange(DEFAULT_FALLBACK_SOLID)}
-              className="absolute inset-0.5 rounded-[3px] border border-zinc-600 bg-[repeating-conic-gradient(#27272a_0%_25%,#18181b_0%_50%)] bg-size-[8px_8px] cursor-pointer disabled:cursor-not-allowed"
+              className="absolute inset-0.5 rounded-[3px] border border-border bg-[repeating-conic-gradient(#27272a_0%_25%,#18181b_0%_50%)] bg-size-[8px_8px] cursor-pointer disabled:cursor-not-allowed"
               aria-label="Enable solid fill"
             />
           )}
@@ -1459,7 +1459,7 @@ function FillSection({
             }}
             className="pr-4 font-mono"
           />
-          <span className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] text-zinc-500">
+          <span className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground">
             %
           </span>
         </div>

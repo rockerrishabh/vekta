@@ -555,6 +555,22 @@ pub(crate) fn transaction_work_units(tx: &Transaction) -> u64 {
                     (nodes.len() as u64).saturating_mul(RECOVERY_WORK_PER_SUBTREE_NODE),
                 );
             }
+            EditorCommand::DuplicatePage {
+                node_replacements,
+                guide_replacements,
+                ..
+            } => {
+                // Cloning the whole subtree dominates: charge per
+                // replaced node/guide like an embedded subtree payload.
+                units = units.saturating_add(
+                    (node_replacements.len() as u64)
+                        .saturating_add(guide_replacements.len() as u64)
+                        .saturating_mul(RECOVERY_WORK_PER_SUBTREE_NODE),
+                );
+            }
+            EditorCommand::SetDocumentTitle { title } => {
+                units = units.saturating_add(title.len() as u64);
+            }
             EditorCommand::SetFill { node_ids, .. }
             | EditorCommand::ClearFill { node_ids }
             | EditorCommand::MoveNodes { node_ids, .. }

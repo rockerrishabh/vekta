@@ -143,6 +143,23 @@ snapshot, and journal byte-semantics; no silent reinterpretation
 - Frames remain the bounded design surfaces in both modes;
   free-floating objects on infinite pages are ordinary page
   children (already supported by the model).
+- **Migration coverage (required):** archives (container v2 / scene
+  v3 path), recovery snapshots (`RecoverySnapshot` scene
+  migration), historical commands (journal replay — commands stay
+  schema v1; `CreatePage.surface` defaults to LegacyBounded so
+  recorded v2 journals replay identically), inverse actions
+  (additive variants in persisted history; older readers reject
+  unknown variants explicitly), and clipboard payloads (subtree
+  serialization reads v2 fields via serde defaults). New command
+  variants do not bump `COMMAND_SCHEMA_VERSION` (strict-equality
+  gate): additive variants are rejected explicitly by older
+  readers at deserialize time, never silently ignored.
+- **Zero-size audit (Phase 2 prerequisite):** before Infinite
+  pages may store 0×0, audit every consumer of
+  `PageNode.width/height` — document validation invariants,
+  renderer culling/clipping bounds, fit-page/fit-content
+  calculations, pointer hit-testing outside page bounds, and any
+  export bounds — and update each to branch on `surface`.
 
 Alternatives rejected: silent reinterpretation (violates Rule 1
 and corrupts appearance); forced conversion of legacy boards to
@@ -160,7 +177,7 @@ Rect/Frame/Group keep pose+bounds fields. New primitives store
 for renderers + hit-testing (CPU/GPU parity by construction):
 
 - `EllipseNode { x, y, width, height, rotation_deg, fill, stroke, opacity, visible, locked }` — circle is width==height (Shift gesture).
-- `LineNode { x, y, width, height, rotation_deg, stroke, opacity, visible, locked }` — segment corner-to-corner in local space; arrow variant flag `arrow_end: bool` (and maybe `arrow_start`). Bounds/hit-test include stroke expansion + arrowheads.
+- `LineNode { x, y, end_x, end_y, rotation_deg, stroke, opacity, arrow_start, arrow_end, visible, locked }` — **explicit local-space endpoints** (adopted refinement over corner-to-corner width/height: arbitrary directions and endpoint editing need no direction flags or negative-dimension normalization; rotation is about the start point). Bounds/hit-test include stroke expansion + arrowheads; Phase 4 defines resize semantics against the endpoints.
 - `PolygonNode { sides: u32, corner_radius, … }`, range 3..=64 (explicit min/max; triangle is sides=3).
 - `StarNode { points: u32, inner_ratio: f64 ∈ (0,1), corner_radius, … }`, points 2..=64 (reject outside before geometry construction).
 - `PathNode { segments: Vec<PathSegment>, fill_rule: NonZero|EvenOdd, … }` with
@@ -184,8 +201,15 @@ StrokeSpec { color: RgbaColor, width: f64, cap: Butt|Round|Square,
 Additive node fields with serde defaults: `stroke: Option<StrokeSpec>`
 (None = no stroke; dash list bounded, e.g. ≤64 entries, each finite
 and ≤1e15, width in (0, 1e15] validated). Object `opacity: f64`
-default 1.0 multiplies fill/stroke alpha at render (stored
-separately from fill alpha). Rect fill: migrate `fill: RgbaColor`
+default 1.0, stored separately from fill alpha. **Compositing
+definition (adopted):** effective fill alpha =
+`(fill.a / 255) × opacity` and effective stroke alpha =
+`(stroke.color.a / 255) × opacity`, composited in node paint
+order; opacity is a per-node scalar on the node's own paint only —
+it is **not** an offscreen group composite, and container
+(frame/group) opacity does not inherit into children (documented
+divergence from group-opacity editors; children keep their own
+opacity values). Rect fill: migrate `fill: RgbaColor`
 → `fill: Option<RgbaColor>` **at schema v3** (v2 objects deserialize
 to `Some`); None = fill disabled. Gradients: deferred assessment
 after solid+stroke passes Phase 4 exit; not committed in Phase 4.
@@ -295,20 +319,24 @@ subset/full as relevant, hosted CI on its PR):
   (S14 timed, S06 historical, lifecycle concurrency, human
   qualifications) reported honestly, never fabricated.
 
-## 10. Risks & open decisions for maintainer
+## 10. Decisions adopted (2026-12-11) & remaining open items
 
-1. Schema v3 + `surface` mode (§4) — recommended; alternative is
-   forced artboard conversion (rejected above).
-2. Rect `fill` → `Option` at v3 (§5.2) — recommended; alternative
-   keeps required fill + separate `fill_enabled` bool (also
-   additive, less clean). Either is safe under versioning.
-3. Line representation corner-to-corner (§5.1) vs explicit
-   endpoints — corner form reuses transform machinery; endpoint
-   editing (Phase 4.3 requirement) needs handle mapping either way.
-4. Font data strategy spike (Phase 6 prep) before committing to
-   rustybuzz/fontdb versions.
-5. Deep-hierarchy UI test costs ~2.7 min in CI Verify; acceptable
-   today, revisit if Verify exceeds budget.
+1. Schema v3 + `surface` mode (§4) — **approved** (LegacyBounded
+   preserves existing appearance/behavior; new pages Infinite).
+2. Rect `fill` → `Option` at v3 (§5.2) — **approved**.
+3. Line representation — **decided: explicit local-space endpoints**
+   (§5.1 refinement), subject to the source-grounded transform
+   design in Phase 4.
+4. Object-opacity compositing — **defined** in §5.2 (per-node scalar
+   on own paint; no group-composite inheritance).
+5. Migration coverage & zero-size audit — **required** (§4 bullets);
+   deterministic recovery meter and writer-to-reader admission
+   invariant retained unchanged.
+
+Remaining open: font data strategy spike (Phase 6 prep) before
+committing to rustybuzz/fontdb versions; deep-hierarchy UI test
+costs ~2.7 min in CI Verify (acceptable today, revisit if Verify
+exceeds budget).
 
 ## 11. Explicitly deferred
 

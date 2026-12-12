@@ -1,4 +1,4 @@
-import { FileText, Plus, X } from "lucide-react";
+import { Copy, FileText, Plus, X } from "lucide-react";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,7 @@ interface PageBarProps {
   onSwitchPage: (pageId: string) => void;
   onCreatePage: () => void;
   onRenamePage: (pageId: string, name: string) => void;
+  onDuplicatePage: (pageId: string) => void;
   onDeletePage: (pageId: string) => void;
   onReorderPage: (pageId: string, newIndex: number) => void;
 }
@@ -20,6 +21,7 @@ export function PageBar({
   onSwitchPage,
   onCreatePage,
   onRenamePage,
+  onDuplicatePage,
   onDeletePage,
   onReorderPage,
 }: PageBarProps) {
@@ -27,6 +29,12 @@ export function PageBar({
   const [draftName, setDraftName] = useState<string>("");
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
+  const [menu, setMenu] = useState<{
+    pageId: string;
+    pageName: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const commitRename = (page: PageSummaryView) => {
     const trimmed = draftName.trim();
@@ -76,6 +84,15 @@ export function PageBar({
             <div
               key={page.id}
               data-page-id={page.id}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu({
+                  pageId: page.id,
+                  pageName: page.name,
+                  x: Math.min(e.clientX, window.innerWidth - 180),
+                  y: Math.min(e.clientY, window.innerHeight - 140),
+                });
+              }}
               draggable={!isEditing}
               onDragStart={(e) => {
                 setDraggedPageId(page.id);
@@ -143,6 +160,19 @@ export function PageBar({
 
               <button
                 type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDuplicatePage(page.id);
+                }}
+                aria-label={`Duplicate ${page.name}`}
+                title={`Duplicate ${page.name}`}
+                className="rounded p-0.5 opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover:opacity-100 cursor-pointer"
+              >
+                <Copy className="size-3" />
+              </button>
+
+              <button
+                type="button"
                 disabled={pages.length <= 1}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -176,6 +206,69 @@ export function PageBar({
           );
         })}
       </div>
+
+      {menu && (
+        <>
+          <button
+            type="button"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="fixed inset-0 z-40 cursor-default"
+            onClick={() => setMenu(null)}
+          />
+          <div
+            role="menu"
+            aria-label={`Page actions for ${menu.pageName}`}
+            ref={(el) => {
+              el?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+            }}
+            className="fixed z-50 min-w-44 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            style={{ left: menu.x, top: menu.y }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setMenu(null);
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="w-full rounded px-2 py-1.5 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer"
+              onClick={() => {
+                const target = menu;
+                setMenu(null);
+                setEditingPageId(target.pageId);
+                setDraftName(target.pageName);
+              }}
+            >
+              Rename
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="w-full rounded px-2 py-1.5 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer"
+              onClick={() => {
+                const target = menu;
+                setMenu(null);
+                onDuplicatePage(target.pageId);
+              }}
+            >
+              Duplicate Page
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={pages.length <= 1}
+              className="w-full rounded px-2 py-1.5 text-left text-xs hover:bg-accent disabled:pointer-events-none disabled:opacity-45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer"
+              onClick={() => {
+                const target = menu;
+                setMenu(null);
+                onDeletePage(target.pageId);
+              }}
+            >
+              Delete Page
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

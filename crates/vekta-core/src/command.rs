@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
-    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_NODES, MAX_GEOMETRY_MAGNITUDE,
-    MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, RectNode, RgbaColor, TransactionId,
+    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_GUIDES, MAX_DOCUMENT_NODES,
+    MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, RectNode, RgbaColor,
+    TransactionId,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -139,6 +140,18 @@ pub enum EditorCommand {
     },
     /// Deletes a page from the document (fails with `CannotDeleteLastPage` if only 1 page remains).
     DeletePage { page_id: NodeId },
+    /// Duplicates a page and its whole subtree with fresh identifiers.
+    /// `node_replacements` maps every node in the source subtree
+    /// (including the page itself) to its fresh id, in preorder;
+    /// `guide_replacements` does the same for the page's guides.
+    /// Carrying the full map in the command keeps replay deterministic.
+    DuplicatePage {
+        source_page_id: NodeId,
+        node_replacements: Vec<(NodeId, NodeId)>,
+        guide_replacements: Vec<(NodeId, NodeId)>,
+    },
+    /// Sets the document title (trimmed; non-empty; bounded length).
+    SetDocumentTitle { title: String },
     /// Reorders a page to `new_index` in `Document.pages`.
     ReorderPage { page_id: NodeId, new_index: usize },
     /// Deletes one or more child nodes (and their subtrees) from their parents.
@@ -190,13 +203,36 @@ pub struct TransactionSummary {
 /// Exact inverse step recorded for deterministic undo/redo.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum InverseAction {
-    DeleteCreated { parent_id: NodeId, node_id: NodeId },
-    RestoreNodeEntry { node: Node },
-    ReplaceNode { node: Node },
-    DeletePage { page_id: NodeId },
-    RestorePage { index: usize, page: PageNode },
-    RestorePageOrder { pages: Vec<NodeId> },
-    RemoveInsertedNode { node_id: NodeId },
+    DeleteCreated {
+        parent_id: NodeId,
+        node_id: NodeId,
+    },
+    RestoreNodeEntry {
+        node: Node,
+    },
+    ReplaceNode {
+        node: Node,
+    },
+    DeletePage {
+        page_id: NodeId,
+    },
+    /// Removes a page and its entire subtree (undo of DuplicatePage).
+    DeletePageSubtree {
+        page_id: NodeId,
+    },
+    RestorePage {
+        index: usize,
+        page: PageNode,
+    },
+    RestorePageOrder {
+        pages: Vec<NodeId>,
+    },
+    RemoveInsertedNode {
+        node_id: NodeId,
+    },
+    SetDocumentTitle {
+        title: String,
+    },
 }
 
 fn depth_limit_error(node_id: NodeId) -> CoreError {
@@ -1156,6 +1192,162 @@ pub(crate) fn apply_transaction_atomic(
                 inverse.push(InverseAction::RestorePage { index, page });
                 deleted_nodes.push(*page_id);
             }
+            EditorCommand::DuplicatePage {
+                source_page_id,
+                node_replacements,
+                guide_replacements,
+            } => {
+                let source = match next.nodes.get(source_page_id).cloned() {
+                    Some(Node::Page(p)) => p,
+                    Some(_) => return Err(CoreError::NotAPage(*source_page_id)),
+                    None => return Err(CoreError::NodeNotFound(*source_page_id)),
+                };
+                let source_index = next
+                    .pages
+                    .iter()
+                    .position(|id| id == source_page_id)
+                    .ok_or(CoreError::NodeNotFound(*source_page_id))?;
+                // Iterative preorder walk of the source subtree.
+                let mut subtree_ids: Vec<NodeId> = Vec::new();
+                let mut walk_stack: Vec<NodeId> = vec![*source_page_id];
+                while let Some(id) = walk_stack.pop() {
+                    subtree_ids.push(id);
+                    let children: Vec<NodeId> = match next.nodes.get(&id) {
+                        Some(Node::Page(p)) => p.children.clone(),
+                        Some(Node::Frame(f)) => f.children.clone(),
+                        Some(Node::Group(g)) => g.children.clone(),
+                        _ => Vec::new(),
+                    };
+                    walk_stack.extend(children.iter().rev().copied());
+                }
+                if node_replacements.len() != subtree_ids.len() {
+                    return Err(CoreError::InvalidDocument(
+                        "duplicate page: replacement map does not cover the source subtree"
+                            .to_string(),
+                    ));
+                }
+                let mut remap: std::collections::HashMap<NodeId, NodeId> =
+                    std::collections::HashMap::new();
+                let mut seen_new: std::collections::HashSet<NodeId> =
+                    std::collections::HashSet::new();
+                for (old, new) in node_replacements {
+                    if !subtree_ids.contains(old)
+                        || remap.contains_key(old)
+                        || !seen_new.insert(*new)
+                    {
+                        return Err(CoreError::InvalidDocument(
+                            "duplicate page: replacement map is not a bijection over the source subtree"
+                                .to_string(),
+                        ));
+                    }
+                    if next.nodes.contains_key(new) {
+                        return Err(CoreError::DuplicateNodeId(*new));
+                    }
+                    remap.insert(*old, *new);
+                }
+                if guide_replacements.len() != source.guides.len() {
+                    return Err(CoreError::InvalidDocument(
+                        "duplicate page: guide replacement map does not cover the source guides"
+                            .to_string(),
+                    ));
+                }
+                let mut existing_guide_ids: std::collections::HashSet<NodeId> =
+                    std::collections::HashSet::new();
+                for page_id in &next.pages {
+                    if let Some(Node::Page(p)) = next.nodes.get(page_id) {
+                        existing_guide_ids.extend(p.guides.iter().map(|g| g.id));
+                    }
+                }
+                let total_guides: usize = next
+                    .pages
+                    .iter()
+                    .filter_map(|id| match next.nodes.get(id) {
+                        Some(Node::Page(p)) => Some(p.guides.len()),
+                        _ => None,
+                    })
+                    .sum();
+                if total_guides + source.guides.len() > MAX_DOCUMENT_GUIDES {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "document exceeds the maximum of {MAX_DOCUMENT_GUIDES} guides"
+                    )));
+                }
+                let mut guide_remap: std::collections::HashMap<NodeId, NodeId> =
+                    std::collections::HashMap::new();
+                for (old, new) in guide_replacements {
+                    if !source.guides.iter().any(|g| g.id == *old)
+                        || guide_remap.contains_key(old)
+                        || existing_guide_ids.contains(new)
+                        || !seen_new.insert(*new)
+                    {
+                        return Err(CoreError::InvalidDocument(
+                            "duplicate page: guide replacement map is not a bijection over the source guides"
+                                .to_string(),
+                        ));
+                    }
+                    guide_remap.insert(*old, *new);
+                }
+                ensure_node_capacity(&next, node_replacements.len())?;
+                for old_id in &subtree_ids {
+                    let new_id = remap[old_id];
+                    let mut node = next
+                        .nodes
+                        .get(old_id)
+                        .cloned()
+                        .ok_or(CoreError::NodeNotFound(*old_id))?;
+                    match &mut node {
+                        Node::Page(p) => {
+                            p.id = new_id;
+                            for child in &mut p.children {
+                                *child = remap[child];
+                            }
+                            for guide in &mut p.guides {
+                                guide.id = guide_remap[&guide.id];
+                            }
+                        }
+                        Node::Frame(f) => {
+                            f.id = new_id;
+                            for child in &mut f.children {
+                                *child = remap[child];
+                            }
+                        }
+                        Node::Group(g) => {
+                            g.id = new_id;
+                            for child in &mut g.children {
+                                *child = remap[child];
+                            }
+                        }
+                        Node::Rect(r) => {
+                            r.id = new_id;
+                        }
+                    }
+                    next.nodes.insert(new_id, node);
+                    created_nodes.push(new_id);
+                }
+                let new_page_id = remap[source_page_id];
+                next.pages.insert(source_index + 1, new_page_id);
+                inverse.push(InverseAction::DeletePageSubtree {
+                    page_id: new_page_id,
+                });
+            }
+            EditorCommand::SetDocumentTitle { title } => {
+                let trimmed = title.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidDocument(
+                        "document title must not be empty".to_string(),
+                    ));
+                }
+                if trimmed.chars().count() > 1024 {
+                    return Err(CoreError::InvalidDocument(
+                        "document title exceeds 1024 characters".to_string(),
+                    ));
+                }
+                if next.title != trimmed {
+                    inverse.push(InverseAction::SetDocumentTitle {
+                        title: next.title.clone(),
+                    });
+                    next.title = trimmed.to_string();
+                }
+            }
             EditorCommand::ReorderPage { page_id, new_index } => {
                 let Some(cur_idx) = next.pages.iter().position(|id| id == page_id) else {
                     return match next.nodes.get(page_id) {
@@ -1496,6 +1688,28 @@ pub(crate) fn apply_inverse_actions(
             }
             InverseAction::RestorePageOrder { pages } => {
                 next.pages = pages.clone();
+            }
+            InverseAction::DeletePageSubtree { page_id } => {
+                let mut stack: Vec<NodeId> = vec![*page_id];
+                let mut subtree_ids: Vec<NodeId> = Vec::new();
+                while let Some(id) = stack.pop() {
+                    subtree_ids.push(id);
+                    if let Some(node) = next.nodes.get(&id) {
+                        match node {
+                            Node::Page(p) => stack.extend(p.children.iter().copied()),
+                            Node::Frame(f) => stack.extend(f.children.iter().copied()),
+                            Node::Group(g) => stack.extend(g.children.iter().copied()),
+                            Node::Rect(_) => {}
+                        }
+                    }
+                }
+                for id in subtree_ids {
+                    next.nodes.remove(&id);
+                }
+                next.pages.retain(|&id| id != *page_id);
+            }
+            InverseAction::SetDocumentTitle { title } => {
+                next.title = title.clone();
             }
             InverseAction::RemoveInsertedNode { node_id } => {
                 next.nodes.remove(node_id);
