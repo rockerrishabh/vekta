@@ -60,9 +60,7 @@ test.describe("infinite canvas", () => {
     await expect.poll(() => countCanvasColorPixels(page, DEFAULT_BLUE)).toBeGreaterThan(0);
   });
 
-  test("added pages are infinite", async ({
-    editorPage: page,
-  }) => {
+  test("added pages are infinite", async ({ editorPage: page }) => {
     await page.getByRole("button", { name: "Add Page" }).click();
     await expect(page.getByLabel("Page width")).toBeDisabled();
     await expect(page.getByText("Infinite canvas — no fixed page size.")).toBeVisible();
