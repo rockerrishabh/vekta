@@ -581,16 +581,12 @@ impl Document {
                             validate_dimensions(page.id, page.width, page.height)?;
                         }
                         PageSurface::Infinite => {
-                            if !page.width.is_finite()
-                                || !page.height.is_finite()
-                                || page.width < 0.0
-                                || page.height < 0.0
-                            {
+                            // Canonical form: infinite pages carry exactly
+                            // zero dimensions (see CreatePage invariant).
+                            if page.width != 0.0 || page.height != 0.0 {
                                 return Err(CoreError::InvalidGeometry {
                                     node_id: page.id,
-                                    reason:
-                                        "infinite page dimensions must be finite and non-negative"
-                                            .to_string(),
+                                    reason: "infinite page dimensions must be zero".to_string(),
                                 });
                             }
                         }

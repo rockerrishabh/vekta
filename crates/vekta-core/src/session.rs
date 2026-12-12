@@ -118,6 +118,9 @@ impl RecoverySnapshot {
         let mut document = self.document.clone();
         document.id = new_id;
         document.revision = 0;
+        // The source snapshot was validated by the caller before this
+        // fresh-identity copy was built; normalize its schema here too.
+        document.schema_version = crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION;
         RecoverySnapshot {
             document_id: new_id,
             file_path: None,
@@ -485,11 +488,20 @@ impl EditorSession {
 
     /// Restores a session from a recovery snapshot and replays any newer journal records.
     pub fn from_recovery(
-        snapshot: RecoverySnapshot,
+        mut snapshot: RecoverySnapshot,
         records: &[RecoveryRecord],
     ) -> Result<Self, CoreError> {
         let mut meter = RecoveryWorkMeter::new();
         snapshot.validate_with_meter(&mut meter)?;
+        // Normalize ONLY after validation at the snapshot's own schema
+        // version has passed (validation rejects future versions, so
+        // this can never conceal an unsupported newer document):
+        // recovered sessions continue on the current schema lineage,
+        // matching from_document, so checkpoints/saves written from a
+        // recovered v2 session are authored as v3.
+        if snapshot.document.schema_version < crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION {
+            snapshot.document.schema_version = crate::model::CURRENT_DOCUMENT_SCHEMA_VERSION;
+        }
         let initial_page = snapshot
             .active_page
             .filter(|id| {
