@@ -100,6 +100,18 @@ export function EditorCanvas({
     };
   }, [onBackendChange, onToolSync, onViewStateSync, onTransactionCommitted, onZoomChange]);
 
+  // Test-only observability hook: exposes the engine on window only
+  // when the frontend was built with VITE_ENABLE_TEST_HOOKS=1 (native
+  // qualification builds). Production artifacts never set it.
+  useEffect(() => {
+    if (import.meta.env.VITE_ENABLE_TEST_HOOKS !== "1") return;
+    const w = window as unknown as Record<string, unknown>;
+    w.__vektaEngine = engine;
+    return () => {
+      if (w.__vektaEngine === engine) delete w.__vektaEngine;
+    };
+  }, [engine]);
+
   const [gpuFallbackFlavor, setGpuFallbackFlavor] = useState<{
     pref: RendererPreference;
     forcedCpu: boolean;
@@ -337,7 +349,16 @@ export function EditorCanvas({
       lastObservedDeviceLossRef.current = null;
       return;
     }
-    const timer = window.setInterval(() => {
+    // Event-driven loss notification from the engine's device-lost
+    // callback (dispatched on a browser task, never while the engine
+    // is mutably borrowed). This listener only reads current-backend
+    // state and schedules recovery through React state — it never
+    // mutates the engine synchronously during dispatch, so there is
+    // no reentrant WASM borrowing. Stale events from retired devices
+    // resolve to no current reason and are ignored (generation
+    // fencing by backend identity); requestGpuRecovery's bounded
+    // attempt guard deduplicates against render-path detection.
+    const onDeviceLost = () => {
       let reason: string | null;
       try {
         reason = engine.gpu_device_lost_reason() ?? null;
@@ -345,16 +366,14 @@ export function EditorCanvas({
         requestGpuRecovery(err instanceof Error ? err.message : String(err));
         return;
       }
-      if (!reason) {
-        lastObservedDeviceLossRef.current = null;
-        return;
-      }
+      if (!reason) return;
       if (lastObservedDeviceLossRef.current !== reason) {
         lastObservedDeviceLossRef.current = reason;
         requestGpuRecovery(`device lost: ${reason}`);
       }
-    }, 500);
-    return () => window.clearInterval(timer);
+    };
+    window.addEventListener("vekta:gpu-device-lost", onDeviceLost);
+    return () => window.removeEventListener("vekta:gpu-device-lost", onDeviceLost);
   }, [canvasFlavor, engine, requestGpuRecovery]);
 
   useEffect(() => {

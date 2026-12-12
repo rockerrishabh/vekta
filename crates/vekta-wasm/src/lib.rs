@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 #[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
 
 use kurbo::{Affine, Point, Rect};
@@ -104,6 +106,18 @@ enum GestureState {
     },
 }
 
+/// Test/observability counters for Vekta-owned GPU devices created via
+/// `prepare_gpu_surface` in this page session. Incremented on device
+/// creation, successful attach, and explicit destruction (teardown or
+/// the post-creation error path); `live = created - destroyed` counts
+/// devices not yet destroyed (attached plus in-flight preparations).
+#[cfg(target_arch = "wasm32")]
+static GPU_DEVICES_CREATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static GPU_DEVICES_ATTACHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static GPU_DEVICES_DESTROYED: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
 struct GpuSurfaceState {
@@ -111,6 +125,27 @@ struct GpuSurfaceState {
     config: wgpu::SurfaceConfiguration,
     renderer: GpuRenderer,
     lost_reason: Arc<Mutex<Option<String>>>,
+    /// Set before any intentional `device.destroy()` so the lost
+    /// callback distinguishes deliberate teardown from unexpected
+    /// loss (fault injection deliberately leaves this unset).
+    intentional_teardown: Arc<AtomicBool>,
+    torn_down: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl GpuSurfaceState {
+    /// Idempotent deterministic teardown: mark intent first (so the
+    /// ensuing Destroyed callback is suppressed), then destroy the
+    /// device. Safe to call repeatedly and before dropping.
+    fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        self.intentional_teardown.store(true, Ordering::SeqCst);
+        self.renderer.teardown();
+        GPU_DEVICES_DESTROYED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Opaque initialized WebGPU surface + Vello GPU renderer produced asynchronously without
@@ -119,11 +154,24 @@ struct GpuSurfaceState {
 #[derive(Debug)]
 pub struct PreparedGpuSurface {
     #[cfg(target_arch = "wasm32")]
-    state: GpuSurfaceState,
+    state: Option<GpuSurfaceState>,
     #[cfg(target_arch = "wasm32")]
     width: u32,
     #[cfg(target_arch = "wasm32")]
     height: u32,
+}
+
+/// Dropping a merely-prepared (never attached) surface — e.g. cancelled
+/// async initialization freed by the frontend — deterministically
+/// destroys its device. After a successful attach the state has been
+/// taken, so this is a no-op and never touches the live device.
+#[cfg(target_arch = "wasm32")]
+impl Drop for PreparedGpuSurface {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.state.take() {
+            state.teardown();
+        }
+    }
 }
 
 /// Asynchronously initializes a `vello_gpu` WebGPU surface for `canvas`.
@@ -169,12 +217,37 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
             })
             .await
             .map_err(|e| JsValue::from_str(&format!("request WebGPU device failed: {e}")))?;
+        GPU_DEVICES_CREATED.fetch_add(1, Ordering::SeqCst);
 
         let lost_reason = Arc::new(Mutex::new(None));
+        let intentional_teardown = Arc::new(AtomicBool::new(false));
         let lost_reason_callback = Arc::clone(&lost_reason);
+        let intentional_callback = Arc::clone(&intentional_teardown);
         device.set_device_lost_callback(move |reason, message| {
-            if let Ok(mut lost_reason) = lost_reason_callback.lock() {
-                *lost_reason = Some(format!("{reason:?}: {message}"));
+            // Deliberate teardown (intent set before destroy) is not a
+            // loss event: suppress recording/dispatch entirely. Fault
+            // injection destroys without setting intent, so it still
+            // flows through the unexpected-loss path below.
+            if intentional_callback.load(Ordering::SeqCst) {
+                return;
+            }
+            let text = format!("{reason:?}: {message}");
+            if let Ok(mut slot) = lost_reason_callback.lock() {
+                *slot = Some(text.clone());
+            }
+            // Event-driven notification across a safe async boundary:
+            // the browser invokes this callback from its own task, never
+            // while the engine is mutably borrowed, and the frontend
+            // listener only reads state + schedules React work — it must
+            // not synchronously call mutating engine methods.
+            if let Some(win) = web_sys::window() {
+                let init = web_sys::CustomEventInit::new();
+                init.set_detail(&JsValue::from_str(&text));
+                if let Ok(event) =
+                    web_sys::CustomEvent::new_with_event_init_dict("vekta:gpu-device-lost", &init)
+                {
+                    let _ = win.dispatch_event(&event);
+                }
             }
         });
 
@@ -189,8 +262,17 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
                     wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
                 )
             })
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| JsValue::from_str("WebGPU surface reported no formats"))?;
+            .or_else(|| caps.formats.first().copied());
+        let format = match format {
+            Some(format) => format,
+            None => {
+                // Device already created: destroy it before failing so
+                // partially-initialized GPU resources never leak.
+                device.destroy();
+                GPU_DEVICES_DESTROYED.fetch_add(1, Ordering::SeqCst);
+                return Err(JsValue::from_str("WebGPU surface reported no formats"));
+            }
+        };
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -212,12 +294,14 @@ pub async fn prepare_gpu_surface(canvas: HtmlCanvasElement) -> Result<PreparedGp
         let renderer = GpuRenderer::new(device, queue);
 
         Ok(PreparedGpuSurface {
-            state: GpuSurfaceState {
+            state: Some(GpuSurfaceState {
                 surface,
                 config,
                 renderer,
                 lost_reason,
-            },
+                intentional_teardown,
+                torn_down: false,
+            }),
             width,
             height,
         })
@@ -356,7 +440,8 @@ impl VektaWasmEngine {
     }
 
     /// Synchronously attaches a prepared `vello_gpu` surface to this engine.
-    pub fn attach_prepared_gpu(&mut self, prepared: PreparedGpuSurface) -> Result<(), JsValue> {
+    #[allow(unused_mut)]
+    pub fn attach_prepared_gpu(&mut self, mut prepared: PreparedGpuSurface) -> Result<(), JsValue> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = prepared;
@@ -367,9 +452,18 @@ impl VektaWasmEngine {
 
         #[cfg(target_arch = "wasm32")]
         {
+            // Explicit ownership transfer: the prepared surface's Drop
+            // must not destroy a successfully attached device.
+            let Some(state) = prepared.state.take() else {
+                return Err(JsValue::from_str(
+                    "prepared GPU surface was already attached",
+                ));
+            };
+            self.detach_backend();
+            GPU_DEVICES_ATTACHED.fetch_add(1, Ordering::SeqCst);
             self.viewport.width_px = prepared.width;
             self.viewport.height_px = prepared.height;
-            self.backend = RenderBackend::Gpu(Box::new(prepared.state));
+            self.backend = RenderBackend::Gpu(Box::new(state));
             self.render()?;
             Ok(())
         }
@@ -377,6 +471,7 @@ impl VektaWasmEngine {
 
     /// Attaches the `vello_cpu` Canvas2D fallback renderer to the provided canvas.
     pub fn attach_cpu_canvas(&mut self, canvas: HtmlCanvasElement) -> Result<(), JsValue> {
+        self.detach_backend();
         let width = canvas.width().max(1);
         let height = canvas.height().max(1);
         let ctx_obj = canvas
@@ -395,9 +490,30 @@ impl VektaWasmEngine {
     }
 
     pub fn detach_backend(&mut self) {
+        // Intentional teardown first (suppresses the Destroyed lost
+        // callback), then release ownership. Idempotent.
+        #[cfg(target_arch = "wasm32")]
+        if let RenderBackend::Gpu(gpu) = &mut self.backend {
+            gpu.teardown();
+        }
         self.backend = RenderBackend::None;
     }
+}
 
+/// Engine disposal destroys any still-attached GPU device (behind the
+/// intentional-teardown fence) so freeing the engine never leaks a
+/// live WebGPU device into the browser process.
+#[cfg(target_arch = "wasm32")]
+impl Drop for VektaWasmEngine {
+    fn drop(&mut self) {
+        if let RenderBackend::Gpu(gpu) = &mut self.backend {
+            gpu.teardown();
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl VektaWasmEngine {
     /// Fault injection (feature `fault-injection` only, never in release
     /// builds): destroys the active WebGPU device so the real device-lost
     /// callback fires and the editor's bounded recovery path runs.
@@ -424,6 +540,26 @@ impl VektaWasmEngine {
                 .unwrap_or_else(|_| Some("device-loss status lock poisoned".to_string()));
         }
         None
+    }
+
+    /// JSON device-lifecycle counters for this page session:
+    /// `{"created":N,"attached":N,"destroyed":N,"live":N}` where live
+    /// counts created-but-not-destroyed devices (attached plus any
+    /// in-flight preparation). Observability only; no behavior attached.
+    #[wasm_bindgen]
+    pub fn gpu_device_lifecycle_counts(&self) -> String {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let created = GPU_DEVICES_CREATED.load(Ordering::SeqCst);
+            let attached = GPU_DEVICES_ATTACHED.load(Ordering::SeqCst);
+            let destroyed = GPU_DEVICES_DESTROYED.load(Ordering::SeqCst);
+            return format!(
+                "{{\"created\":{created},\"attached\":{attached},\"destroyed\":{destroyed},\"live\":{}}}",
+                created - destroyed
+            );
+        }
+        #[allow(unreachable_code)]
+        "{\"created\":0,\"attached\":0,\"destroyed\":0,\"live\":0}".to_string()
     }
 
     #[wasm_bindgen(getter)]
