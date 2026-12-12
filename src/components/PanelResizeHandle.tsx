@@ -104,9 +104,7 @@ export function PanelResizeHandle({
     >
       <div
         className={`absolute inset-y-0 -left-1 -right-1 cursor-col-resize transition-colors ${
-          dragging
-            ? "bg-cyan-400/75"
-            : "group-hover:bg-cyan-400/45 group-focus-visible:bg-cyan-400/60"
+          dragging ? "bg-primary/75" : "group-hover:bg-primary/45 group-focus-visible:bg-primary/60"
         }`}
       />
     </div>

@@ -37,6 +37,7 @@ interface EditorCanvasProps {
   onToggleGuides: () => void;
   onViewStateSync: () => void;
   onTransactionCommitted: (operationError?: string) => void;
+  onZoomChange?: (percent: number) => void;
 }
 
 interface PointerDownPayload {
@@ -67,6 +68,7 @@ export function EditorCanvas({
   onToggleGuides,
   onViewStateSync,
   onTransactionCommitted,
+  onZoomChange,
 }: EditorCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -86,6 +88,7 @@ export function EditorCanvas({
     onToolSync,
     onViewStateSync,
     onTransactionCommitted,
+    onZoomChange,
   });
   useEffect(() => {
     callbacksRef.current = {
@@ -93,8 +96,9 @@ export function EditorCanvas({
       onToolSync,
       onViewStateSync,
       onTransactionCommitted,
+      onZoomChange,
     };
-  }, [onBackendChange, onToolSync, onViewStateSync, onTransactionCommitted]);
+  }, [onBackendChange, onToolSync, onViewStateSync, onTransactionCommitted, onZoomChange]);
 
   const [gpuFallbackFlavor, setGpuFallbackFlavor] = useState<{
     pref: RendererPreference;
@@ -138,6 +142,7 @@ export function EditorCanvas({
 
   const [cursorStyle, setCursorStyle] = useState<string>("default");
   const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const zoomPercentRef = useRef(100);
   const [cursorDoc, setCursorDoc] = useState<{ x: number; y: number } | null>(null);
   const hasFittedInitialPageRef = useRef(false);
 
@@ -189,7 +194,11 @@ export function EditorCanvas({
   const syncCameraAndRulers = useCallback(() => {
     const cam = redrawRulers();
     const roundedZoom = Math.round(cam.zoom * 100);
-    setZoomPercent((prev) => (prev === roundedZoom ? prev : roundedZoom));
+    if (zoomPercentRef.current !== roundedZoom) {
+      zoomPercentRef.current = roundedZoom;
+      setZoomPercent(roundedZoom);
+      callbacksRef.current.onZoomChange?.(roundedZoom);
+    }
 
     const cursor = cursorCssRef.current;
     if (cursor) {
@@ -683,9 +692,9 @@ export function EditorCanvas({
   };
 
   return (
-    <div className="grid h-full w-full grid-cols-[20px_1fr] grid-rows-[20px_1fr] bg-zinc-950">
+    <div className="grid h-full w-full grid-cols-[20px_1fr] grid-rows-[20px_1fr] bg-background">
       {/* Top-Left Ruler Origin Corner */}
-      <div className="flex items-center justify-center border-r border-b border-border bg-[#111114] text-[8px] font-mono text-zinc-500">
+      <div className="flex items-center justify-center border-r border-b border-border bg-card text-[8px] font-mono text-muted-foreground">
         px
       </div>
 
@@ -735,13 +744,13 @@ export function EditorCanvas({
 
         {/* Ruler Coordinate Readout & Zoom Controls */}
         <div
-          className="pointer-events-auto absolute bottom-3 right-3 flex items-center gap-1 rounded-md border border-border bg-card/90 px-1.5 py-1 text-[11px] text-zinc-300 shadow-lg backdrop-blur-sm"
+          className="pointer-events-auto absolute bottom-3 right-3 flex items-center gap-1 rounded-md border border-border bg-card/90 px-1.5 py-1 text-[11px] text-muted-foreground shadow-lg backdrop-blur-sm"
           onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
           {cursorDoc && (
             <>
-              <span className="px-1.5 font-mono text-[10px] tabular-nums text-zinc-400">
+              <span className="px-1.5 font-mono text-[10px] tabular-nums text-muted-foreground">
                 X {cursorDoc.x} Y {cursorDoc.y}
               </span>
               <div className="h-3.5 w-px bg-border" />
@@ -755,7 +764,7 @@ export function EditorCanvas({
             }}
             aria-label="Zoom out"
             title="Zoom out (Ctrl+-)"
-            className="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
           >
             <Minus className="size-3" />
           </button>
@@ -766,7 +775,7 @@ export function EditorCanvas({
               syncCameraAndRulers();
             }}
             title="Zoom to 100% (Ctrl+1)"
-            className="min-w-10.5 rounded px-1 py-0.5 text-center font-mono text-[11px] tabular-nums hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="min-w-10.5 rounded px-1 py-0.5 text-center font-mono text-[11px] tabular-nums hover:bg-accent hover:text-foreground cursor-pointer"
           >
             {zoomPercent}%
           </button>
@@ -778,7 +787,7 @@ export function EditorCanvas({
             }}
             aria-label="Zoom in"
             title="Zoom in (Ctrl+=)"
-            className="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
           >
             <Plus className="size-3" />
           </button>
@@ -790,8 +799,8 @@ export function EditorCanvas({
             title={guidesVisible ? "Hide guides (Ctrl+;)" : "Show guides (Ctrl+;)"}
             className={`flex h-5 items-center gap-1 rounded px-1.5 text-[11px] cursor-pointer ${
               guidesVisible
-                ? "text-cyan-400 hover:bg-zinc-800 hover:text-cyan-300"
-                : "text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+                ? "text-primary hover:bg-accent hover:text-primary"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground"
             }`}
           >
             {guidesVisible ? <Eye className="size-3" /> : <EyeOff className="size-3" />}
@@ -806,7 +815,7 @@ export function EditorCanvas({
             }}
             aria-label="Fit page"
             title="Fit page (Ctrl+0 / Shift+1)"
-            className="flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
           >
             <Maximize2 className="size-3" />
             Fit
