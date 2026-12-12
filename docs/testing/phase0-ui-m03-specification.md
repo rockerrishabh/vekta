@@ -209,7 +209,14 @@ order; opacity is a per-node scalar on the node's own paint only —
 it is **not** an offscreen group composite, and container
 (frame/group) opacity does not inherit into children (documented
 divergence from group-opacity editors; children keep their own
-opacity values). Rect fill: migrate `fill: RgbaColor`
+opacity values). Independent fill/stroke alpha multiplication is
+therefore **not equivalent** to true object-level opacity:
+overlapping fill and stroke regions composite sequentially against
+the backdrop, whereas true object opacity renders the object
+offscreen and blends once. Proper object compositing semantics
+(offscreen pass for self-overlapping paint) are resolved during
+Phase 4; no appearance implementation depends on the simplification
+before then. Rect fill: migrate `fill: RgbaColor`
 → `fill: Option<RgbaColor>` **at schema v3** (v2 objects deserialize
 to `Some`); None = fill disabled. Gradients: deferred assessment
 after solid+stroke passes Phase 4 exit; not committed in Phase 4.
