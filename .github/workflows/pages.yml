@@ -72,7 +72,11 @@ jobs:
       - name: Build static site for GitHub Pages
         shell: pwsh
         run: |
-          $env:VITE_BASE_PATH = "/vekta/"
+          # Custom domain (vekta.rockerrishabh.me) serves the site at
+          # the root, so assets must use base "/" — a "/vekta/" base
+          # 404s every asset on the custom domain (blank page).
+          # VITE_BASE_PATH stays unset here; the env override remains
+          # available for subpath hosting experiments.
           pnpm run build
           foreach ($f in @("src/wasm-pkg/vekta_wasm.d.ts", "src/wasm-pkg/vekta_wasm.js")) {
             if (Select-String -Path $f -Pattern "force_device_loss" -Quiet) {

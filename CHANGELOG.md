@@ -46,7 +46,7 @@ editing/recovery core.
   WASM. OPFS/IndexedDB autosave with honest status labels
   (explicitly _not_ journal recovery; downloads remain the durable
   browser save). Static GitHub Pages playground:
-  <https://rockerrishabh.github.io/vekta/>.
+  <https://vekta.rockerrishabh.me/>.
 - Renderer lifecycle hardening: deterministic `device.destroy()`
   teardown on switch/reattach/unmount/disposal, intent fencing
   against spurious loss handling, event-driven (non-polling)
