@@ -2582,10 +2582,18 @@ export function EditorShell() {
                   layers={view.layers}
                   selection={view.selection}
                   onSelectLayer={(layerId, shiftKey) => {
+                    // Resolve pending inspector edits BEFORE the
+                    // selection-driven engine render (alpha.7 flicker
+                    // fix): the commit lands through the normal
+                    // transaction path first, so no stale-fill frame
+                    // can present. The engine also resolves previews
+                    // defensively on select for non-shell callers.
+                    commitInspectorRef.current?.();
                     engine.toggle_select_node(layerId, shiftKey);
                     refreshViewState();
                   }}
                   onEnterScope={(containerId) => {
+                    commitInspectorRef.current?.();
                     engine.enter_scope(containerId);
                     refreshViewState();
                   }}

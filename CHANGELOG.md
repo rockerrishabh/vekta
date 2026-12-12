@@ -54,6 +54,14 @@ editing/recovery core.
   recovery, and always-on passive lifecycle counters
   (test-hook only in builds that enable it).
 
+### Fixed
+
+- Fill/opacity flicker on reselect: a pending inspector fill preview
+  is now resolved (committed exactly once) before any
+  selection-driven render, the hex/opacity fields share one pending
+  RGBA value, and reselecting a layer never presents stale fill or
+  adds history. Escape still cancels uncommitted previews.
+
 ### Changed
 
 - Legacy (bounded) pages display a surface-aware inspector;
