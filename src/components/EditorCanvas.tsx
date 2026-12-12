@@ -156,9 +156,7 @@ export function EditorCanvas({
   const [zoomPercent, setZoomPercent] = useState<number>(100);
   const zoomPercentRef = useRef(100);
   // Top-level frame labels (DOM overlay, projected from cached rects).
-  const frameRectsRef = useRef<
-    { id: string; name: string; x: number; y: number }[]
-  >([]);
+  const frameRectsRef = useRef<{ id: string; name: string; x: number; y: number }[]>([]);
   const frameLabelsRevRef = useRef(-1);
   const frameLabelsSigRef = useRef("");
   const [frameLabels, setFrameLabels] = useState<
@@ -220,9 +218,7 @@ export function EditorCanvas({
     const rawView = engine.view_state_json();
     const revIndex = rawView.indexOf('"revision":');
     const rev =
-      revIndex >= 0
-        ? Number.parseInt(rawView.slice(revIndex + 11, revIndex + 27), 10)
-        : -1;
+      revIndex >= 0 ? Number.parseInt(rawView.slice(revIndex + 11, revIndex + 27), 10) : -1;
     if (rev !== frameLabelsRevRef.current) {
       frameLabelsRevRef.current = rev;
       try {
