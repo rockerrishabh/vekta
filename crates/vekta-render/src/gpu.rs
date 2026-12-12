@@ -31,6 +31,7 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     scene: Scene,
     pipeline: Option<PipelineTarget>,
+    torn_down: bool,
     #[cfg(not(target_arch = "wasm32"))]
     readback_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
 }
@@ -50,6 +51,7 @@ impl GpuRenderer {
             queue,
             scene: Scene::new(1, 1),
             pipeline: None,
+            torn_down: false,
             #[cfg(not(target_arch = "wasm32"))]
             readback_target: None,
         }
@@ -63,6 +65,29 @@ impl GpuRenderer {
     #[must_use]
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Deterministic teardown: drops the vello pipeline/resources owned
+    /// by this renderer and destroys the WebGPU device so its GPU
+    /// allocations are released immediately instead of lingering until
+    /// the browser reclaims the unreferenced device. Idempotent —
+    /// repeated calls (and later drops) are no-ops.
+    pub fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        self.pipeline = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.readback_target = None;
+        }
+        self.device.destroy();
+    }
+
+    #[must_use]
+    pub fn is_torn_down(&self) -> bool {
+        self.torn_down
     }
 
     fn ensure_pipeline(
@@ -158,6 +183,9 @@ impl GpuRenderer {
         surface_view: &wgpu::TextureView,
         surface_format: wgpu::TextureFormat,
     ) -> Result<(), GpuRenderError> {
+        if self.torn_down {
+            return Ok(());
+        }
         let (w, h) = self.build_scene(doc, active_page, selection, overlays, viewport);
         let _ = self.ensure_pipeline(surface_format, w, h);
         let target = self.pipeline.as_mut().expect("pipeline initialized");
@@ -222,6 +250,9 @@ impl GpuRenderer {
         preview: Option<RectPreview>,
         viewport: &Viewport,
     ) -> Result<(u32, u32, Vec<u8>), GpuRenderError> {
+        if self.torn_down {
+            return Ok((1, 1, vec![0, 0, 0, 0]));
+        }
         let overlays = RenderOverlays {
             preview,
             ..Default::default()

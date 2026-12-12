@@ -32,6 +32,8 @@ wgpu.workspace = true
 workspace = true
 features = [
   "CanvasRenderingContext2d",
+  "CustomEvent",
+  "CustomEventInit",
   "Document",
   "HtmlCanvasElement",
   "ImageData",
