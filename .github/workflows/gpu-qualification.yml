@@ -21,6 +21,7 @@ on:
       - "crates/vekta-wasm/**"
       - "src/components/EditorCanvas.tsx"
       - "tests/ui/editor-workflows.spec.ts"
+      - "tests/ui/renderer-lifecycle.spec.ts"
       - "tests/ui/fixtures.ts"
       - "playwright.config.ts"
       - ".github/workflows/gpu-qualification.yml"
@@ -124,6 +125,7 @@ jobs:
         shell: pwsh
         run: |
           $env:VITE_FAULT_INJECTION = "1"
+          $env:VITE_ENABLE_TEST_HOOKS = "1"
           pnpm run build
 
       - name: Install Playwright Chromium
@@ -133,12 +135,17 @@ jobs:
         shell: pwsh
         run: |
           $env:VEKTA_GPU_SWIFTSHADER = "1"
-          $out = pnpm exec playwright test -g "forced GPU device loss" 2>&1 | Out-String
-          Write-Host $out
-          if ($out -notmatch "1 passed") {
-            throw "GPU qualification test did not pass (skipped, undiscovered, or failed)"
+          $list = pnpm exec playwright test -g "device loss" --list 2>&1 | Out-String
+          Write-Host $list
+          if ($list -notmatch "forced GPU device loss recovers" -or $list -notmatch "idle forced device loss") {
+            throw "GPU qualification test discovery failed (expected both device-loss tests)"
           }
-          Write-Host "GPU qualification PASSED: forced device-loss recovery executed."
+          $out = pnpm exec playwright test -g "device loss" 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "2 passed" -or $out -match "[1-9]\d* skipped") {
+            throw "GPU qualification tests did not both pass (skipped, undiscovered, or failed)"
+          }
+          Write-Host "GPU qualification PASSED: forced + idle device-loss recovery executed."
 
       - name: Upload Playwright failure artifacts
         if: failure()
