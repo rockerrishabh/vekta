@@ -23,7 +23,8 @@ use vekta_core::ops::{
 use vekta_core::{
     CommittedMutation, Document, EditorCommand, EditorSession, EditorViewState, GuideAxis,
     MAX_RECOVERY_BUNDLE_BYTES, MAX_SCENE_BYTES, Node, NodeId, PageSurface, RecoveryRecord,
-    RecoverySnapshot, RgbaColor, Transaction, TransactionSummary, parse_recovery_journal,
+    RecoveryRecordKind, RecoverySnapshot, RgbaColor, Transaction, TransactionSummary,
+    parse_recovery_journal,
 };
 #[cfg(target_arch = "wasm32")]
 use vekta_render::GpuRenderer;
@@ -1952,10 +1953,12 @@ impl VektaWasmEngine {
     /// must never discard the preview and present the stale committed
     /// document for a frame before the frontend's blur-commit lands, so
     /// selection/page-switch/pointer entry points call this BEFORE
-    /// changing selection or starting a gesture. Preview commands were
-    /// validated when set; on the unexpected apply failure the preview
-    /// is dropped rather than breaking the selection change itself.
-    /// Returns whether a transaction was committed.
+    /// changing selection or starting a gesture. Every pending edit is
+    /// committed, explicitly canceled (Escape/undo paths clear without
+    /// resolving), or rejected with an observable error — never silently
+    /// dropped: an apply failure queues an `INSPECTOR_EDIT_REJECTED`
+    /// mutation outcome for the host to surface, and selection still
+    /// proceeds. Returns whether a transaction was committed.
     fn resolve_inspector_preview(&mut self) -> bool {
         let Some(commands) = self.inspector_preview.take() else {
             return false;
@@ -1964,13 +1967,55 @@ impl VektaWasmEngine {
             return false;
         }
         let tx = Transaction::new(self.session.revision(), "Inspector Edit", commands);
-        match self.session.apply_transaction(tx) {
+        match self.session.apply_transaction(tx.clone()) {
             Ok(res) => {
                 self.finalize_committed_mutation(res);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.queue_rejected_preview_outcome(
+                    &tx,
+                    format!("INSPECTOR_EDIT_REJECTED: {error}"),
+                );
+                false
+            }
         }
+    }
+
+    /// Queues an observable rejection outcome for a preview that could
+    /// not be committed. The placeholder summary/record carry
+    /// resulting == base revision (no document change, nothing enters
+    /// the journal); the host distinguishes rejections by the
+    /// `INSPECTOR_EDIT_REJECTED:` render_error prefix.
+    fn queue_rejected_preview_outcome(&mut self, tx: &Transaction, message: String) {
+        let rev = self.session.revision();
+        let summary = TransactionSummary {
+            transaction_id: tx.transaction_id.clone(),
+            base_revision: rev,
+            resulting_revision: rev,
+            label: "Inspector Edit (rejected)".to_string(),
+            created_nodes: Vec::new(),
+            modified_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+        };
+        let recovery_record = RecoveryRecord {
+            document_id: self.session.document().id.clone(),
+            transaction_id: tx.transaction_id.clone(),
+            base_revision: rev,
+            resulting_revision: rev,
+            action: RecoveryRecordKind::ApplyTransaction {
+                transaction: tx.clone(),
+            },
+        };
+        if self.pending_mutation_outcomes.len() >= MAX_PENDING_MUTATION_OUTCOMES {
+            self.pending_mutation_outcomes.pop_front();
+        }
+        self.pending_mutation_outcomes.push_back(MutationOutcome {
+            summary,
+            view: self.session.view_state(),
+            recovery_record,
+            render_error: Some(message),
+        });
     }
 
     /// Clears any active transient Inspector preview and re-renders the committed document.
