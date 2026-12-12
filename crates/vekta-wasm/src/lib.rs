@@ -1999,7 +1999,7 @@ impl VektaWasmEngine {
             deleted_nodes: Vec::new(),
         };
         let recovery_record = RecoveryRecord {
-            document_id: self.session.document().id.clone(),
+            document_id: self.session.document().id,
             transaction_id: tx.transaction_id,
             base_revision: rev,
             resulting_revision: rev,
