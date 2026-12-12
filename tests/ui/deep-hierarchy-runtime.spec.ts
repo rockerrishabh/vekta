@@ -9,10 +9,11 @@ import { expect, getCanvasBox, getLayerOrder, getRevisionNumber, test } from "./
 // parents to the editing scope, so each level draws a frame and then
 // double-clicks its Layers-panel label to enter its scope (the
 // panel's onEnterScope path) before drawing the next.
+// Tracing this multi-minute test adds recorder overhead without
+// diagnostic value beyond the failure snapshot; disable here only.
+// (Playwright requires test.use at the top level, not in a group.)
+test.use({ trace: "off" });
 test.describe("WASM runtime hierarchy spot check", () => {
-  // Tracing this multi-minute test adds recorder overhead without
-  // diagnostic value beyond the failure snapshot; disable here only.
-  test.use({ trace: "off" });
   test("nested frames stop atomically at the depth limit", async ({ editorPage: page }) => {
     // 256 nested creations via trusted input; observed 2.7m idle but
     // >5m under machine load, so the budget is 10m (still bounded).
