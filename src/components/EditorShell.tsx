@@ -2667,6 +2667,17 @@ export function EditorShell() {
                   commitInspectorRef.current?.();
                   setInspectorCollapsed(true);
                 }}
+                tool={tool}
+                onCreateFramePreset={(w, h, name) => {
+                  const eng = engineRef.current;
+                  if (!eng) return;
+                  try {
+                    eng.create_frame_preset(w, h, name ?? null);
+                    handleTransactionCommitted();
+                  } catch (err) {
+                    handleTransactionCommitted(err instanceof Error ? err.message : String(err));
+                  }
+                }}
               />
             </>
           )}
