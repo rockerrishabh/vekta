@@ -43,9 +43,17 @@ The combined UI-overhaul + expanded-M03 milestone is specified in
 Phase 1 workspace UI overhaul (themes, floating tool dock,
 Pages/Layers/inspector redesign), Phase 2 continuous canvas with
 additive schema-v3 page surface modes (legacy documents preserved
-exactly), Phase 3 frame presets, then M03a shape primitives +
-shared appearance, M03b pen/Bézier paths, and M03c text — all
-under the five adopted architecture rules (additive compatibility,
-journal compatibility, inverse completeness, bounded inputs,
-determinism). Dependency consolidation (Phase −1) completed on
-the qualified baseline; see the evidence ledger addendum.
+exactly), Phase 3 frame presets, and Phase 3W experimental web
+support, then M03a shape primitives + shared appearance, M03b
+pen/Bézier paths, and M03c text — all under the five adopted
+architecture rules (additive compatibility, journal compatibility,
+inverse completeness, bounded inputs, determinism). Dependency
+consolidation (Phase −1) completed on the qualified baseline; see
+the evidence ledger addendum.
+
+Status (2026-12-12): Phases 1, 1B, 2, 3, and 3W are implemented and
+merged (PRs #44–#49). `v0.2.0-alpha.7` (UI + continuous-canvas
+overhaul release, schema v3) follows Phase 3W qualification. The
+0.3.0 series is planned to begin at Phase 4 (shape primitives):
+alpha.1 after Phase 4, alpha.2 after pen, alpha.3 after text, and
+alpha.4 at M03 closure.
