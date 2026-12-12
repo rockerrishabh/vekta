@@ -2273,6 +2273,66 @@ impl VektaWasmEngine {
         Ok(page_id.to_string())
     }
 
+    /// Creates a frame of the given size at a predictable visible
+    /// location: centered on the current viewport, cascaded by +24px
+    /// per existing sibling frame (mod 8) so repeated creations do not
+    /// stack invisibly. The new frame becomes the selection.
+    pub fn create_frame_preset(
+        &mut self,
+        width: f64,
+        height: f64,
+        name: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.sync_page_camera();
+        let (css_w, css_h) = self.viewport.css_size();
+        let center = self.viewport.screen_css_to_doc(css_w * 0.5, css_h * 0.5);
+        let parent_id = self.session.editing_scope();
+        let sibling_frames = match self.session.document().nodes.get(&parent_id) {
+            Some(Node::Page(p)) => p
+                .children
+                .iter()
+                .filter(|id| matches!(self.session.document().nodes.get(id), Some(Node::Frame(_))))
+                .count(),
+            Some(Node::Frame(f)) => f
+                .children
+                .iter()
+                .filter(|id| matches!(self.session.document().nodes.get(id), Some(Node::Frame(_))))
+                .count(),
+            Some(Node::Group(g)) => g
+                .children
+                .iter()
+                .filter(|id| matches!(self.session.document().nodes.get(id), Some(Node::Frame(_))))
+                .count(),
+            _ => 0,
+        };
+        let offset = (sibling_frames % 8) as f64 * 24.0;
+        let frame_id = NodeId::new();
+        let tx = Transaction::new(
+            self.session.revision(),
+            "Create Frame",
+            vec![EditorCommand::CreateFrame {
+                id: frame_id,
+                parent_id,
+                name,
+                x: center.x - width / 2.0 + offset,
+                y: center.y - height / 2.0 + offset,
+                width,
+                height,
+                rotation_deg: 0.0,
+                fill: Some(RgbaColor::WHITE),
+                clip_content: true,
+            }],
+        );
+        let res = self
+            .session
+            .apply_transaction(tx)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.finalize_committed_mutation(res);
+        self.session.set_selection(vec![frame_id]);
+        self.render()?;
+        Ok(frame_id.to_string())
+    }
+
     pub fn duplicate_page(&mut self, page_id_str: &str) -> Result<String, JsValue> {
         let source_id: NodeId = serde_json::from_str(&format!("\"{page_id_str}\""))
             .map_err(|e| JsValue::from_str(&format!("invalid page_id: {e}")))?;

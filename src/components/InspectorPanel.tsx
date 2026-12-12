@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
+import type { CanvasTool } from "@/components/EditorCanvas";
+import { FramePresetBrowser, FramePresetSelect } from "@/components/FramePresetBrowser";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { RgbaColor } from "@/generated/editor-command";
@@ -52,6 +54,8 @@ interface InspectorPanelProps {
   onGroup: () => void;
   onUngroup: () => void;
   onCollapse: () => void;
+  tool: CanvasTool;
+  onCreateFramePreset: (width: number, height: number, name?: string) => void;
 }
 
 function formatNum(value: number): string {
@@ -86,6 +90,8 @@ export function InspectorPanel({
   onGroup,
   onUngroup,
   onCollapse,
+  tool,
+  onCreateFramePreset,
 }: InspectorPanelProps) {
   const selectedNode = view.selected_node ?? null;
 
@@ -143,26 +149,29 @@ export function InspectorPanel({
             onDelete={() => onDeleteNodes([selectedNode.id])}
           />
         ) : (
-          <PageInspector
-            key={view.active_page_id}
-            pageId={view.active_page_id}
-            pageName={view.page_name}
-            pageWidth={view.page_width}
-            pageHeight={view.page_height}
-            pageSurface={view.page_surface}
-            pageBackground={view.page_background}
-            guides={view.guides}
-            guidesVisible={view.guides_visible}
-            commitPendingRef={commitPendingRef}
-            onRename={(name) => onRenameNode(view.active_page_id, name)}
-            onResize={(w, h) => onResizePage(view.active_page_id, w, h)}
-            onPreviewResize={(w, h) => onPreviewResizePage(view.active_page_id, w, h)}
-            onBackgroundChange={(rgba) => onSetFill([view.active_page_id], rgba)}
-            onPreviewBackgroundChange={(rgba) => onPreviewSetFill([view.active_page_id], rgba)}
-            onClearPreview={onClearPreview}
-            onToggleGuides={onToggleGuides}
-            onDeleteGuide={(guideId) => onDeleteGuide(view.active_page_id, guideId)}
-          />
+          <>
+            {tool === "frame" && <FramePresetBrowser onCreatePreset={onCreateFramePreset} />}
+            <PageInspector
+              key={view.active_page_id}
+              pageId={view.active_page_id}
+              pageName={view.page_name}
+              pageWidth={view.page_width}
+              pageHeight={view.page_height}
+              pageSurface={view.page_surface}
+              pageBackground={view.page_background}
+              guides={view.guides}
+              guidesVisible={view.guides_visible}
+              commitPendingRef={commitPendingRef}
+              onRename={(name) => onRenameNode(view.active_page_id, name)}
+              onResize={(w, h) => onResizePage(view.active_page_id, w, h)}
+              onPreviewResize={(w, h) => onPreviewResizePage(view.active_page_id, w, h)}
+              onBackgroundChange={(rgba) => onSetFill([view.active_page_id], rgba)}
+              onPreviewBackgroundChange={(rgba) => onPreviewSetFill([view.active_page_id], rgba)}
+              onClearPreview={onClearPreview}
+              onToggleGuides={onToggleGuides}
+              onDeleteGuide={(guideId) => onDeleteGuide(view.active_page_id, guideId)}
+            />
+          </>
         )}
       </div>
     </aside>
@@ -616,20 +625,31 @@ function NodeInspector({
       </div>
 
       {node.kind === "frame" && (
-        <label
-          className={`flex items-center justify-between rounded border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground ${
-            isLocked ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
-          }`}
-        >
-          <span>Clip content</span>
-          <input
-            type="checkbox"
-            checked={Boolean(node.clip_content)}
-            disabled={isLocked}
-            onChange={(e) => onClipChange(e.target.checked)}
-            className="h-3.5 w-3.5 accent-primary cursor-pointer disabled:cursor-not-allowed"
-          />
-        </label>
+        <>
+          <div className="space-y-1">
+            <span className="text-[11px] text-muted-foreground">Preset</span>
+            <FramePresetSelect
+              width={node.width}
+              height={node.height}
+              disabled={isLocked}
+              onApply={(w, h) => onTransformChange({ width: w, height: h })}
+            />
+          </div>
+          <label
+            className={`flex items-center justify-between rounded border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground ${
+              isLocked ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+            }`}
+          >
+            <span>Clip content</span>
+            <input
+              type="checkbox"
+              checked={Boolean(node.clip_content)}
+              disabled={isLocked}
+              onChange={(e) => onClipChange(e.target.checked)}
+              className="h-3.5 w-3.5 accent-primary cursor-pointer disabled:cursor-not-allowed"
+            />
+          </label>
+        </>
       )}
 
       {node.kind === "group" && (

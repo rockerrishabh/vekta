@@ -221,6 +221,10 @@
         "has_children": {
           "type": "boolean"
         },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
         "id": {
           "$ref": "#/$defs/NodeId"
         },
@@ -241,11 +245,28 @@
         "parent_id": {
           "$ref": "#/$defs/NodeId"
         },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double"
+        },
         "selected": {
           "type": "boolean"
         },
         "visible": {
           "type": "boolean"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "description": "Parent-local pose, used for canvas frame-label projection.",
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
         }
       },
       "required": [
@@ -261,7 +282,12 @@
         "visible",
         "effectively_visible",
         "locked",
-        "effectively_locked"
+        "effectively_locked",
+        "x",
+        "y",
+        "width",
+        "height",
+        "rotation_deg"
       ]
     },
     "NodeId": {

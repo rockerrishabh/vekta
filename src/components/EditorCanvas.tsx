@@ -155,6 +155,13 @@ export function EditorCanvas({
   const [cursorStyle, setCursorStyle] = useState<string>("default");
   const [zoomPercent, setZoomPercent] = useState<number>(100);
   const zoomPercentRef = useRef(100);
+  // Top-level frame labels (DOM overlay, projected from cached rects).
+  const frameRectsRef = useRef<{ id: string; name: string; x: number; y: number }[]>([]);
+  const frameLabelsRevRef = useRef(-1);
+  const frameLabelsSigRef = useRef("");
+  const [frameLabels, setFrameLabels] = useState<
+    { id: string; name: string; left: number; top: number }[]
+  >([]);
   const [cursorDoc, setCursorDoc] = useState<{ x: number; y: number } | null>(null);
   const hasFittedInitialPageRef = useRef(false);
 
@@ -205,6 +212,46 @@ export function EditorCanvas({
 
   const syncCameraAndRulers = useCallback(() => {
     const cam = redrawRulers();
+    // Frame labels: refresh cached top-level frame rects only when the
+    // document revision moved (cheap prefix scan; full parse is rare),
+    // then project from cache on every camera sync.
+    const rawView = engine.view_state_json();
+    const revIndex = rawView.indexOf('"revision":');
+    const rev =
+      revIndex >= 0 ? Number.parseInt(rawView.slice(revIndex + 11, revIndex + 27), 10) : -1;
+    if (rev !== frameLabelsRevRef.current) {
+      frameLabelsRevRef.current = rev;
+      try {
+        const view = JSON.parse(rawView) as {
+          layers: {
+            id: string;
+            name: string;
+            kind: string;
+            depth: number;
+            x: number;
+            y: number;
+          }[];
+        };
+        frameRectsRef.current = view.layers
+          .filter((l) => l.kind === "frame" && l.depth === 0)
+          .map((l) => ({ id: l.id, name: l.name, x: l.x, y: l.y }));
+      } catch {
+        frameRectsRef.current = [];
+      }
+    }
+    const projected = frameRectsRef.current.map((f) => ({
+      id: f.id,
+      name: f.name,
+      left: cam.pan_x + f.x * cam.zoom,
+      top: cam.pan_y + f.y * cam.zoom,
+    }));
+    const sig = projected
+      .map((p) => `${p.id}:${Math.round(p.left)},${Math.round(p.top)}`)
+      .join("|");
+    if (sig !== frameLabelsSigRef.current) {
+      frameLabelsSigRef.current = sig;
+      setFrameLabels(projected);
+    }
     const roundedZoom = Math.round(cam.zoom * 100);
     if (zoomPercentRef.current !== roundedZoom) {
       zoomPercentRef.current = roundedZoom;
@@ -224,7 +271,7 @@ export function EditorCanvas({
     } else {
       setCursorDoc((prev) => (prev === null ? prev : null));
     }
-  }, [redrawRulers]);
+  }, [engine, redrawRulers]);
 
   const cancelActiveGesture = useCallback(() => {
     if (!activeGestureRef.current) return;
@@ -760,6 +807,22 @@ export function EditorCanvas({
           onLostPointerCapture={cancelActiveGesture}
           onPointerLeave={handlePointerLeave}
         />
+
+        {/* Frame name labels (DOM overlay projected from cached rects) */}
+        {frameLabels.map((label) => (
+          <div
+            key={label.id}
+            data-frame-label={label.name}
+            className="pointer-events-none absolute z-10 whitespace-nowrap rounded-sm bg-card/80 px-1 py-px text-[10px] leading-tight text-muted-foreground"
+            style={{
+              left: label.left,
+              top: label.top,
+              transform: "translateY(-115%)",
+            }}
+          >
+            {label.name}
+          </div>
+        ))}
 
         {/* Ruler Coordinate Readout & Zoom Controls */}
         <div
