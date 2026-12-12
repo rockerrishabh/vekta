@@ -19,7 +19,7 @@ export interface EditorCanvasHandle {
   syncCamera: () => void;
 }
 
-export type CanvasTool = "select" | "rectangle" | "frame";
+export type CanvasTool = "select" | "hand" | "rectangle" | "frame";
 
 interface EditorCanvasProps {
   engine: VektaWasmEngine;

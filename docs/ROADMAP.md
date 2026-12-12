@@ -35,3 +35,17 @@ Alpha.5 and alpha.6 are publicly released with installer/checksum/SBOM/provenanc
 M03 was blocked until all twelve approved qualification gates were closed. Ten gates are evidenced (milestone phases and blocker defects, automated native dragging, validation regressions, recovery/save fault injection, GPU/CPU recovery including forced device loss, reproducible performance results, published community materials and sample, exact installer/checksum/SBOM/provenance/signing verification for alpha.5 and alpha.6, and both public releases). Gates 3 (physical-human mouse) and 12 (external tester report) were waived on 2026-12-11 with documented rationale on issue #27, which unblocks M03. If an external tester later files a report, or field reports implicate input handling, those gates should be re-opened as follow-ups.
 
 See the release and testing notes in [`docs/testing/`](testing/) for evidence and outstanding limits.
+
+## UI overhaul & expanded M03 (Phase 0 specification complete)
+
+The combined UI-overhaul + expanded-M03 milestone is specified in
+[`docs/testing/phase0-ui-m03-specification.md`](testing/phase0-ui-m03-specification.md):
+Phase 1 workspace UI overhaul (themes, floating tool dock,
+Pages/Layers/inspector redesign), Phase 2 continuous canvas with
+additive schema-v3 page surface modes (legacy documents preserved
+exactly), Phase 3 frame presets, then M03a shape primitives +
+shared appearance, M03b pen/Bézier paths, and M03c text — all
+under the five adopted architecture rules (additive compatibility,
+journal compatibility, inverse completeness, bounded inputs,
+determinism). Dependency consolidation (Phase −1) completed on
+the qualified baseline; see the evidence ledger addendum.
