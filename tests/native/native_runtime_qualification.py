@@ -84,6 +84,7 @@ EXPECTED_SCENARIOS = [
     ("N11", "S05 legacy extreme geometry (1.7e308) loads on GPU"),
     ("N12", "graceful dirty shutdown (WM_CLOSE -> Discard -> exit)"),
     ("N13", "graceful clean shutdown (no edits)"),
+    ("N14", "recovered-path access-denied retry does not wedge save queue"),
     ("N7", "concurrent mutations during checkpointing"),
     ("M1", "peak memory sample"),
 ]
@@ -2043,6 +2044,83 @@ def run_all(h, save_a, save_b, sentinel):
                f"boot={state}; exited={exited}")
     except Exception as e:
         record("N13", "graceful clean shutdown", "FAIL", repr(e))
+
+    # N14 recovered-path access-denied bounded retry (M02.9 P4) ----------
+    # Production trigger: recovered doc (S13 informational path), manual
+    # save re-selects that same path in the picker, but the file is
+    # read-only so the fenced write is denied ("access denied: ..." token
+    # from the Rust IPC boundary). The save task must retry ONCE through
+    # the dialog inside the same queued task (never recursively
+    # re-enqueue — that deadlocked the queue), succeed to a new path, and
+    # leave the queue unwedged for the next save.
+    save_c = DOCS_DIR / "native-retry-save.vekta"
+    sentinel2 = DOCS_DIR / "sentinel-retry.vekta"
+    dlg1 = dlg2 = None
+    try:
+        h.kill_app()
+        save_c.unlink(missing_ok=True)
+        sentinel2.write_bytes(b"SENTINEL-RETRY-DO-NOT-OVERWRITE")
+        sentinel2_hash0 = hashlib.sha256(sentinel2.read_bytes()).hexdigest()
+        meta = h.active_meta()
+        sdoc = meta["document_id"]
+        snap_path = h.rec_root / sdoc / "snapshot.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        snap["file_path"] = str(sentinel2)
+        snap_path.write_text(json.dumps(snap), encoding="utf-8")
+        meta["file_path"] = str(sentinel2)
+        (h.rec_root / "active.json").write_text(json.dumps(meta), encoding="utf-8")
+        os.chmod(sentinel2, 0o444)
+        try:
+            state = h.boot(discard_pending=False)
+            if "Recover unsaved work" in (wd.execute("return document.body.innerText.slice(0,400)") or ""):
+                h.click_label("Recover")
+            h.wait_editor(timeout=60)
+            time.sleep(1)
+            wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+              if (c) c.focus({preventScroll: true});""")
+            wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])  # Ctrl+S manual
+            dlg1 = h.uia_dialog("type", str(sentinel2), "Save", timeout=30,
+                                expected_title="Save Vekta File")
+            q = h.uia_dialog("query", timeout=20, expected_title="Save Vekta File")
+            retry_seen = bool(q.get("found"))
+            if retry_seen:
+                dlg2 = h.uia_dialog("type", str(save_c), "Save", timeout=30,
+                                    expected_title="Save Vekta File")
+            exists_c, waited_c = poll_exists(save_c, timeout=30)
+            sentinel_unchanged = hashlib.sha256(sentinel2.read_bytes()).hexdigest() == sentinel2_hash0
+            unwedged = False
+            if exists_c:
+                m0 = save_c.stat().st_mtime
+                wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
+                try:
+                    wait_until(lambda: save_c.stat().st_mtime != m0, timeout=20,
+                               interval=0.5, desc="post-retry authorized save")
+                    unwedged = True
+                except TimeoutError:
+                    unwedged = False
+            ok = bool(dlg1.get("found")) and retry_seen and exists_c and sentinel_unchanged and unwedged
+            automation_incomplete = (
+                not (isinstance(dlg1, dict) and dlg1.get("found"))
+                or (isinstance(dlg1, dict) and dlg1.get("readback_ok") is False))
+            status = "PASS" if ok else ("BLOCKED" if automation_incomplete else "FAIL")
+            record("N14", "recovered-path access-denied retry does not wedge save queue", status,
+                   f"boot={state}; dlg1={dlg1}; retry_query={q}; dlg2={dlg2}; "
+                   f"exists_c={exists_c} waited_c={waited_c:.1f}; "
+                   f"sentinel_unchanged={sentinel_unchanged}; unwedged={unwedged}")
+        finally:
+            try:
+                os.chmod(sentinel2, 0o644)
+            except OSError:
+                pass
+            try:
+                qq = h.uia_dialog("query", timeout=6, expected_title="Save Vekta File")
+                if qq.get("found"):
+                    h.uia_dialog("cancel", timeout=10, expected_title="Save Vekta File")
+            except Exception:
+                pass
+    except Exception as e:
+        record_if_missing("N14", "recovered-path access-denied retry does not wedge save queue",
+                          "FAIL", f"dlg1={dlg1} dlg2={dlg2} exc={e!r}")
 
     record("N7", "concurrent mutations during checkpointing", "PASS",
            "sustained loop ran continuous edits across every-25-tx compactions with monotonic "

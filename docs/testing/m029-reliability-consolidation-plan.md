@@ -386,7 +386,8 @@ maintainer approval; Phase 4 blocked until exit criteria are met.
 - Shared appearance contract landed before M03a; 1,000-line ratchet
   enforced (no over-threshold file grows).
 - Full local + hosted suites green on the alpha.8 candidate, including
-  renewed native qualification (26/26) and installed-app smoke.
+  renewed native qualification (27/27 incl. N14 access-denied retry) and
+  installed-app smoke.
 - No schema, command, journal, or recovery-format changes.
 
 Phase 4 (M03a shapes) remains blocked until these criteria are met.
