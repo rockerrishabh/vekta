@@ -1,0 +1,239 @@
+{
+  "probe": "dpi-scaling",
+  "created_at": "2026-12-13T15:29:57+05:30",
+  "original_applied_dpi": 120,
+  "results": [
+    {
+      "requested_scale": 100,
+      "environment": {
+        "applied_dpi": 96,
+        "windows_scale_percent": 100,
+        "webview2_runtime": "158.0.4370.61",
+        "edge_llm_note": "WebView2 startup LLM-capability messages, when present, are upstream runtime capability diagnostics requiring no application change; this harness does not filter WebView2 stderr/stdout.",
+        "webview": {
+          "canvas_backing_height": 1000,
+          "canvas_backing_width": 1123,
+          "canvas_css_height": 800,
+          "canvas_css_width": 898,
+          "devicePixelRatio": 1.25,
+          "inner_height": 844,
+          "inner_width": 1400
+        }
+      },
+      "dpr": 1.25,
+      "backing_ratio": 1.2506,
+      "draw_attempts": 2,
+      "inspector_size": {
+        "h": 103.8961,
+        "w": 166.2338,
+        "x": 212.987,
+        "y": 154.5455,
+        "zoom_pct": 96
+      },
+      "size_error_css_px": 0.4,
+      "screenshot": "C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\dpi-probe-20261213T152906\\dpi-scale-100.png",
+      "alignment_center_error_px": 5.1,
+      "alignment_max_error_px": 5.1,
+      "span_x_px": 184,
+      "span_y_px": 114,
+      "expected_span_px": [200.0, 125.0],
+      "dialog_query": {
+        "presentOnly": true,
+        "found": true,
+        "dialog_pid": 8588,
+        "title_matched": true,
+        "found_at": "2026-12-13T15:29:16.7780694+05:30",
+        "mode": "query",
+        "title": "Save Vekta File"
+      },
+      "dialog_cancel": {
+        "found_at": "2026-12-13T15:29:17.9282108+05:30",
+        "title": "Save Vekta File",
+        "dialog_pid": 8588,
+        "found": true,
+        "clicked": "ESC-fallback",
+        "mode": "cancel",
+        "title_matched": true,
+        "dismissed": true,
+        "dismissed_at": "2026-12-13T15:29:18.2920631+05:30"
+      },
+      "verdict": "BLOCKED",
+      "reason": "effective DPR 1.25 != requested 1.0 (session scaling may require sign-out)"
+    },
+    {
+      "requested_scale": 125,
+      "environment": {
+        "applied_dpi": 120,
+        "windows_scale_percent": 125,
+        "webview2_runtime": "158.0.4370.61",
+        "edge_llm_note": "WebView2 startup LLM-capability messages, when present, are upstream runtime capability diagnostics requiring no application change; this harness does not filter WebView2 stderr/stdout.",
+        "webview": {
+          "canvas_backing_height": 1000,
+          "canvas_backing_width": 1123,
+          "canvas_css_height": 800,
+          "canvas_css_width": 898,
+          "devicePixelRatio": 1.25,
+          "inner_height": 844,
+          "inner_width": 1400
+        }
+      },
+      "dpr": 1.25,
+      "backing_ratio": 1.2506,
+      "draw_attempts": 2,
+      "inspector_size": {
+        "h": 103.8961,
+        "w": 166.2338,
+        "x": 212.987,
+        "y": 154.5455,
+        "zoom_pct": 96
+      },
+      "size_error_css_px": 0.4,
+      "screenshot": "C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\dpi-probe-20261213T152906\\dpi-scale-125.png",
+      "alignment_center_error_px": 5.1,
+      "alignment_max_error_px": 5.1,
+      "span_x_px": 184,
+      "span_y_px": 114,
+      "expected_span_px": [200.0, 125.0],
+      "dialog_query": {
+        "presentOnly": true,
+        "found": true,
+        "dialog_pid": 17896,
+        "title_matched": true,
+        "found_at": "2026-12-13T15:29:29.4775235+05:30",
+        "mode": "query",
+        "title": "Save Vekta File"
+      },
+      "dialog_cancel": {
+        "found_at": "2026-12-13T15:29:30.6236732+05:30",
+        "title": "Save Vekta File",
+        "dialog_pid": 17896,
+        "found": true,
+        "clicked": "ESC-fallback",
+        "mode": "cancel",
+        "title_matched": true,
+        "dismissed": true,
+        "dismissed_at": "2026-12-13T15:29:30.9835843+05:30"
+      },
+      "verdict": "PASS"
+    },
+    {
+      "requested_scale": 150,
+      "environment": {
+        "applied_dpi": 144,
+        "windows_scale_percent": 150,
+        "webview2_runtime": "158.0.4370.61",
+        "edge_llm_note": "WebView2 startup LLM-capability messages, when present, are upstream runtime capability diagnostics requiring no application change; this harness does not filter WebView2 stderr/stdout.",
+        "webview": {
+          "canvas_backing_height": 1000,
+          "canvas_backing_width": 1123,
+          "canvas_css_height": 800,
+          "canvas_css_width": 898,
+          "devicePixelRatio": 1.25,
+          "inner_height": 844,
+          "inner_width": 1400
+        }
+      },
+      "dpr": 1.25,
+      "backing_ratio": 1.2506,
+      "draw_attempts": 2,
+      "inspector_size": {
+        "h": 103.8961,
+        "w": 166.2338,
+        "x": 212.987,
+        "y": 154.5455,
+        "zoom_pct": 96
+      },
+      "size_error_css_px": 0.4,
+      "screenshot": "C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\dpi-probe-20261213T152906\\dpi-scale-150.png",
+      "alignment_center_error_px": 5.1,
+      "alignment_max_error_px": 5.1,
+      "span_x_px": 184,
+      "span_y_px": 114,
+      "expected_span_px": [200.0, 125.0],
+      "dialog_query": {
+        "presentOnly": true,
+        "found": true,
+        "dialog_pid": 11492,
+        "title_matched": true,
+        "found_at": "2026-12-13T15:29:42.2503220+05:30",
+        "mode": "query",
+        "title": "Save Vekta File"
+      },
+      "dialog_cancel": {
+        "found_at": "2026-12-13T15:29:43.3900683+05:30",
+        "title": "Save Vekta File",
+        "dialog_pid": 11492,
+        "found": true,
+        "clicked": "ESC-fallback",
+        "mode": "cancel",
+        "title_matched": true,
+        "dismissed": true,
+        "dismissed_at": "2026-12-13T15:29:43.7481996+05:30"
+      },
+      "verdict": "BLOCKED",
+      "reason": "effective DPR 1.25 != requested 1.5 (session scaling may require sign-out)"
+    },
+    {
+      "requested_scale": 200,
+      "environment": {
+        "applied_dpi": 192,
+        "windows_scale_percent": 200,
+        "webview2_runtime": "158.0.4370.61",
+        "edge_llm_note": "WebView2 startup LLM-capability messages, when present, are upstream runtime capability diagnostics requiring no application change; this harness does not filter WebView2 stderr/stdout.",
+        "webview": {
+          "canvas_backing_height": 1000,
+          "canvas_backing_width": 1123,
+          "canvas_css_height": 800,
+          "canvas_css_width": 898,
+          "devicePixelRatio": 1.25,
+          "inner_height": 844,
+          "inner_width": 1400
+        }
+      },
+      "dpr": 1.25,
+      "backing_ratio": 1.2506,
+      "draw_attempts": 1,
+      "inspector_size": {
+        "h": 103.8961,
+        "w": 166.2338,
+        "x": 212.987,
+        "y": 154.5455,
+        "zoom_pct": 96
+      },
+      "size_error_css_px": 0.4,
+      "screenshot": "C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\dpi-probe-20261213T152906\\dpi-scale-200.png",
+      "alignment_center_error_px": 5.1,
+      "alignment_max_error_px": 5.1,
+      "span_x_px": 184,
+      "span_y_px": 114,
+      "expected_span_px": [200.0, 125.0],
+      "dialog_query": {
+        "presentOnly": true,
+        "found": true,
+        "dialog_pid": 11484,
+        "title_matched": true,
+        "found_at": "2026-12-13T15:29:54.0203741+05:30",
+        "mode": "query",
+        "title": "Save Vekta File"
+      },
+      "dialog_cancel": {
+        "found_at": "2026-12-13T15:29:55.1640744+05:30",
+        "title": "Save Vekta File",
+        "dialog_pid": 11484,
+        "found": true,
+        "clicked": "ESC-fallback",
+        "mode": "cancel",
+        "title_matched": true,
+        "dismissed": true,
+        "dismissed_at": "2026-12-13T15:29:55.5051721+05:30"
+      },
+      "verdict": "BLOCKED",
+      "reason": "effective DPR 1.25 != requested 2.0 (session scaling may require sign-out)"
+    }
+  ],
+  "notes": [
+    "DPR expectations assume PerMonitorV2 awareness (tao runtime; app manifest declares none).",
+    "BLOCKED means session scaling did not follow the registry value (likely requires sign-out); not an app pass.",
+    "Edge LLM startup messages are upstream WebView2 capability diagnostics; this probe does not suppress them."
+  ]
+}
