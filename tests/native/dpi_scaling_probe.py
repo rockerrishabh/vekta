@@ -88,8 +88,17 @@ def measure(h, scale):
         px = im.load()
         xs, ys = [], []
         step = 2
-        for yy in range(0, im.height, step):
-            for xx in range(0, im.width, step):
+        # Restrict to the canvas ROI (physical px, inset past rulers/
+        # guides): blue guide lines elsewhere in the window otherwise
+        # dominate the bbox (diagnosed: identical 877px error at all
+        # scales before this fix).
+        dpr0 = result["dpr"] or 1.0
+        roi_x0 = int(rect["x"] * dpr0) + 24
+        roi_y0 = int(rect["y"] * dpr0) + 24
+        roi_x1 = int((rect["x"] + rect["w"]) * dpr0) - 24
+        roi_y1 = int((rect["y"] + rect["h"]) * dpr0) - 24
+        for yy in range(max(0, roi_y0), min(im.height, roi_y1), step):
+            for xx in range(max(0, roi_x0), min(im.width, roi_x1), step):
                 r, g, b = px[xx, yy]
                 if b > 180 and b > r + 60 and g > r + 20:
                     xs.append(xx)
