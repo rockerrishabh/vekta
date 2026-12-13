@@ -326,9 +326,6 @@ export function EditorShell() {
   const autosaveEnabledRef = useRef(false);
   const createdAtUnixMsRef = useRef<number | null>(null);
   const saveLockRef = useRef<Promise<boolean>>(Promise.resolve(false));
-  const executeSerializedSaveRef = useRef<
-    ((forceSaveAs: boolean, isAutosave: boolean) => Promise<boolean>) | null
-  >(null);
   const lifecycleLockRef = useRef<Promise<void>>(Promise.resolve());
   const engineRef = useRef<VektaWasmEngine | null>(null);
   const sessionGenerationRef = useRef("");
@@ -806,6 +803,15 @@ export function EditorShell() {
           }
         }
 
+        // Bounded in-task retry loop (M02.9 P4): the recovered-path
+        // access-denied retry re-enters target resolution (picker)
+        // WITHIN this queued task — it must never re-enqueue, which
+        // deadlocked (inner task chained on the outer task's own
+        // promise). One explicit owner (this task) and at most one
+        // retry. Picker execution lives inside the error boundary;
+        // failures are classified by phase: picker / serialize /
+        // persist. Cancellation (picker returns null) is silent and
+        // leaves the document untouched.
         let targetPath =
           retryOptions?.targetPath ?? (forceSaveAs ? null : currentFilePathRef.current);
         let expectedFingerprint =
@@ -814,107 +820,128 @@ export function EditorShell() {
             : forceSaveAs
               ? null
               : currentFileFingerprintRef.current;
-        if (!targetPath) {
-          if (isAutosave) {
-            return false;
-          }
-          targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
-          if (!targetPath) {
-            // Canceled file picker leaves current document & undo history intact.
-            return false;
-          }
-          if (!isSameDocument()) {
-            return false;
-          }
-          expectedFingerprint = null;
-        }
-
-        try {
-          const docJson = eng.export_document_json();
-          const effectiveCreatedAt = forceSaveAs ? null : createdAtUnixMsRef.current;
-          const snapJson = eng.export_snapshot_json(
-            targetPath,
-            effectiveCreatedAt !== null ? BigInt(effectiveCreatedAt) : null,
-          );
-          const saved = await saveVektaDocumentNative({
-            path: targetPath,
-            documentJson: docJson,
-            snapshotJson: snapJson,
-            existingCreatedAt: effectiveCreatedAt,
-            generation: generationAtStart,
-            expectedFingerprint,
-            overwriteConfirmed: retryOptions?.overwriteConfirmed ?? false,
-            overwriteFingerprint: retryOptions?.overwriteFingerprint ?? null,
-          });
-          if (saved.status === "conflict") {
-            lastSaveConflictRef.current = true;
-            setPendingFileConflict({
-              path: targetPath,
-              expectedFingerprint,
-              currentFingerprint: saved.current_fingerprint,
-            });
-            setStatusError(
-              `Save was not written because "${targetPath}" changed outside Vekta. Choose Reload, Save As, or confirm Overwrite.`,
-            );
-            return false;
-          }
-          if (!isSameDocument()) {
-            return false;
-          }
-          eng.mark_saved(BigInt(saved.saved.saved_revision), saved.saved.title);
-          if (saved.status === "saved") {
-            eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved.saved_revision));
-            txSinceCheckpointRef.current = 0;
-            setRecoveryError(null);
-            setStatusError(null);
-          } else {
-            setRecoveryError(saved.warning);
-            setStatusError(
-              `Saved "${saved.saved.path}" at revision ${saved.saved.saved_revision}, but recovery checkpointing failed: ${saved.warning}`,
-            );
-          }
-          createdAtUnixMsRef.current = saved.saved.created_at_unix_ms;
-          currentFilePathRef.current = saved.saved.path;
-          currentFileFingerprintRef.current = saved.fingerprint;
-          setCurrentFilePath(saved.saved.path);
-          setRecoveredFilePath(null);
-          setCurrentFileFingerprint(saved.fingerprint);
-          setCreatedAtUnixMs(saved.saved.created_at_unix_ms);
-          setPendingFileConflict(null);
-          setConfirmConflictReload(false);
-          if (degradedOriginalRef.current) {
-            setShowRetireOriginalPrompt(true);
-          }
-          syncViewFromEngine(eng);
-          return true;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (message.includes("access denied") && targetPath === recoveredFilePathRef.current) {
-            // S13: the historical recovered path is informational only and
-            // is not an authorized save destination. Drop it as a target;
-            // a manual save retries through the native dialog (which
-            // grants authorization), while autosave silently stops
-            // targeting it (edits remain safe in crash recovery).
-            currentFilePathRef.current = null;
-            setCurrentFilePath(null);
-            currentFileFingerprintRef.current = null;
-            setCurrentFileFingerprint(null);
-            if (!isAutosave) {
-              return executeSerializedSaveRef.current?.(false, false) ?? Promise.resolve(false);
+        let overwriteConfirmed = retryOptions?.overwriteConfirmed ?? false;
+        let overwriteFingerprint = retryOptions?.overwriteFingerprint ?? null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let phase: "picker" | "serialize" | "persist" = "picker";
+          try {
+            if (!targetPath) {
+              if (isAutosave) {
+                return false;
+              }
+              targetPath = await pickSaveVektaPath(currentView.title || "Untitled");
+              if (!targetPath) {
+                // Canceled file picker leaves current document & undo history intact.
+                return false;
+              }
+              if (!isSameDocument()) {
+                return false;
+              }
+              expectedFingerprint = null;
             }
+
+            phase = "serialize";
+            const docJson = eng.export_document_json();
+            const effectiveCreatedAt = forceSaveAs ? null : createdAtUnixMsRef.current;
+            const snapJson = eng.export_snapshot_json(
+              targetPath,
+              effectiveCreatedAt !== null ? BigInt(effectiveCreatedAt) : null,
+            );
+            phase = "persist";
+            const saved = await saveVektaDocumentNative({
+              path: targetPath,
+              documentJson: docJson,
+              snapshotJson: snapJson,
+              existingCreatedAt: effectiveCreatedAt,
+              generation: generationAtStart,
+              expectedFingerprint,
+              overwriteConfirmed,
+              overwriteFingerprint,
+            });
+            if (saved.status === "conflict") {
+              lastSaveConflictRef.current = true;
+              setPendingFileConflict({
+                path: targetPath,
+                expectedFingerprint,
+                currentFingerprint: saved.current_fingerprint,
+              });
+              setStatusError(
+                `Save was not written because "${targetPath}" changed outside Vekta. Choose Reload, Save As, or confirm Overwrite.`,
+              );
+              return false;
+            }
+            if (!isSameDocument()) {
+              return false;
+            }
+            eng.mark_saved(BigInt(saved.saved.saved_revision), saved.saved.title);
+            if (saved.status === "saved") {
+              eng.ack_journal_revision(currentView.document_id, BigInt(saved.saved.saved_revision));
+              txSinceCheckpointRef.current = 0;
+              setRecoveryError(null);
+              setStatusError(null);
+            } else {
+              setRecoveryError(saved.warning);
+              setStatusError(
+                `Saved "${saved.saved.path}" at revision ${saved.saved.saved_revision}, but recovery checkpointing failed: ${saved.warning}`,
+              );
+            }
+            createdAtUnixMsRef.current = saved.saved.created_at_unix_ms;
+            currentFilePathRef.current = saved.saved.path;
+            currentFileFingerprintRef.current = saved.fingerprint;
+            setCurrentFilePath(saved.saved.path);
+            setRecoveredFilePath(null);
+            setCurrentFileFingerprint(saved.fingerprint);
+            setCreatedAtUnixMs(saved.saved.created_at_unix_ms);
+            setPendingFileConflict(null);
+            setConfirmConflictReload(false);
+            if (degradedOriginalRef.current) {
+              setShowRetireOriginalPrompt(true);
+            }
+            syncViewFromEngine(eng);
+            return true;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (message.includes("access denied") && targetPath === recoveredFilePathRef.current) {
+              // S13: the historical recovered path is informational only and
+              // is not an authorized save destination. Drop it as a target.
+              // A manual save retries ONCE through the native dialog within
+              // this same queued task (bounded loop above — never a
+              // recursive re-enqueue, which deadlocked the save queue);
+              // autosave silently stops targeting it (edits remain safe in
+              // crash recovery).
+              currentFilePathRef.current = null;
+              setCurrentFilePath(null);
+              currentFileFingerprintRef.current = null;
+              setCurrentFileFingerprint(null);
+              if (!isAutosave && attempt === 0) {
+                targetPath = null;
+                expectedFingerprint = null;
+                overwriteConfirmed = false;
+                overwriteFingerprint = null;
+                continue;
+              }
+              if (!isAutosave) {
+                setStatusError(
+                  `Save failed: access denied for "${targetPath}". Choose a different location.`,
+                );
+              }
+              return false;
+            }
+            setStatusError(
+              phase === "picker"
+                ? `Save dialog could not be opened: ${message}`
+                : phase === "serialize"
+                  ? `Save failed while preparing the document: ${message}`
+                  : `Save failed: ${message}`,
+            );
             return false;
           }
-          setStatusError(message);
-          return false;
-        }
+        } // for attempt loop (bounded retry; success/conflict return above)
+        return false;
       });
     },
     [enqueueSave, syncViewFromEngine],
   );
-
-  useEffect(() => {
-    executeSerializedSaveRef.current = executeSerializedSave;
-  }, [executeSerializedSave]);
 
   const scheduleAutosaveIfEligible = useCallback(() => {
     cancelPendingAutosave();
@@ -1238,7 +1265,17 @@ export function EditorShell() {
       return;
     }
 
-    const chosenPath = await pickOpenVektaPath();
+    let chosenPath: string | null;
+    try {
+      chosenPath = await pickOpenVektaPath();
+    } catch (err) {
+      // Picker execution inside the error boundary (M02.9 P4): dialog
+      // failures surface as status errors, never unhandled rejections.
+      setStatusError(
+        `Open dialog could not be opened: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
     if (!chosenPath) {
       // Canceled picker leaves current document & undo history intact.
       return;

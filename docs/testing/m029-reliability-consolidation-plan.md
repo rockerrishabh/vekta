@@ -158,6 +158,58 @@ PR #51** = addressed there, needs locking tests only.
   indicator or advance saved revision; download still works; reopening
   the downloaded file in a fresh context shows the edits.
 
+#### Browser file-saving semantics (P2/P3 expansion, maintainer-confirmed defect)
+
+Confirmed additional defect: Save and Save As currently execute the
+same download branch, ignoring `forceSaveAs`. Correct semantics via
+the File System Access API where supported:
+
+- `showSaveFilePicker()` / `showOpenFilePicker()` where supported
+  (secure contexts; Chromium-family). Retain the authorized
+  `FileSystemFileHandle` for the current document (stored by document
+  ID in IndexedDB; handles are structured-cloneable there).
+- Save updates the existing authorized file; Save As requests a new
+  destination; first Save of an untitled document behaves as Save As.
+- `mark_saved` + journal ack only after the writable stream's
+  `close()` resolves successfully (true persistence confirmation,
+  mirroring the native fenced write).
+- Save As cancel/failure preserves the original handle, document
+  identity, and dirty state; nothing is mutated on cancel.
+- Transient user activation: pickers are only invoked from user-gesture
+  entry points (menu/keyboard within the activation window); autosave
+  never invokes a picker. Permission states are queried
+  (`queryPermission`) and re-requested (`requestPermission`) only
+  inside activation; revocation surfaces as an explicit status error
+  and falls back to Save As prompting on next manual save.
+- External modification: before writing, fingerprint the target via
+  `handle.getFile()` (size + lastModified, captured at save/open) and
+  refuse to overwrite silently on mismatch — surface the same
+  conflict choice as native (reload / save-as / overwrite), keeping
+  dirty state. (Fingerprinting limits per finding 9 apply: detection,
+  not atomic CAS.)
+- Session-generation fencing: capture generation at save start;
+  re-verify document identity + generation before `mark_saved` and
+  after every await (picker, write); stale completions never ack.
+- Stale handles never carry across New/Open/recovered transitions:
+  the stored handle is keyed by document ID and dropped whenever the
+  document identity changes.
+- Unsupported browsers: explicitly labeled **Download Copy** fallback
+  (menu label + status text make clear it is a copy, not a save);
+  never marks saved, never acks the journal as persisted, dirty state
+  preserved. OPFS/IndexedDB autosave stays independent of user-visible
+  file saving in all paths.
+- Archive bytes still come from the authoritative Rust implementation
+  (`export_archive_bytes`); native Tauri saving is untouched.
+
+Acceptance (Playwright, Chromium FSAccess-capable): stub/real
+`showSaveFilePicker` flow — first Save prompts and persists (file
+content reopens identical); repeated Save writes same handle without
+prompting; Save As prompts and rebinds; cancel Save As preserves
+handle+dirty; denied permission surfaces error without state change;
+external modification detected (no silent overwrite); New/Open clears
+handle binding; unsupported-browser fallback labeled Download Copy and
+never clears dirty.
+
 ### 3. Browser autosave lacks generation fencing and serialization — CONFIRMED
 
 - Source: `scheduleBrowserAutosave` + `saveBrowserAutosave` /
@@ -386,7 +438,8 @@ maintainer approval; Phase 4 blocked until exit criteria are met.
 - Shared appearance contract landed before M03a; 1,000-line ratchet
   enforced (no over-threshold file grows).
 - Full local + hosted suites green on the alpha.8 candidate, including
-  renewed native qualification (26/26) and installed-app smoke.
+  renewed native qualification (27/27 incl. N14 access-denied retry) and
+  installed-app smoke.
 - No schema, command, journal, or recovery-format changes.
 
 Phase 4 (M03a shapes) remains blocked until these criteria are met.

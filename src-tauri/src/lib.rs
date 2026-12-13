@@ -16,7 +16,8 @@ use vekta_core::{
 
 use crate::storage::{
     FencedSaveResult, LoadedVektaFile, PendingRecoveryBundle, RecoveryStore, SavedVektaFile,
-    ensure_vekta_extension, fingerprint_file, open_vekta_file, save_vekta_file_with_assets_fenced,
+    StorageError, ensure_vekta_extension, fingerprint_file, open_vekta_file,
+    save_vekta_file_with_assets_fenced,
 };
 
 type DocAssets = BTreeMap<String, (String, Vec<u8>)>;
@@ -316,7 +317,15 @@ fn save_vekta_document(
         expected_fingerprint.as_deref(),
         overwrite_confirmed.then_some(overwrite_fingerprint.as_deref()),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| match e {
+        // Stable ASCII token for the frontend save-retry taxonomy
+        // (M02.9 P4): OS io messages are locale-dependent, so the
+        // PermissionDenied kind is classified here at the IPC boundary.
+        StorageError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("access denied: {io_err}")
+        }
+        other => other.to_string(),
+    })?;
     let (saved, fingerprint) = match result {
         FencedSaveResult::Conflict {
             current_fingerprint,
