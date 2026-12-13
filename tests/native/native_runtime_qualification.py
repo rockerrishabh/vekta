@@ -7,22 +7,36 @@ actions for editing, in-webview JS for DOM observation, the app's own
 Tauri IPC surface (window.__TAURI_INTERNALS__.invoke) for admission
 checks, and Windows UI Automation for native file dialogs.
 
-Isolation: WebView2 user data is redirected via LOCALAPPDATA;
-recovery documents are tracked by directory diff under the real app
-data recovery root (Tauri's app_data_dir ignores APPDATA overrides)
-and only test-created directories are removed at the end.
+Isolation (M02.9 P1): each run gets a unique run ID and its own
+ISO directory (WebView2 LOCALAPPDATA/APPDATA + dialog artifacts);
+the real Tauri app must not be running (the harness refuses to share
+the machine with a foreign instance and only ever signals processes
+it launched). Recovery documents are tracked by directory diff under
+the real app data recovery root (Tauri's app_data_dir ignores APPDATA
+overrides) and only test-created directories are removed at the end.
 
-Writes a JSON results file and prints PASS/FAIL/NOTRUN lines.
-Exit code 0 = harness completed (see results for FAILs), 1 = harness
-itself failed (driver/session could not be established).
+Evidence: every record is timestamped; each run writes an immutable
+per-run artifact under tests/native/evidence/<run-id>.json plus the
+latest-run pointer at native-qualification-results.json. Cleanup runs
+after evidence is persisted and can never discard it.
+
+Exit codes (strict): 0 = every expected scenario PASS; 1 = any FAIL
+(application assertion failed); 2 = any BLOCKED/INFRA (dialog
+automation, driver/session, interruption, or cleanup failure — the
+run could not establish a trustworthy verdict); 3 = no FAIL/BLOCKED
+but some scenarios NOTRUN. No automatic retries: a failure is never
+rerun into green.
 """
 
 import argparse
 import ctypes
+import datetime
 import hashlib
 import json
 import os
 import pathlib
+import platform
+import signal
 import subprocess
 import sys
 import time
@@ -30,19 +44,77 @@ import urllib.error
 import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-ISO = pathlib.Path(os.environ.get("VEKTA_NATIVE_ISO",
-                                  r"C:\Users\rockerrishabh\AppData\Local\Temp\opencode\vekta-native-iso"))
+BASE_ISO = pathlib.Path(os.environ.get("VEKTA_NATIVE_ISO",
+                                       r"C:\Users\rockerrishabh\AppData\Local\Temp\opencode\vekta-native-iso"))
+ISO = BASE_ISO
 DOCS_DIR = ISO / "docs"
 RESULTS_PATH = REPO / "tests" / "native" / "native-qualification-results.json"
+EVIDENCE_DIR = REPO / "tests" / "native" / "evidence"
 BASE = "http://127.0.0.1:4444"
 MAX_SUSTAINED = 1400
 
 RESULTS = []
+RUN_ID = "unassigned"
+RUN_META = {}
+
+# Stable scenario identities: exactly these 26 records are expected on
+# every full run (padding emits NOTRUN for any not reached).
+EXPECTED_SCENARIOS = [
+    ("N0", "session boot + pre-existing recovery handling"),
+    ("A1", "native draw 3 rectangles"),
+    ("A2", "native layer-row drag reorder (HTML5 DnD handlers)"),
+    ("A3", "keyboard ownership (Space button vs pan)"),
+    ("A4", "inspector preview runtime (no commit, Escape restores)"),
+    ("A5", "native Save As via file dialog"),
+    ("A6", "Ctrl+S writes authorized file without dialog"),
+    ("A7", "graceful close of saved document"),
+    ("A8", "native reopen existing file (Ctrl+O)"),
+    ("B0", "fresh document for sustained phase"),
+    ("N1", "sustained editing + checkpoint cadence"),
+    ("N1b", "persisted-history pruning past retention boundary"),
+    ("N2", "undo crossing retained boundary (checkpoint-first)"),
+    ("N3", "redo after boundary crossing"),
+    ("N4", "ack/revision correspondence + journal integrity"),
+    ("N5", "failed checkpoint admission (ACL deny) then recovery"),
+    ("N6", "stale generation + invalid admission rejected via IPC"),
+    ("N8", "process kill + restart recovery equality"),
+    ("N9", "S13 recovered path does not authorize autosave/save"),
+    ("N10a", "PR4C degraded recovery (corrupt journal -> snapshot copy)"),
+    ("N10b", "degraded Save As + retirement prompt (evidence preserved, hash-gated)"),
+    ("N11", "S05 legacy extreme geometry (1.7e308) loads on GPU"),
+    ("N12", "graceful dirty shutdown (WM_CLOSE -> Discard -> exit)"),
+    ("N13", "graceful clean shutdown (no edits)"),
+    ("N7", "concurrent mutations during checkpointing"),
+    ("M1", "peak memory sample"),
+]
+
+
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _reclassify(status, evidence_text):
+    """Infrastructure signatures are never application FAILs.
+
+    Session-creation failure is INFRA (no trustworthy session existed);
+    WebDriver execute timeouts are BLOCKED (driver wedge and app hang
+    are indistinguishable from this side). Everything else keeps the
+    scenario's own PASS/FAIL verdict.
+    """
+    if status != "FAIL":
+        return status
+    if "session creation failed" in evidence_text:
+        return "INFRA"
+    if "execute failed -1" in evidence_text:
+        return "BLOCKED"
+    return status
 
 
 def record(sid, name, status, evidence):
+    status = _reclassify(status, str(evidence))
     RESULTS.append({"id": sid, "name": name, "status": status,
-                    "evidence": str(evidence)[:2000]})
+                    "ts": _now_iso(), "run_id": RUN_ID,
+                    "evidence": str(evidence)[:8000]})
     print(f"[{status}] {sid} {name}: {str(evidence)[:300]}", flush=True)
     # Flush incrementally so a harness/host restart cannot lose completed
     # scenario evidence (final write_results() overwrites with metadata).
@@ -52,6 +124,49 @@ def record(sid, name, status, evidence):
     except Exception:
         pass
     return status
+
+
+def recorded_ids():
+    return {r["id"] for r in RESULTS}
+
+
+def record_if_missing(sid, name, status, evidence):
+    if sid in recorded_ids():
+        return status
+    return record(sid, name, status, evidence)
+
+
+def pad_missing_scenarios():
+    """Emit NOTRUN for every expected scenario not reached, so scenario
+    counts are stable across runs regardless of where execution stopped."""
+    have = recorded_ids()
+    for sid, name in EXPECTED_SCENARIOS:
+        if sid not in have:
+            record(sid, name, "NOTRUN",
+                   "not reached (see earlier BLOCKED/INFRA/FAIL records)")
+
+
+def classify_exit():
+    """0 clean PASS; 1 any FAIL; 2 any BLOCKED/INFRA; 3 any NOTRUN only."""
+    statuses = [r["status"] for r in RESULTS]
+    if "FAIL" in statuses:
+        return 1
+    if "BLOCKED" in statuses or "INFRA" in statuses:
+        return 2
+    if "NOTRUN" in statuses:
+        return 3
+    return 0
+
+
+def poll_exists(path, timeout=60, interval=0.5):
+    """Bounded existence wait returning (exists, waited_seconds)."""
+    deadline = time.time() + timeout
+    start = time.time()
+    while time.time() < deadline:
+        if path.exists():
+            return True, time.time() - start
+        time.sleep(interval)
+    return path.exists(), time.time() - start
 
 
 def run(cmd, timeout=60, **kw):
@@ -256,6 +371,11 @@ class Harness:
         self.test_doc_dirs = set()
         self.peak_ws = 0
         self.acl_denied_dir = None
+        # Process ownership (M02.9 P1): only instances launched by this
+        # harness/driver session are ever signalled or measured. The
+        # harness refuses to start at all if a foreign instance exists.
+        self.initial_app_pids = set()
+        self.owned_app_pids_set = set()
 
     # -- filesystem helpers -------------------------------------------------
     def doc_dirs(self):
@@ -318,10 +438,16 @@ class Harness:
                     pass
         return pids
 
+    def owned_app_pids(self):
+        current = set(self.app_pids())
+        self.owned_app_pids_set |= (current - self.initial_app_pids)
+        return sorted(self.owned_app_pids_set & current) or sorted(self.owned_app_pids_set)
+
     def sample_ws(self):
         # Sum the app process plus its direct msedgewebview2 children
         # (most rendering/memory lives in the WebView2 browser process).
-        pids = self.app_pids()
+        # Scoped to instances this harness launched (ownership).
+        pids = self.owned_app_pids()
         if not pids:
             return 0
         pid_list = ",".join(str(p) for p in pids)
@@ -341,15 +467,16 @@ class Harness:
         return ws
 
     def kill_app(self):
-        for pid in self.app_pids():
+        # Ownership-scoped: never signal a foreign (pre-existing) instance.
+        for pid in self.owned_app_pids():
             run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=30)
         deadline = time.time() + 20
-        while time.time() < deadline and self.app_pids():
+        while time.time() < deadline and self.owned_app_pids():
             time.sleep(0.5)
         self.wd.end_session()
 
     def wm_close(self):
-        pids = self.app_pids()
+        pids = self.owned_app_pids()
         if not pids:
             return False
         r = run(["powershell", "-NoProfile", "-Command",
@@ -425,17 +552,23 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
         return self.wd.execute_async_typed(script, [cmd, args])
 
     # -- dialog automation ------------------------------------------------------
-    def uia_dialog(self, mode, path="", button="Save", timeout=30):
+    def uia_dialog(self, mode, path="", button="Save", timeout=30, expected_title=""):
         script = ISO / "file_dialog.ps1"
         # always rewrite: a stale cached script silently keeps old logic
         script.write_text(UIA_PS1, encoding="utf-8")
+        # Ownership: scope discovery to dialogs owned by app instances
+        # this harness launched (never another app's dialog).
+        owned = self.owned_app_pids()
+        pid_csv = ",".join(str(p) for p in owned)
         r = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
                  "-Mode", mode, "-PathToType", path, "-ButtonName", button,
-                 "-TimeoutSec", str(timeout)], timeout=timeout + 30)
+                 "-TimeoutSec", str(timeout), "-AppPids", pid_csv,
+                 "-ExpectedTitle", expected_title], timeout=timeout + 45)
         try:
             return json.loads(r.stdout.strip().splitlines()[-1])
         except Exception:
-            return {"found": False, "error": (r.stdout + r.stderr)[:300]}
+            return {"found": False, "error": (r.stdout + r.stderr)[:300],
+                    "owned_pids": owned}
 
     # -- boot -------------------------------------------------------------------
     def boot(self, timeout=90, discard_pending=True):
@@ -475,16 +608,20 @@ param(
   [string]$Mode = "query",
   [string]$PathToType = "",
   [string]$ButtonName = "Save",
-  [int]$TimeoutSec = 25
+  [int]$TimeoutSec = 25,
+  [string]$AppPids = "",
+  [string]$ExpectedTitle = ""
 )
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 $root = [System.Windows.Automation.AutomationElement]::RootElement
+$pidSet = @{}
+if ($AppPids) { foreach ($part in ($AppPids -split ',')) { if ($part) { $pidSet[[int]$part] = $true } } }
 function Find-FileDialog {
-  # The native dialog is a nested #32770 child of the Tauri window, not a
-  # top-level window. Filename edit: AutomationId 1001 (class Edit) inside
-  # the FileNameControlHost pane (verified by tree dump on this machine).
+  # Ownership (M02.9 P1): only dialogs belonging to harness-launched app
+  # PIDs (and, when given, the expected title) are ever claimed. The
+  # native dialog is a nested #32770 child of the Tauri window.
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
     [System.Windows.Automation.Condition]::TrueCondition)
   $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
@@ -492,13 +629,13 @@ function Find-FileDialog {
   $editCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1001")
   foreach ($w in $windows) {
-    try {
-      $dlgs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
-      foreach ($dlg in $dlgs) {
-        $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-        if ($edit) { return @{ Dialog = $dlg; Edit = $edit } }
-      }
-    } catch {}
+    if ($pidSet.Count -gt 0 -and -not $pidSet.ContainsKey($w.Current.ProcessId)) { continue }
+    $dlgs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
+    foreach ($dlg in $dlgs) {
+      if ($ExpectedTitle -and $dlg.Current.Name -ne $ExpectedTitle) { continue }
+      $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+      if ($edit) { return @{ Dialog = $dlg; Edit = $edit } }
+    }
   }
   return $null
 }
@@ -517,6 +654,29 @@ function Invoke-Button($dlg, $name) {
   }
   return $false
 }
+function Read-EditValue($edit) {
+  $vp = $null
+  if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+    return $vp.Current.Value
+  }
+  $lp = $null
+  if ($edit.TryGetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$lp)) {
+    return $lp.Value
+  }
+  return $null
+}
+function Norm-Path($s) {
+  if ($null -eq $s) { return $null }
+  return ($s.Trim() -replace '\\', '/').ToLowerInvariant()
+}
+function Wait-DialogGone([int]$Seconds) {
+  $end2 = (Get-Date).AddSeconds($Seconds)
+  while ((Get-Date) -lt $end2) {
+    if (-not (Find-FileDialog)) { return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  return -not (Find-FileDialog)
+}
 $end = (Get-Date).AddSeconds($TimeoutSec)
 $found = $null
 while ((Get-Date) -lt $end -and -not $found) {
@@ -524,11 +684,13 @@ while ((Get-Date) -lt $end -and -not $found) {
   if (-not $found) { Start-Sleep -Milliseconds 300 }
 }
 if (-not $found) {
-  @{ found = $false; mode = $Mode } | ConvertTo-Json -Compress
+  @{ found = $false; mode = $Mode; searched_pids = $AppPids } | ConvertTo-Json -Compress
   exit 0
 }
 $dlg = $found.Dialog
-$result = @{ found = $true; mode = $Mode; title = $dlg.Current.Name }
+$result = @{ found = $true; mode = $Mode; title = $dlg.Current.Name;
+             dialog_pid = $dlg.Current.ProcessId;
+             found_at = (Get-Date).ToString('o') }
 if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $edit = $found.Edit
   $edit.SetFocus()
@@ -542,13 +704,26 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
     [System.Windows.Forms.SendKeys]::SendWait("^v")
     $result["set"] = "clipboard"
   }
-  Start-Sleep -Milliseconds 400
+  $result["set_at"] = (Get-Date).ToString('o')
+  Start-Sleep -Milliseconds 300
+  # Filename read-back verification (P1): never click Save believing a
+  # path the dialog does not actually contain.
+  $readback = Read-EditValue $edit
+  $result["readback"] = $readback
+  $result["readback_ok"] = ((Norm-Path $readback) -eq (Norm-Path $PathToType))
+  if (-not $result["readback_ok"]) {
+    $result["error"] = "filename_readback_mismatch"
+    $result | ConvertTo-Json -Compress
+    exit 0
+  }
   if (Invoke-Button $dlg $ButtonName) {
     $result["clicked"] = $ButtonName
   } else {
     [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
     $result["clicked"] = "ENTER-fallback"
   }
+  $result["dismissed"] = Wait-DialogGone 8
+  $result["dismissed_at"] = (Get-Date).ToString('o')
 } elseif ($Mode -eq "query") {
   $result["presentOnly"] = $true
 } elseif ($Mode -eq "cancel") {
@@ -559,8 +734,11 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
     [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
     $result["clicked"] = "ESC-fallback"
   }
+  $result["dismissed"] = Wait-DialogGone 8
+  $result["dismissed_at"] = (Get-Date).ToString('o')
 }
 $result | ConvertTo-Json -Compress
+
 """
 
 
@@ -576,14 +754,65 @@ def _execute_async_typed(self, script, args, timeout=120):
 WD.execute_async_typed = _execute_async_typed
 
 
+def _git_short_sha():
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"],
+                           capture_output=True, text=True, timeout=10, cwd=str(REPO))
+        sha = r.stdout.strip()
+        return sha if r.returncode == 0 and sha else "nogit"
+    except Exception:
+        return "nogit"
+
+
+def _interrupted(signum, frame):
+    raise InterruptedError(f"signal {signum}")
+
+
 def main():
+    global ISO, DOCS_DIR, RUN_ID, RUN_META
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=str(REPO / "target/release/vekta-desktop.exe"))
     ap.add_argument("--max-sustained", type=int, default=MAX_SUSTAINED)
     args = ap.parse_args()
 
+    # Unique run ID + per-run isolation directory (M02.9 P1). Evidence
+    # artifacts are immutable per run; the legacy path is a latest-run
+    # pointer overwritten with the same payload.
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    RUN_ID = f"{stamp}-{_git_short_sha()}-pid{os.getpid()}"
+    ISO = BASE_ISO / "runs" / RUN_ID
+    DOCS_DIR = ISO / "docs"
+    RUN_META = {
+        "run_id": RUN_ID,
+        "started_at": _now_iso(),
+        "finished_at": None,
+        "git_commit": _git_short_sha(),
+        "host": {"platform": platform.platform(), "python": platform.python_version()},
+    }
+    # Interruption (Ctrl+C / SIGTERM) must still run cleanup+evidence.
+    try:
+        signal.signal(signal.SIGINT, _interrupted)
+        signal.signal(signal.SIGTERM, _interrupted)
+    except Exception:
+        pass
+
     h = Harness(args.binary)
     h.initial_doc_dirs = h.doc_dirs()
+    # Process ownership guard: refuse to share the machine with a
+    # foreign app instance (never signal or dialog-claim its windows,
+    # never collide in the real recovery root).
+    pre_existing = h.app_pids()
+    h.initial_app_pids = set(pre_existing)
+    if pre_existing:
+        record("N0", "session boot + pre-existing recovery handling", "BLOCKED",
+               f"pre-existing vekta-desktop instances running (pids={sorted(pre_existing)}); "
+               "refusing to start against a shared machine state")
+        pad_missing_scenarios()
+        RUN_META["finished_at"] = _now_iso()
+        write_results(h, args)
+        print(f"done: BLOCKED pre-existing app instances; run_id={RUN_ID}")
+        return 2
+
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     save_a = DOCS_DIR / "native-save-test.vekta"
     save_b = DOCS_DIR / "native-degraded-save.vekta"
@@ -593,38 +822,72 @@ def main():
             p.unlink()
 
     if not h.wd.start_driver():
-        record("N0", "driver start", "FAIL", "tauri-driver /status never became ready")
+        record("N0", "session boot + pre-existing recovery handling", "INFRA",
+               "tauri-driver /status never became ready")
+        pad_missing_scenarios()
+        RUN_META["finished_at"] = _now_iso()
         write_results(h, args)
-        return 1
+        print(f"done: INFRA driver start failed; run_id={RUN_ID}")
+        return 2
 
     try:
         run_all(h, save_a, save_b, sentinel)
+    except InterruptedError as e:
+        record("HARNESS", "interrupted", "INFRA", f"harness interrupted ({e}); cleanup in finally")
     except Exception as e:
-        record("HARNESS", "unhandled harness exception", "FAIL", repr(e))
+        record("HARNESS", "unhandled harness exception", "INFRA", repr(e))
         import traceback
         traceback.print_exc()
     finally:
-        # Persist evidence before cleanup; cleanup must never lose results.
+        # Persist evidence BEFORE cleanup; cleanup must never lose it.
+        # A cleanup failure is itself recorded (INFRA) and persisted.
+        pad_missing_scenarios()
+        RUN_META["finished_at"] = _now_iso()
         write_results(h, args)
         try:
             cleanup(h, sentinel)
-        except Exception:
-            pass
+        except Exception as e:
+            record("CLEANUP", "harness cleanup", "INFRA", repr(e))
         write_results(h, args)
-    failed = [r for r in RESULTS if r["status"] == "FAIL"]
-    print(f"done: {len(RESULTS)} scenarios, {len(failed)} FAIL")
-    return 0
+    code = classify_exit()
+    counts = {s: sum(1 for r in RESULTS if r["status"] == s)
+              for s in ("PASS", "FAIL", "BLOCKED", "NOTRUN", "INFRA")}
+    print(f"done: {len(RESULTS)} scenarios {counts}; exit={code}; run_id={RUN_ID}; "
+          f"evidence={EVIDENCE_DIR / (RUN_ID + '.json')}")
+    return code
 
 
 def write_results(h, args):
+    counts = {s: sum(1 for r in RESULTS if r["status"] == s)
+              for s in ("PASS", "FAIL", "BLOCKED", "NOTRUN", "INFRA")}
     out = {
         "binary": str(h.binary),
         "binary_sha256": hashlib.sha256(h.binary.read_bytes()).hexdigest() if h.binary.exists() else None,
         "peak_working_set_bytes": h.peak_ws,
+        "run_id": RUN_ID,
+        "started_at": RUN_META.get("started_at"),
+        "finished_at": RUN_META.get("finished_at"),
+        "git_commit": RUN_META.get("git_commit"),
+        "host": RUN_META.get("host"),
+        "initial_doc_dirs": sorted(h.initial_doc_dirs),
+        "counts": counts,
+        "exit_code": classify_exit(),
         "results": RESULTS,
     }
+    payload = json.dumps(out, indent=2, ensure_ascii=False)
     RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    RESULTS_PATH.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    # Immutable per-run artifact (exclusive create; never overwritten).
+    evidence_path = EVIDENCE_DIR / f"{RUN_ID}.json"
+    try:
+        with open(evidence_path, "x", encoding="utf-8") as f:
+            f.write(payload)
+    except FileExistsError:
+        alt = EVIDENCE_DIR / f"{RUN_ID}-again.json"
+        with open(alt, "x", encoding="utf-8") as f:
+            f.write(payload)
+    # Latest-run pointer (same payload).
+    RESULTS_PATH.write_text(payload, encoding="utf-8")
 
 
 def cleanup(h, sentinel):
@@ -790,34 +1053,64 @@ def run_all(h, save_a, save_b, sentinel):
         record("A4", "inspector preview runtime", "FAIL", repr(e))
 
     # A5 Save As via native dialog (UIA), then Ctrl+S writes without dialog.
+    # P1 evidence rules: the UIA dict (found/readback/dismissed +
+    # timestamps) is recorded on EVERY path; waits are bounded polls on
+    # observed conditions (dialog result, file appearance, mtime change),
+    # never fixed sleeps. Classification: automation-side evidence gaps
+    # (dialog not found, read-back mismatch, dismissal unobserved) are
+    # BLOCKED; a correctly dismissed dialog with verified path but no
+    # file is FAIL (application-side suspect).
     saved_layers_hash = h.layers_hash()
     saved_revision = h.revision()
+    dlg = None
     try:
         # focus must not be in an inspector input (keyboard ownership)
         wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
           if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("down", "\uE008"), ("press", "s"),
                         ("up", "\uE008"), ("up", "\uE009")])  # Ctrl+Shift+S
-        dlg = h.uia_dialog("type", str(save_a), "Save", timeout=30)
-        exists = wait_until(lambda: save_a.exists(), timeout=20, interval=0.5, desc="saved file")
-        time.sleep(0.5)
-        record("A5", "native Save As via file dialog", "PASS" if exists else "FAIL",
-               f"uia={dlg}; file={save_a} size={save_a.stat().st_size if save_a.exists() else 0}")
-        # edit + Ctrl+S (authorized path, no dialog)
-        h.click_label("Rectangle Tool")
-        h.draw_rect(rect, rect["x"] + rect["w"] * 0.6, rect["y"] + rect["h"] * 0.6, w=40, h=28)
-        time.sleep(0.5)
-        h.wait_settled()
-        mtime0 = save_a.stat().st_mtime
-        wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
-        time.sleep(2)
-        mtime1 = save_a.stat().st_mtime
-        record("A6", "Ctrl+S writes authorized file without dialog", "PASS" if mtime1 != mtime0 else "FAIL",
-               f"mtime {mtime0} -> {mtime1}; layers_now={len(h.layers())}")
-        saved_layers_hash = h.layers_hash()
-        saved_revision = h.revision()
+        dlg = h.uia_dialog("type", str(save_a), "Save", timeout=30,
+                           expected_title="Save Vekta File")
+        exists, waited_s = poll_exists(save_a, timeout=60, interval=0.5)
+        found = bool(dlg.get("found")) if isinstance(dlg, dict) else False
+        readback_ok = dlg.get("readback_ok") if isinstance(dlg, dict) else None
+        dismissed = dlg.get("dismissed") if isinstance(dlg, dict) else None
+        if exists and found and readback_ok is not False:
+            a5_status = "PASS"
+        elif found and readback_ok and dismissed and not exists:
+            a5_status = "FAIL"  # dialog completed correctly; persistence absent = app suspect
+        else:
+            a5_status = "BLOCKED"  # automation evidence incomplete (see uia dict)
+        record("A5", "native Save As via file dialog", a5_status,
+               f"uia={dlg}; file={save_a} exists={exists} waited_s={waited_s:.1f} "
+               f"size={save_a.stat().st_size if exists else 0}")
+        if a5_status != "PASS":
+            record("A6", "Ctrl+S writes authorized file without dialog", "NOTRUN",
+                   "skipped: A5 did not PASS")
+        else:
+            # edit + Ctrl+S (authorized path, no dialog)
+            h.click_label("Rectangle Tool")
+            h.draw_rect(rect, rect["x"] + rect["w"] * 0.6, rect["y"] + rect["h"] * 0.6, w=40, h=28)
+            h.wait_settled()
+            mtime0 = save_a.stat().st_mtime
+            wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
+            try:
+                wait_until(lambda: save_a.stat().st_mtime != mtime0,
+                           timeout=30, interval=0.5, desc="authorized save mtime")
+                changed_mtime = True
+            except TimeoutError:
+                changed_mtime = False
+            mtime1 = save_a.stat().st_mtime if save_a.exists() else 0
+            record("A6", "Ctrl+S writes authorized file without dialog",
+                   "PASS" if changed_mtime else "FAIL",
+                   f"mtime {mtime0} -> {mtime1}; layers_now={len(h.layers())}")
+            saved_layers_hash = h.layers_hash()
+            saved_revision = h.revision()
     except Exception as e:
-        record("A5/A6", "native Save As + Ctrl+S", "FAIL", repr(e))
+        record_if_missing("A5", "native Save As via file dialog", "FAIL",
+                          f"uia={dlg}; exc={e!r}")
+        record_if_missing("A6", "Ctrl+S writes authorized file without dialog", "NOTRUN",
+                          "skipped: A5 raised")
 
     # A7 graceful clean close (saved state), relaunch, Ctrl+O reopen.
     try:
@@ -848,14 +1141,16 @@ def run_all(h, save_a, save_b, sentinel):
         wd.execute("""const c = document.querySelector('canvas[aria-label="Editor canvas"]');
           if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("press", "o"), ("up", "\uE009")])
-        dlg = h.uia_dialog("type", str(save_a), "Open", timeout=30)
+        dlg = h.uia_dialog("type", str(save_a), "Open", timeout=30,
+                           expected_title="Open Vekta File")
         h.wait_editor(timeout=30)
         time.sleep(1)
         match = (h.layers_hash() == saved_layers_hash)
         record("A8", "native reopen existing file (Ctrl+O)", "PASS" if match else "FAIL",
                f"boot={state}; uia={dlg}; layers_hash_match={match} revision={h.revision()} (saved {saved_revision})")
     except Exception as e:
-        record("A7/A8", "close/reopen", "FAIL", repr(e))
+        record_if_missing("A7", "graceful close of saved document", "FAIL", repr(e))
+        record_if_missing("A8", "native reopen existing file (Ctrl+O)", "FAIL", repr(e))
 
     # Phase B: sustained editing / RLC-01 -----------------------------------
     # Crash current session to clear doc A recovery, then fresh boot discards it.
@@ -1133,10 +1428,10 @@ def run_all(h, save_a, save_b, sentinel):
           if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
         time.sleep(2)
-        dlg = h.uia_dialog("query", timeout=12)
+        dlg = h.uia_dialog("query", timeout=12, expected_title="Save Vekta File")
         sentinel_unchanged = hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_hash0
         if dlg.get("found"):
-            h.uia_dialog("cancel", timeout=12)
+            h.uia_dialog("cancel", timeout=12, expected_title="Save Vekta File")
             time.sleep(1)
         ok = sentinel_unchanged and not changed and ("sentinel" not in header.lower())
         record("N9", "S13 recovered path does not authorize autosave/save", "PASS" if ok else "FAIL",
@@ -1176,8 +1471,9 @@ def run_all(h, save_a, save_b, sentinel):
           if (c) c.focus({preventScroll: true});""")
         wd.key_actions([("down", "\uE009"), ("down", "\uE008"), ("press", "s"),
                         ("up", "\uE008"), ("up", "\uE009")])
-        dlg = h.uia_dialog("type", str(save_b), "Save", timeout=30)
-        exists = wait_until(lambda: save_b.exists(), timeout=20, interval=0.5, desc="degraded saved file")
+        dlg = h.uia_dialog("type", str(save_b), "Save", timeout=30,
+                           expected_title="Save Vekta File")
+        exists, _waited_b = poll_exists(save_b, timeout=60, interval=0.5)
         # Original-evidence retirement prompt appears after the first save
         # of a degraded recovery. Its title/buttons contain "Remove
         # original recovery files" / "Keep files" / "Remove original
@@ -1203,7 +1499,10 @@ def run_all(h, save_a, save_b, sentinel):
                f"wrong_sha_retire_rejected={wrong_rejected} ({str(wrong)[:110]}); "
                f"keep_clicked={kept}; orig_intact_after_keep={intact_after_keep}")
     except Exception as e:
-        record("N10", "PR4C degraded recovery", "FAIL", repr(e))
+        record_if_missing("N10a", "PR4C degraded recovery (corrupt journal -> snapshot copy)",
+                          "FAIL", repr(e))
+        record_if_missing("N10b", "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
+                          "NOTRUN", "skipped: N10 raised before completion")
 
     # N11 S05 legacy extreme geometry on GPU ---------------------------------
     try:

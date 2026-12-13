@@ -91,7 +91,9 @@ and persistence outcome are thereby independently confirmed correct in
 the passing run — not merely UIA's "Save clicked" claim.
 
 **Attribution:** fault locus is **boundary 1 (harness dialog
-automation timing/ownership)**, not the application. Evidence:
+automation timing/ownership)**, not the application — classified as a
+strongly supported harness-side timing issue, with the residual
+attribution uncertainty above explicitly retained. Evidence:
 boundaries 2–6 proven correct standalone (×2), after exact A1–A4
 replication (×1), late-but-correct under full-harness conditions
 (run 4 A8 hash match at saved revision 7), and prompt with independent
