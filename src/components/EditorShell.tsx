@@ -305,7 +305,17 @@ export function EditorShell() {
   const [contextMenuPosition, setContextMenuPosition] = useState<{ x: number; y: number } | null>(
     null,
   );
-  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(false);
+  // Browser autosave preference persists across sessions (P3
+  // consistency: boot restore is gated on it, so it must survive
+  // reloads). Native preference behavior is unchanged.
+  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(() => {
+    if (isTauriRuntime()) return false;
+    try {
+      return window.localStorage.getItem("vekta-browser-autosave-enabled") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [preferredLayersWidth, setPreferredLayersWidth] = useState<number>(() =>
     readStoredPanelWidth(
       LAYERS_WIDTH_STORAGE_KEY,
@@ -827,9 +837,11 @@ export function EditorShell() {
               await writeToHandle(handle, bytes); // resolves only after close
               if (!isSameDocument()) return false; // stale completion: never ack
               const fpAfter = await fingerprintOf(handle);
-              await storeBinding(docId, { handle, ...fpAfter });
               eng.mark_saved(BigInt(capturedRevision), null);
               eng.ack_journal_revision(docId, BigInt(capturedRevision));
+              // Bind only after successful close + ack (Save As rebind
+              // point); binding persistence failure is non-fatal.
+              await storeBinding(docId, { handle, ...fpAfter });
               const liveRevision = (JSON.parse(eng.view_state_json()) as EditorViewState).revision;
               if (liveRevision === capturedRevision) txSinceCheckpointRef.current = 0;
               setRecoveryError(null);
@@ -2640,7 +2652,20 @@ export function EditorShell() {
                 <Button
                   variant={autosaveEnabled ? "activeTool" : "outline"}
                   size="sm"
-                  onClick={() => setAutosaveEnabled((prev) => !prev)}
+                  onClick={() => {
+                    const next = !autosaveEnabled;
+                    setAutosaveEnabled(next);
+                    if (!isTauriRuntime()) {
+                      try {
+                        window.localStorage.setItem(
+                          "vekta-browser-autosave-enabled",
+                          String(next),
+                        );
+                      } catch {
+                        // Preference persistence is best-effort.
+                      }
+                    }
+                  }}
                   aria-pressed={autosaveEnabled}
                 >
                   <Clock />

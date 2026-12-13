@@ -1,5 +1,25 @@
 import { drawRectangle, expect, getLayerOrder, test } from "./fixtures";
 
+interface FakeFsState {
+  files: Map<string, { bytes: Uint8Array; lastModified: number; version: number }>;
+  saveCalls: number;
+  openCalls: number;
+  denyPermission: boolean;
+  cancelNextSave: boolean;
+  slowClose: boolean;
+  _closeGate: Promise<void>;
+  _releaseClose: () => void;
+  _version: number;
+}
+
+declare global {
+  interface Window {
+    __fakeFs: FakeFsState;
+    showSaveFilePicker: unknown;
+    showOpenFilePicker: unknown;
+  }
+}
+
 // M02.9 P2: browser File System Access save semantics. The fake
 // FileSystemAccess implementation below is an in-memory store with
 // real handle/write/close semantics; Chromium capability presence is
@@ -190,7 +210,9 @@ test.describe("browser filesystem access saving", () => {
     await page.evaluate(() => {
       window.__fakeFs.denyPermission = false;
       const key = window.__fakeFs.files.keys().next().value;
+      if (!key) return;
       const e = window.__fakeFs.files.get(key);
+      if (!e) return;
       window.__fakeFs.files.set(key, {
         bytes: new Uint8Array([1, 2, 3]),
         lastModified: e.lastModified + 60000,
@@ -243,6 +265,9 @@ test.describe("browser filesystem access saving", () => {
 
     await page.getByText("File", { exact: true }).click();
     await page.getByRole("menuitem", { name: /Open/ }).click();
+    // Dirty document: the guard intercepts first; Discard resumes the
+    // open intent, which then reaches the FSAccess picker.
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__fakeFs.openCalls)).toBe(1);
     await expect.poll(() => getLayerOrder(page)).toEqual(before);
   });

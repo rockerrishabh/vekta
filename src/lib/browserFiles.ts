@@ -146,7 +146,11 @@ function openFilesDb(): Promise<IDBDatabase> {
   });
 }
 
+const memoryBindings = new Map<string, StoredFileBinding>();
+
 export async function getStoredBinding(documentId: string): Promise<StoredFileBinding | null> {
+  const mem = memoryBindings.get(documentId);
+  if (mem) return mem;
   try {
     const db = await openFilesDb();
     const value = await new Promise<unknown>((resolve, reject) => {
@@ -159,7 +163,9 @@ export async function getStoredBinding(documentId: string): Promise<StoredFileBi
     if (value && typeof value === "object") {
       const v = value as Partial<StoredFileBinding>;
       if (v.handle && typeof v.size === "number" && typeof v.lastModified === "number") {
-        return v as StoredFileBinding;
+        const binding = v as StoredFileBinding;
+        memoryBindings.set(documentId, binding);
+        return binding;
       }
     }
     return null;
@@ -169,17 +175,25 @@ export async function getStoredBinding(documentId: string): Promise<StoredFileBi
 }
 
 export async function storeBinding(documentId: string, binding: StoredFileBinding): Promise<void> {
-  const db = await openFilesDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    tx.objectStore(IDB_STORE).put(binding, documentId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  db.close();
+  memoryBindings.set(documentId, binding);
+  try {
+    const db = await openFilesDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(binding, documentId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Persistence of the binding is best-effort: the in-memory binding
+    // above keeps this session prompt-free; worst case a later session
+    // re-prompts via the picker. Never fail a completed save for this.
+  }
 }
 
 export async function clearBinding(documentId: string): Promise<void> {
+  memoryBindings.delete(documentId);
   try {
     const db = await openFilesDb();
     await new Promise<void>((resolve, reject) => {

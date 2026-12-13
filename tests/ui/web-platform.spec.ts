@@ -6,8 +6,23 @@ import { drawRectangle, expect, getLayerOrder, test } from "./fixtures";
 // shared Rust archive implementation, download saves, and OPFS/IDB
 // autosave restore. All persistence here is EXPLICITLY experimental —
 // downloads remain the durable save in the browser.
+//
+// M02.9 P2 note: Chromium now takes the File System Access path when
+// available (covered by browser-filesystem.spec.ts). These legacy-path
+// tests explicitly remove the FSAccess APIs to exercise the input-file
+// import and Download Copy fallback.
+async function disableFsAccess(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.showSaveFilePicker = undefined;
+    w.showOpenFilePicker = undefined;
+  });
+  await page.reload();
+}
+
 test.describe("experimental web platform", () => {
   test("imports a .vekta file through the browser file picker", async ({ editorPage: page }) => {
+    await disableFsAccess(page);
     await page.getByText("File", { exact: true }).click();
     const [chooser] = await Promise.all([
       page.waitForEvent("filechooser"),
@@ -18,7 +33,10 @@ test.describe("experimental web platform", () => {
     expect((await getLayerOrder(page)).length).toBeGreaterThan(3);
   });
 
-  test("Ctrl+S downloads a .vekta archive in the browser", async ({ editorPage: page }) => {
+  test("Ctrl+S downloads a labeled copy in the Download Copy fallback", async ({
+    editorPage: page,
+  }) => {
+    await disableFsAccess(page);
     await drawRectangle(page, {
       xFrac: 0.3,
       yFrac: 0.3,
@@ -33,6 +51,7 @@ test.describe("experimental web platform", () => {
     const path = await download.path();
     expect(path).toBeTruthy();
     expect(fs.statSync(path as string).size).toBeGreaterThan(0);
+    await expect(page.getByText(/Downloaded copy/)).toBeVisible();
   });
 
   test("OPFS autosave restores the document after reload (experimental)", async ({
