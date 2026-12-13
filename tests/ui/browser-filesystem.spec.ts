@@ -7,6 +7,7 @@ interface FakeFsState {
   denyPermission: boolean;
   cancelNextSave: boolean;
   slowClose: boolean;
+  arrayBufferCalled?: boolean;
   _closeGate: Promise<void>;
   _releaseClose: () => void;
   _version: number;
@@ -269,6 +270,107 @@ test.describe("browser filesystem access saving", () => {
     // open intent, which then reaches the FSAccess picker.
     await page.getByRole("button", { name: "Discard", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__fakeFs.openCalls)).toBe(1);
+    await expect.poll(() => getLayerOrder(page)).toEqual(before);
+  });
+
+  // M02.9 P5: ingress bound enforced from metadata BEFORE arrayBuffer().
+  test("oversized archive is rejected before reading, document preserved", async ({
+    editorPage: page,
+  }) => {
+    await page.addInitScript(FAKE_FS_INIT);
+    await page.reload();
+    await page.evaluate(() => {
+      window.__fakeFs.arrayBufferCalled = false;
+      window.showOpenFilePicker = async () => [
+        {
+          kind: "file",
+          name: "huge.vekta",
+          getFile: async () =>
+            ({
+              size: 512 * 1024 * 1024 + 1,
+              name: "huge.vekta",
+              arrayBuffer: async () => {
+                window.__fakeFs.arrayBufferCalled = true;
+                return new ArrayBuffer(0);
+              },
+            }) as unknown as File,
+          createWritable: async () => {
+            throw new Error("not writable");
+          },
+          queryPermission: async () => "granted",
+          requestPermission: async () => "granted",
+        },
+      ];
+    });
+    await drawRectangle(page, { xFrac: 0.3, yFrac: 0.3, wFrac: 0.2, hFrac: 0.18 });
+    const before = await getLayerOrder(page);
+    await page.getByText("File", { exact: true }).click();
+    await page.getByRole("menuitem", { name: /Open/ }).click();
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await expect(page.getByText(/Archive is too large/)).toBeVisible();
+    expect(await page.evaluate(() => window.__fakeFs.arrayBufferCalled)).toBe(false);
+    expect(await getLayerOrder(page)).toEqual(before);
+  });
+
+  test("boundary-sized archive passes ingress and fails at parse, document preserved", async ({
+    editorPage: page,
+  }) => {
+    await page.addInitScript(FAKE_FS_INIT);
+    await page.reload();
+    await page.evaluate(() => {
+      window.__fakeFs.arrayBufferCalled = false;
+      window.showOpenFilePicker = async () => [
+        {
+          kind: "file",
+          name: "boundary.vekta",
+          getFile: async () =>
+            ({
+              size: 512 * 1024 * 1024,
+              name: "boundary.vekta",
+              arrayBuffer: async () => {
+                window.__fakeFs.arrayBufferCalled = true;
+                return new Uint8Array([1, 2, 3, 4]).buffer;
+              },
+            }) as unknown as File,
+          createWritable: async () => {
+            throw new Error("not writable");
+          },
+          queryPermission: async () => "granted",
+          requestPermission: async () => "granted",
+        },
+      ];
+    });
+    await drawRectangle(page, { xFrac: 0.3, yFrac: 0.3, wFrac: 0.2, hFrac: 0.18 });
+    const before = await getLayerOrder(page);
+    await page.getByText("File", { exact: true }).click();
+    await page.getByRole("menuitem", { name: /Open/ }).click();
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__fakeFs.arrayBufferCalled)).toBe(true);
+    await expect.poll(() => getLayerOrder(page)).toEqual(before);
+  });
+
+  test("malformed archive via legacy input preserves the active document", async ({
+    editorPage: page,
+  }) => {
+    await page.addInitScript(() => {
+      const w = window as unknown as Record<string, unknown>;
+      w.showSaveFilePicker = undefined;
+      w.showOpenFilePicker = undefined;
+    });
+    await page.reload();
+    await drawRectangle(page, { xFrac: 0.3, yFrac: 0.3, wFrac: 0.2, hFrac: 0.18 });
+    const before = await getLayerOrder(page);
+    await page.getByText("File", { exact: true }).click();
+    await page.getByRole("menuitem", { name: /Open/ }).click();
+    // Dirty document: discard through the guard to resume the intent.
+    const chooserPromise = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({
+      name: "bad.vekta",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from("this is not a zip archive"),
+    });
     await expect.poll(() => getLayerOrder(page)).toEqual(before);
   });
 });
