@@ -2657,10 +2657,7 @@ export function EditorShell() {
                     setAutosaveEnabled(next);
                     if (!isTauriRuntime()) {
                       try {
-                        window.localStorage.setItem(
-                          "vekta-browser-autosave-enabled",
-                          String(next),
-                        );
+                        window.localStorage.setItem("vekta-browser-autosave-enabled", String(next));
                       } catch {
                         // Preference persistence is best-effort.
                       }
