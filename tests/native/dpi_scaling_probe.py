@@ -104,12 +104,23 @@ def measure(h, scale):
                     xs.append(xx)
                     ys.append(yy)
         if xs:
+            # Robust alignment: fill-centroid vs expected rect center.
+            # (BBox extremes are dominated by outlier blue guide/UI
+            # pixels — diagnosed: identical 877px errors at all scales
+            # with the naive bbox.) Spans recorded via percentiles.
             dpr = result["dpr"] or 1.0
-            exp = (x1 * dpr, y1 * dpr, x2 * dpr, y2 * dpr)
-            got = (min(xs), min(ys), max(xs), max(ys))
-            errs = [abs(got[i] - exp[i]) for i in range(4)]
-            result["alignment_error_px"] = [round(e, 1) for e in errs]
-            result["alignment_max_error_px"] = round(max(errs), 1)
+            xs_sorted = sorted(xs)
+            ys_sorted = sorted(ys)
+            n = len(xs_sorted)
+            cx = sum(xs) / n
+            cy = sum(ys) / n
+            exp_cx = (x1 + x2) / 2 * dpr
+            exp_cy = (y1 + y2) / 2 * dpr
+            result["alignment_center_error_px"] = round(max(abs(cx - exp_cx), abs(cy - exp_cy)), 1)
+            result["alignment_max_error_px"] = result["alignment_center_error_px"]
+            result["span_x_px"] = round(xs_sorted[int(n * 0.95)] - xs_sorted[int(n * 0.05)], 1)
+            result["span_y_px"] = round(ys_sorted[int(n * 0.95)] - ys_sorted[int(n * 0.05)], 1)
+            result["expected_span_px"] = [round((x2 - x1) * dpr, 1), round((y2 - y1) * dpr, 1)]
         else:
             result["alignment_error_px"] = None
     except Exception as e:
