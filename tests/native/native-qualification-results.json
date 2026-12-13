@@ -1,11 +1,11 @@
 {
   "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
-  "binary_sha256": "b43bc73e99deb4f16b5abd642ebaa42ecdb629936ca5cf649d9222afe0140502",
-  "peak_working_set_bytes": 168091648,
-  "run_id": "20261213T102441Z-87c92e090294-pid27808",
-  "started_at": "2026-12-13T15:54:42+05:30",
-  "finished_at": "2026-12-13T16:05:41+05:30",
-  "git_commit": "87c92e090294",
+  "binary_sha256": "20ee4a6717a956ef1185b5af041854fcf6c0acc211b66e13b8b91911a0cd0866",
+  "peak_working_set_bytes": 168968192,
+  "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+  "started_at": "2026-12-13T22:11:59+05:30",
+  "finished_at": "2026-12-13T22:25:34+05:30",
+  "git_commit": "761f16ef2fe2",
   "host": {
     "platform": "Windows-11-10.0.26300-SP0",
     "python": "3.14.7"
@@ -28,220 +28,228 @@
   "initial_doc_dirs": [],
   "counts": {
     "PASS": 26,
-    "FAIL": 0,
+    "FAIL": 1,
     "BLOCKED": 0,
     "NOTRUN": 0,
     "INFRA": 0
   },
-  "exit_code": 0,
+  "exit_code": 1,
   "results": [
     {
       "id": "N0",
       "name": "session boot + pre-existing recovery handling",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:45+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "boot_state=editor;session_attempts=1;claimed_pids=[2520]; __TAURI_INTERNALS__=object; cargo crates=\"msedgedriver-tool 0.2.2 (git+https://github.com/chippers/msedgedriver-tool#8c4b34f51b45f5cf08013366d703de464ab871d1)\" = [\"msedgedriver-tool.exe\"]\n\"tauri-driver; environment={\"applied_dpi\": 120, \"windows_scale_percent\": 125, \"webview2_runtime\": \"158.0.4370.61\", \"edge_llm_note\": \"WebView2 startup LLM-capability messages, when present, are upstream runtime capability diagnostics requiring no application change; this harness does not filter WebView2 stderr/stdout.\", \"webview\": {\"canvas_backing_height\": 1000, \"canvas_backing_width\": 1123, \"canvas_css_height\": 800, \"canvas_css_width\": 898, \"devicePixelRatio\": 1.25, \"inner_height\": 844, \"inner_width\": 1400}}"
+      "ts": "2026-12-13T22:12:03+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "boot_state=editor;session_attempts=1;claimed_pids=[11128]; __TAURI_INTERNALS__=object; cargo crates=\"msedgedriver-tool 0.2.2 (git+https://github.com/chippers/msedgedriver-tool#8c4b34f51b45f5cf08013366d703de464ab871d1)\" = [\"msedgedriver-tool.exe\"]\n\"tauri-driver; environment={\"applied_dpi\": 120, \"windows_scale_percent\": 125, \"webview2_runtime\": \"158.0.4370.61\", \"edge_llm_note\": \"WebView2 startup LLM-capability messages, when present, are upstream runtime capability diagnostics requiring no application change; this harness does not filter WebView2 stderr/stdout.\", \"webview\": {\"canvas_backing_height\": 1000, \"canvas_backing_width\": 1123, \"canvas_css_height\": 800, \"canvas_css_width\": 898, \"devicePixelRatio\": 1.25, \"inner_height\": 844, \"inner_width\": 1400}}"
     },
     {
       "id": "A1",
       "name": "native draw 3 rectangles",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:46+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:12:04+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "layers=['Rectangle 3', 'Rectangle 2', 'Rectangle 1'] revision=3"
     },
     {
       "id": "A2",
       "name": "native layer-row drag reorder (HTML5 DnD handlers)",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:48+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:12:06+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "before=['Rectangle 3', 'Rectangle 2', 'Rectangle 1']; after_drag_undo=['Rectangle 3', 'Rectangle 2', 'Rectangle 1']"
     },
     {
       "id": "A3",
       "name": "keyboard ownership (Space button vs pan)",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:51+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:12:09+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "layers 3->2 redo_restored=True; cursor_down='url(\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M9%2011.5%20V6.2%20A1%201%200%200%201%2011%206.2%20V10.5%20V5.2%20A1%201%200%200%201%2013%205.2%20V10.5%20V6.2%20A1%201%200%200%201%2015%206.2%20V11%20V7.8%20A1%201%200%200%201%2017%207.8%20V14.2%20C17%2017.4%2014.8%2019.5%2012%2019.5%20C9.4%2019.5%207.7%2018.1%206.5%2016.1%20L4.7%2013.1%20A1.1%201.1%200%200%201%206.4%2011.8%20L9%2013.8%20Z%22%20fill%3D%22%2309090B%22%20stroke%3D%22%23FFFFFF%22%20stroke-width%3D%221.35%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E\") 12 12, grab' cursor_up='url(\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%3E%0A%20%20%20%20%20%20%20%20%3Cg%20transform%3D%22rotate(46%2012%2012)%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cg%20stroke%3D%22%23FFFFFF%22%20stroke-width%3D%223%22%20fill%3D%22%23FFFFFF%22%20stroke-linejoin%3D%22round%22%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M5.5%2012%20H18.5%22%20stroke-linecap%3D%22round%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M3.5%2012%20L7.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M20.5%2012%20L16.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%3C%2Fg%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cg%20stroke%3D%22%2309090B%22%20stroke-width%3D%221.4%22%20fill%3D%22%2309090B%22%20stroke-linejoin%3D%22round%22%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M5.5%2012%20H18.5%22%20stroke-linecap%3D%22round%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M3.5%2012%20L7.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%20%20%3Cpath%20d%3D%22M20.5%2012%20L16.5%209.2%20V14.8%20Z%22%2F%3E%0A%20%20%20%20%20%20%3C%2Fg%3E%0A%20%20%20%20%20%20%20%20%3C%2Fg%3E%0A%20%20%20%20%20%20%3C%2Fsvg%3E\") 12 12, nwse-resize'"
     },
     {
       "id": "A4",
       "name": "inspector preview runtime (no commit, Escape restores)",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:54+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:12:12+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "found={'found': True, 'value': '321'} rev 7->7; W after Escape='62.3377'"
     },
     {
       "id": "A5",
       "name": "native Save As via file dialog",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:57+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "uia={'set': 'clipboard', 'found_at': '2026-12-13T15:54:55.5927401+05:30', 'title': 'Save Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T102441Z-87c92e090294-pid27808\\\\docs\\\\native-save-test.vekta', 'dismissed': True, 'dialog_pid': 2520, 'found': True, 'set_at': '2026-12-13T15:54:56.6677838+05:30', 'clicked': 'ENTER-fallback', 'initial_name': 'Untitled', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T15:54:56.9857952+05:30'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\20261213T102441Z-87c92e090294-pid27808\\docs\\native-save-test.vekta exists=True waited_s=0.5 size=918"
+      "ts": "2026-12-13T22:12:18+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "uia={'set': 'clipboard', 'found_at': '2026-12-13T22:12:13.3483241+05:30', 'title': 'Save Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T164159Z-761f16ef2fe2-pid25592\\\\docs\\\\native-save-test.vekta', 'dismissed': True, 'dialog_pid': 11128, 'found': True, 'set_at': '2026-12-13T22:12:14.5087306+05:30', 'clicked': 'ENTER-fallback', 'initial_name': 'Untitled', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T22:12:18.7653095+05:30'}; file=C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\20261213T164159Z-761f16ef2fe2-pid25592\\docs\\native-save-test.vekta exists=True waited_s=0.0 size=932"
     },
     {
       "id": "A6",
       "name": "Ctrl+S writes authorized file without dialog",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:58+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "mtime 1797157497.0965204 -> 1797157497.7061334; layers_now=4"
+      "ts": "2026-12-13T22:12:19+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "mtime 1797180134.8665597 -> 1797180138.9632373; layers_now=4"
     },
     {
       "id": "A7",
       "name": "graceful close of saved document",
       "status": "PASS",
-      "ts": "2026-12-13T15:54:59+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:12:21+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "process exited after WM_CLOSE"
     },
     {
       "id": "A8",
       "name": "native reopen existing file (Ctrl+O)",
       "status": "PASS",
-      "ts": "2026-12-13T15:55:04+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "boot=editor;session_attempts=1;claimed_pids=[14392]; uia={'set': 'clipboard', 'found_at': '2026-12-13T15:55:02.5495539+05:30', 'title': 'Open Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T102441Z-87c92e090294-pid27808\\\\docs\\\\native-save-test.vekta', 'dismissed': True, 'dialog_pid': 14392, 'found': True, 'set_at': '2026-12-13T15:55:03.5362832+05:30', 'clicked': 'ENTER-fallback', 'initial_name': '', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T15:55:03.7749403+05:30'}; layers_hash_match=True revision=8 (saved 8)"
+      "ts": "2026-12-13T22:12:30+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "boot=editor;session_attempts=1;claimed_pids=[14624]; uia={'set': 'clipboard', 'found_at': '2026-12-13T22:12:24.0276303+05:30', 'title': 'Open Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T164159Z-761f16ef2fe2-pid25592\\\\docs\\\\native-save-test.vekta', 'dismissed': True, 'dialog_pid': 14624, 'found': True, 'set_at': '2026-12-13T22:12:25.1125688+05:30', 'clicked': 'ENTER-fallback', 'initial_name': '', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T22:12:29.3750358+05:30'}; layers_hash_match=True revision=8 (saved 8)"
     },
     {
       "id": "B0",
       "name": "fresh document for sustained phase",
       "status": "PASS",
-      "ts": "2026-12-13T15:55:08+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "boot=discarded-preexisting(37176077-3977-49c5-b270-f3cb7115e75e) clicked=True"
+      "ts": "2026-12-13T22:12:33+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "boot=discarded-preexisting(4fd8d12e-2854-4d3a-8e1f-3b7db8f72c7a) clicked=True"
     },
     {
       "id": "N1",
       "name": "sustained editing + checkpoint cadence",
       "status": "PASS",
-      "ts": "2026-12-13T16:01:36+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1170 persisted_undo=853 prune_observed=True peak_ws_mb=160.3"
+      "ts": "2026-12-13T22:19:13+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "edits=1400 retries=0 layers=1400 live_revision=1400 snapshot_revision=1370 persisted_undo=729 prune_observed=True peak_ws_mb=161.1"
     },
     {
       "id": "N1b",
       "name": "persisted-history pruning past retention boundary",
       "status": "PASS",
-      "ts": "2026-12-13T16:01:36+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "edits=1400; persisted_undo=853"
+      "ts": "2026-12-13T22:19:13+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "edits=1400; persisted_undo=729"
     },
     {
       "id": "N2",
       "name": "undo crossing retained boundary (checkpoint-first)",
       "status": "PASS",
-      "ts": "2026-12-13T16:03:00+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1170 -> 2350; persisted_undo=450 persisted_redo=950"
+      "ts": "2026-12-13T22:20:42+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "undo_dispatches=1400 layers_left=0 snapshot_rev 1370 -> 2575; persisted_undo=225 persisted_redo=1175"
     },
     {
       "id": "N3",
       "name": "redo after boundary crossing",
       "status": "PASS",
-      "ts": "2026-12-13T16:03:42+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:21:26+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "redo_dispatches=750 layers 0 -> 750 revision=3550"
     },
     {
       "id": "N4",
       "name": "ack/revision correspondence + journal integrity",
       "status": "PASS",
-      "ts": "2026-12-13T16:03:42+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:21:27+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "snapshot_rev=2800 live_revision=3550 pending=0 journal_lines=750 parsed=750 parse_err=None"
     },
     {
       "id": "N5",
       "name": "failed checkpoint admission (ACL deny) then recovery",
       "status": "PASS",
-      "ts": "2026-12-13T16:04:02+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\aff52479-dc20-4f81-9cd8-cc194f9e8e5c\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3580; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery synced'"
+      "ts": "2026-12-13T22:21:55+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "icacls_rc=0 deny_probe=write denied as expected: [Errno 13] Permission denied: 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Roaming\\\\app.vekta.desktop\\\\recovery\\\\8f200ea8-82a7-4d32-95ef-e4e05ea57257\\\\acl-probe.tmp'; snapshot_rev 2800 ->(deny)2800 ->(restored)3610; restore_probe=write ok after remove remove_rc=0; layers_during_deny=780; ui_error='Recovery pending (1)'"
     },
     {
       "id": "N6",
       "name": "stale generation + invalid admission rejected via IPC",
       "status": "PASS",
-      "ts": "2026-12-13T16:04:03+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "append_stale={'e': 'stale session generation for document aff52479-dc20-4f81-9cd8-cc194f9e8e5c; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document aff52479-dc20-4f81-9cd8-cc194f9e8e5c; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3580', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
+      "ts": "2026-12-13T22:21:57+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "append_stale={'e': 'stale session generation for document 8f200ea8-82a7-4d32-95ef-e4e05ea57257; recovery operation was not applied', 'ok': False}; compact_stale={'e': 'stale session generation for document 8f200ea8-82a7-4d32-95ef-e4e05ea57257; recovery operation was not applied', 'ok': False}; compact_rev_mismatch={'e': 'recovery journal error: checkpoint revision mismatch: metadata 999999999999 != snapshot revision 3610', 'ok': False}; init_invalid_snapshot={'e': 'invalid snapshot JSON: missing field `document_id` at line 1 column 14', 'ok': False}; revision_after=3610"
     },
     {
       "id": "N8",
       "name": "process kill + restart recovery equality",
       "status": "PASS",
-      "ts": "2026-12-13T16:04:12+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "pre_rev=3610 post_rev=3610 hash 38fdc2276155ded8->38fdc2276155ded8 layers 810->810 boot=dialog;session_attempts=1;claimed_pids=[8064] recover_clicked=True"
+      "ts": "2026-12-13T22:22:05+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "pre_rev=3610 post_rev=3610 hash 38fdc2276155ded8->38fdc2276155ded8 layers 810->810 boot=dialog;session_attempts=1;claimed_pids=[27504] recover_clicked=True"
     },
     {
       "id": "N9",
       "name": "S13 recovered path does not authorize autosave/save",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:21+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "boot=dialog;session_attempts=1;claimed_pids=[7068]; header='Vekta\\nFile\\nEdit\\nView\\nObject\\nUntitled\\nr3610\\n92%\\nSystem\\nAutosave Off\\nRecovery synced\\nvello_gpu'; sentinel_unchanged=True autosave_changed=False; ctrl_s_dialog={'presentOnly': True, 'found': True, 'dialog_pid': 7068, 'title_matched': True, 'found_at': '2026-12-13T16:05:11.1817457+05:30', 'mode': 'query', 'title': 'Save Vekta File'}"
+      "ts": "2026-12-13T22:23:07+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "boot=dialog;session_attempts=1;claimed_pids=[21236]; header='Vekta\\nFile\\nEdit\\nView\\nObject\\nUntitled\\nr3610\\n92%\\nSystem\\nAutosave Off\\nRecovery synced\\nvello_gpu'; sentinel_unchanged=True autosave_changed=False; ctrl_s_dialog={'presentOnly': True, 'found': True, 'dialog_pid': 21236, 'title_matched': True, 'found_at': '2026-12-13T22:23:05.0387767+05:30', 'mode': 'query', 'title': 'Save Vekta File'}"
     },
     {
       "id": "N10a",
       "name": "PR4C degraded recovery (corrupt journal -> snapshot copy)",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:26+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "boot=dialog;session_attempts=1;claimed_pids=[1372]; recover_clicked=True; revision_after=0 (restart-at-0 expected); undo_disabled=True; layers=810; body_head='Recover unsaved work?\\n\\nVekta found an unretired recovery journal for C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T102441Z-8'"
+      "ts": "2026-12-13T22:23:12+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "boot=dialog;session_attempts=1;claimed_pids=[14592]; recover_clicked=True; revision_after=0 (restart-at-0 expected); undo_disabled=True; layers=810; body_head='Recover unsaved work?\\n\\nVekta found an unretired recovery journal for C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T164159Z-7'"
     },
     {
       "id": "N10b",
       "name": "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:31+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "uia={'set': 'clipboard', 'found_at': '2026-12-13T16:05:27.1136962+05:30', 'title': 'Save Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T102441Z-87c92e090294-pid27808\\\\docs\\\\native-degraded-save.vekta', 'dismissed': True, 'dialog_pid': 1372, 'found': True, 'set_at': '2026-12-13T16:05:28.3864053+05:30', 'clicked': 'ENTER-fallback', 'initial_name': 'Untitled', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T16:05:28.7475523+05:30'}; size=50570; prompt_seen=True; orig_sha_unchanged_at_prompt=True; wrong_sha_retire_rejected=True ({'e': 'recovery journal error: original recovery evidence changed since degraded preparation; refusing retirem); keep_clicked=True; orig_intact_after_keep=True"
+      "ts": "2026-12-13T22:23:20+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "uia={'set': 'clipboard', 'found_at': '2026-12-13T22:23:13.2361794+05:30', 'title': 'Save Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T164159Z-761f16ef2fe2-pid25592\\\\docs\\\\native-degraded-save.vekta', 'dismissed': True, 'dialog_pid': 14592, 'found': True, 'set_at': '2026-12-13T22:23:14.5859264+05:30', 'clicked': 'ENTER-fallback', 'initial_name': 'Untitled', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T22:23:18.8470299+05:30'}; size=50881; prompt_seen=True; orig_sha_unchanged_at_prompt=True; wrong_sha_retire_rejected=True ({'e': 'recovery journal error: original recovery evidence changed since degraded preparation; refusing retirem); keep_clicked=True; orig_intact_after_keep=True"
     },
     {
       "id": "N11",
       "name": "S05 legacy extreme geometry (1.7e308) loads on GPU",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:36+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "planted=node.x; boot=dialog;session_attempts=1;claimed_pids=[26652]; header_gpu=True; screenshot_bytes=104412; layers=810"
+      "ts": "2026-12-13T22:23:25+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "planted=node.x; boot=dialog;session_attempts=1;claimed_pids=[26568]; header_gpu=True; screenshot_bytes=104517; layers=810"
     },
     {
       "id": "N12",
       "name": "graceful dirty shutdown (WM_CLOSE -> Discard -> exit)",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:38+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:23:28+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "guard_shown=True discard_clicked=True exited=True recovery_retired=True"
     },
     {
       "id": "N13",
       "name": "graceful clean shutdown (no edits)",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:41+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:23:31+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "boot=discarded-preexisting(None) clicked=True; exited=True"
+    },
+    {
+      "id": "N14",
+      "name": "recovered-path access-denied retry does not wedge save queue",
+      "status": "FAIL",
+      "ts": "2026-12-13T22:25:24+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "boot=dialog;session_attempts=1;claimed_pids=[27088]; dlg1={'set': 'clipboard', 'found_at': '2026-12-13T22:23:38.5178226+05:30', 'title': 'Save Vekta File', 'readback': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T164159Z-761f16ef2fe2-pid25592\\\\docs\\\\sentinel-retry.vekta', 'dismissed': False, 'dialog_pid': 27088, 'found': True, 'set_at': '2026-12-13T22:23:39.6585316+05:30', 'clicked': 'ENTER-fallback', 'initial_name': 'Untitled', 'mode': 'type', 'title_matched': True, 'readback_ok': True, 'attempts': 1, 'dismissed_at': '2026-12-13T22:23:52.4830941+05:30'}; retry_query={'presentOnly': True, 'found': True, 'dialog_pid': 27088, 'title_matched': True, 'found_at': '2026-12-13T22:23:53.3553661+05:30', 'mode': 'query', 'title': 'Save Vekta File'}; retry_cancel={'found_at': '2026-12-13T22:23:54.1625573+05:30', 'title': 'Save Vekta File', 'dialog_pid': 27088, 'found': True, 'clicked': 'ESC-fallback', 'mode': 'cancel', 'title_matched': True, 'dismissed': False, 'dismissed_at': '2026-12-13T22:24:02.6831320+05:30'}; denial_status_seen=False; dlg3={'dismissed_at': '2026-12-13T22:24:54.2544415+05:30', 'error': 'filename_readback_mismatch', 'found_at': '2026-12-13T22:24:04.0717125+05:30', 'title': 'Save Vekta File', 'readback': None, 'dismissed': False, 'dialog_pid': 27088, 'found': True, 'set_at': '2026-12-13T22:24:45.2380078+05:30', 'dismiss_method': 'ESC-fallback', 'initial_name': 'C:\\\\Users\\\\rockerrishabh\\\\AppData\\\\Local\\\\Temp\\\\opencode\\\\vekta-native-iso\\\\runs\\\\20261213T164159Z-761f16ef2fe2-pid25592\\\\docs\\\\sentinel-retry.vekta', 'mode': 'type', 'title_matched': True, 'readback_ok': False, 'attempts': 5, 'focus_via': 'mouse-click'}; exists_c=False waited_c=30.0; sentinel_unchanged=True; unwedged=False"
     },
     {
       "id": "N7",
       "name": "concurrent mutations during checkpointing",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:41+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
+      "ts": "2026-12-13T22:25:34+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
       "evidence": "sustained loop ran continuous edits across every-25-tx compactions with monotonic layer growth and no lost edits (see N1/N5); no separate timing fault injected"
     },
     {
       "id": "M1",
       "name": "peak memory sample",
       "status": "PASS",
-      "ts": "2026-12-13T16:05:41+05:30",
-      "run_id": "20261213T102441Z-87c92e090294-pid27808",
-      "evidence": "peak working set=168091648 bytes (160.3 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
+      "ts": "2026-12-13T22:25:34+05:30",
+      "run_id": "20261213T164159Z-761f16ef2fe2-pid25592",
+      "evidence": "peak working set=168968192 bytes (161.1 MiB), app + direct msedgewebview2 children summed via Get-Process WorkingSet64 during sustained editing"
     }
   ]
 }
