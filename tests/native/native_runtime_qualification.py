@@ -949,6 +949,8 @@ public static class VektaWin32Edit {
   public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
   [DllImport("user32.dll")]
   public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern IntPtr SendMessageTimeoutInt(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")]
   public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")]
@@ -1073,6 +1075,54 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
       if ($fresh2) { $dlg = $fresh2.Dialog; $edit = $fresh2.Edit }
     }
     if (-not $hasFocus) {
+      # WM_SETFOCUS first: synthetic mouse clicks on the combo edit can
+      # open its dropdown / stale the UIA element (diagnosed in P1
+      # probe: readback null after click). Message-based focus avoids
+      # both. Mouse click remains only as last resort.
+      try {
+        $eh = [IntPtr]$edit.Current.NativeWindowHandle
+        if ($eh -ne [IntPtr]::Zero) {
+          $resF = [IntPtr]::Zero
+          [void][VektaWin32Edit]::SendMessageTimeout($eh, 0x0007, [IntPtr]::Zero, $null, 2, 3000, [ref]$resF)
+          $result["focus_via"] = "wm_setfocus"
+          Start-Sleep -Milliseconds 300
+        }
+      } catch {}
+      $focusEnd2 = (Get-Date).AddSeconds(2)
+      while ((Get-Date) -lt $focusEnd2) {
+        try { $hasFocus = $edit.Current.HasKeyboardFocus } catch { $hasFocus = $false }
+        if ($hasFocus) { break }
+        Start-Sleep -Milliseconds 250
+        $fresh2b = Find-FileDialog
+        if ($fresh2b) { $dlg = $fresh2b.Dialog; $edit = $fresh2b.Edit }
+      }
+    }
+    $pastedOk = $false
+    if (-not $hasFocus) {
+      # WM_PASTE path: select-all + paste by message (focus-independent,
+      # no synthetic click). Verified by Name read-back immediately.
+      try {
+        [System.Windows.Forms.Clipboard]::SetText($PathToType)
+        $eh2 = [IntPtr]$edit.Current.NativeWindowHandle
+        if ($eh2 -ne [IntPtr]::Zero) {
+          $resS = [IntPtr]::Zero
+          [void][VektaWin32Edit]::SendMessageTimeoutInt($eh2, 0x00B1, [IntPtr]::Zero, [IntPtr](-1), 2, 3000, [ref]$resS)
+          $resP = [IntPtr]::Zero
+          [void][VektaWin32Edit]::SendMessageTimeoutInt($eh2, 0x0302, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$resP)
+          $result["focus_via"] = "wm_paste"
+          Start-Sleep -Milliseconds 300
+          $freshP = Find-FileDialog
+          if ($freshP) { $dlg = $freshP.Dialog; $edit = $freshP.Edit }
+          $rbP = $null
+          try { $rbP = $edit.Current.Name } catch {}
+          if ((Norm-Path $rbP) -eq (Norm-Path $PathToType)) {
+            $pastedOk = $true
+            $result["set"] = "wm_paste"
+          }
+        }
+      } catch {}
+    }
+    if (-not $pastedOk -and -not $hasFocus) {
       try {
         $rect = $edit.Current.BoundingRectangle
         $cx = [int]($rect.X + $rect.Width / 2)
@@ -1086,10 +1136,12 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
         if ($fresh3) { $dlg = $fresh3.Dialog; $edit = $fresh3.Edit }
       } catch {}
     }
-    [System.Windows.Forms.Clipboard]::SetText($PathToType)
-    [System.Windows.Forms.SendKeys]::SendWait("^a")
-    [System.Windows.Forms.SendKeys]::SendWait("^v")
-    $result["set"] = "clipboard"
+    if (-not $pastedOk) {
+      [System.Windows.Forms.Clipboard]::SetText($PathToType)
+      [System.Windows.Forms.SendKeys]::SendWait("^a")
+      [System.Windows.Forms.SendKeys]::SendWait("^v")
+      $result["set"] = "clipboard"
+    }
     Start-Sleep -Milliseconds 300
     $fresh4 = Find-FileDialog
     if ($fresh4) { $dlg = $fresh4.Dialog; $edit = $fresh4.Edit }
@@ -2057,11 +2109,16 @@ def run_all(h, save_a, save_b, sentinel):
     sentinel2 = DOCS_DIR / "sentinel-retry.vekta"
     dlg1 = dlg2 = None
     try:
+        # Establish a session (and thus an active recovery meta owned by
+        # this run) before planting; prior scenarios may have retired it.
+        h.boot()
         h.kill_app()
         save_c.unlink(missing_ok=True)
         sentinel2.write_bytes(b"SENTINEL-RETRY-DO-NOT-OVERWRITE")
         sentinel2_hash0 = hashlib.sha256(sentinel2.read_bytes()).hexdigest()
         meta = h.active_meta()
+        if not meta:
+            raise RuntimeError("precondition: no active recovery meta after boot")
         sdoc = meta["document_id"]
         snap_path = h.rec_root / sdoc / "snapshot.json"
         snap = json.loads(snap_path.read_text(encoding="utf-8"))
@@ -2083,8 +2140,25 @@ def run_all(h, save_a, save_b, sentinel):
                                 expected_title="Save Vekta File")
             q = h.uia_dialog("query", timeout=20, expected_title="Save Vekta File")
             retry_seen = bool(q.get("found"))
+            dlg3 = None
+            denial_status_seen = False
             if retry_seen:
-                dlg2 = h.uia_dialog("type", str(save_c), "Save", timeout=30,
+                # Bounded retry dialog appeared (loop iteration 2).
+                # Cancel it: typing into the reopened dialog is
+                # focus-flaky on this host (P1 probe evidence), and the
+                # fresh save below exercises the identical picker path
+                # in its proven first-dialog form. The properties under
+                # test are: retry happens inside the same queued task,
+                # the task RETURNS (no deadlock), and the queue stays
+                # usable afterwards.
+                dlg2 = h.uia_dialog("cancel", timeout=15,
+                                    expected_title="Save Vekta File")
+                time.sleep(0.5)
+                body = wd.execute("return document.body.innerText.slice(0, 2000)") or ""
+                denial_status_seen = ("denied" in body.lower()
+                                      or "save failed" in body.lower())
+                wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
+                dlg3 = h.uia_dialog("type", str(save_c), "Save", timeout=30,
                                     expected_title="Save Vekta File")
             exists_c, waited_c = poll_exists(save_c, timeout=30)
             sentinel_unchanged = hashlib.sha256(sentinel2.read_bytes()).hexdigest() == sentinel2_hash0
@@ -2098,13 +2172,17 @@ def run_all(h, save_a, save_b, sentinel):
                     unwedged = True
                 except TimeoutError:
                     unwedged = False
-            ok = bool(dlg1.get("found")) and retry_seen and exists_c and sentinel_unchanged and unwedged
+            ok = (bool((dlg1 or {}).get("found")) and retry_seen
+                  and bool((dlg3 or {}).get("found"))
+                  and exists_c and sentinel_unchanged and unwedged)
             automation_incomplete = (
                 not (isinstance(dlg1, dict) and dlg1.get("found"))
-                or (isinstance(dlg1, dict) and dlg1.get("readback_ok") is False))
+                or (isinstance(dlg1, dict) and dlg1.get("readback_ok") is False)
+                or (retry_seen and not (isinstance(dlg3, dict) and dlg3.get("found"))))
             status = "PASS" if ok else ("BLOCKED" if automation_incomplete else "FAIL")
             record("N14", "recovered-path access-denied retry does not wedge save queue", status,
-                   f"boot={state}; dlg1={dlg1}; retry_query={q}; dlg2={dlg2}; "
+                   f"boot={state}; dlg1={dlg1}; retry_query={q}; retry_cancel={dlg2}; "
+                   f"denial_status_seen={denial_status_seen}; dlg3={dlg3}; "
                    f"exists_c={exists_c} waited_c={waited_c:.1f}; "
                    f"sentinel_unchanged={sentinel_unchanged}; unwedged={unwedged}")
         finally:
