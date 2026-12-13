@@ -678,8 +678,11 @@ function Find-FileDialog {
     [System.Windows.Automation.Condition]::TrueCondition)
   $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ClassNameProperty, "#32770")
-  $editCond = New-Object System.Windows.Automation.PropertyCondition(
+  $aidCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1001")
+  $clsCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ClassNameProperty, "Edit")
+  $editCond = New-Object System.Windows.Automation.AndCondition($aidCond, $clsCond)
   foreach ($w in $windows) {
     if ($pidSet.Count -gt 0 -and -not $pidSet.ContainsKey($w.Current.ProcessId)) { continue }
     $dlgs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
@@ -706,6 +709,49 @@ function Invoke-Button($dlg, $name) {
   }
   return $false
 }
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class VektaWin32Edit {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")]
+  public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")]
+  public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extraInfo);
+}
+"@
+} catch {}
+function Get-EditTextHwnd($edit) {
+  try {
+    $hwnd = [IntPtr]$edit.Current.NativeWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero) { return $null }
+    $len = [VektaWin32Edit]::GetWindowTextLength($hwnd)
+    $sb = New-Object System.Text.StringBuilder ($len + 2)
+    [void][VektaWin32Edit]::GetWindowText($hwnd, $sb, $sb.Capacity)
+    return $sb.ToString()
+  } catch { return $null }
+}
+function Set-EditTextHwnd($edit, $text) {
+  try {
+    $hwnd = [IntPtr]$edit.Current.NativeWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero) { return $false }
+    $res = [IntPtr]::Zero
+    # WM_SETTEXT = 0x000C, SMTO_ABORTIFHUNG = 2. Focus-independent:
+    # the common-dialog Edit exposes no usable UIA value pattern on
+    # this host (diagnosed in P1), and SetFocus can race activation.
+    [void][VektaWin32Edit]::SendMessageTimeout($hwnd, 0x000C, [IntPtr]::Zero, $text, 2, 5000, [ref]$res)
+    return $true
+  } catch { return $false }
+}
 function Read-EditValue($edit) {
   try {
     $vp = $null
@@ -720,11 +766,9 @@ function Read-EditValue($edit) {
       if ($null -ne $v) { return $v }
     }
   } catch {}
-  # The common-dialog filename Edit exposes neither pattern on this
-  # host (the historical set="clipboard" path). Fall back to copy-back:
-  # focus the edit, select-all + copy, then read the clipboard. This
-  # uses the same channel as the paste, so it verifies what the dialog
-  # actually contains.
+  $hwndText = Get-EditTextHwnd $edit
+  if ($null -ne $hwndText) { return $hwndText }
+  # Last resort: copy-back via clipboard (same channel as paste).
   try {
     $edit.SetFocus()
     [System.Windows.Forms.SendKeys]::SendWait("^a")
@@ -762,22 +806,55 @@ $result = @{ found = $true; mode = $Mode; title = $dlg.Current.Name;
              found_at = (Get-Date).ToString('o') }
 if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $edit = $found.Edit
-  $edit.SetFocus()
-  $vp = $null
-  if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-    $vp.SetValue($PathToType)
-    $result["set"] = $true
-  } else {
+  # Activation wait: UIA can see the dialog before it is foreground;
+  # keyboard paste races activation (diagnosed in P1). Poll bounded.
+  $dlgHwnd = [IntPtr]$dlg.Current.NativeWindowHandle
+  $actEnd = (Get-Date).AddSeconds(5)
+  while ((Get-Date) -lt $actEnd) {
+    try {
+      if ([VektaWin32Edit]::GetForegroundWindow() -eq $dlgHwnd) { break }
+    } catch {}
+    Start-Sleep -Milliseconds 200
+  }
+  # Filename text channel (diagnosed in P1): the inner Edit's HWND
+  # text is always empty and it exposes no usable UIA value pattern;
+  # the current filename lives in the Edit element's UIA Name
+  # (initially "Untitled"), and the Edit holds keyboard focus by
+  # default. Set = focus-verified clipboard paste; verify = Name
+  # read-back. Bounded attempts with re-focus between them.
+  $result["initial_name"] = $edit.Current.Name
+  $readback = $null
+  $attempts = 0
+  foreach ($attempt in 1..3) {
+    $attempts = $attempt
+    try { $edit.SetFocus() } catch {}
+    Start-Sleep -Milliseconds 250
+    if (-not $edit.Current.HasKeyboardFocus) {
+      try {
+        $rect = $edit.Current.BoundingRectangle
+        $cx = [int]($rect.X + $rect.Width / 2)
+        $cy = [int]($rect.Y + $rect.Height / 2)
+        [void][VektaWin32Edit]::SetCursorPos($cx, $cy)
+        [VektaWin32Edit]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+        [VektaWin32Edit]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+        $result["focus_via"] = "mouse-click"
+        Start-Sleep -Milliseconds 300
+      } catch {}
+    }
     [System.Windows.Forms.Clipboard]::SetText($PathToType)
     [System.Windows.Forms.SendKeys]::SendWait("^a")
     [System.Windows.Forms.SendKeys]::SendWait("^v")
     $result["set"] = "clipboard"
+    Start-Sleep -Milliseconds 300
+    try { $readback = $edit.Current.Name } catch { $readback = $null }
+    if ((Norm-Path $readback) -eq (Norm-Path $PathToType)) { break }
+    $result.Remove("set")
+    $readback = $null
   }
+  $result["attempts"] = $attempts
   $result["set_at"] = (Get-Date).ToString('o')
-  Start-Sleep -Milliseconds 300
   # Filename read-back verification (P1): never click Save believing a
   # path the dialog does not actually contain.
-  $readback = Read-EditValue $edit
   $result["readback"] = $readback
   $result["readback_ok"] = ((Norm-Path $readback) -eq (Norm-Path $PathToType))
   if (-not $result["readback_ok"]) {
