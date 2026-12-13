@@ -1082,7 +1082,7 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $result["initial_name"] = $edit.Current.Name
   $readback = $null
   $attempts = 0
-  foreach ($attempt in 1..3) {
+  foreach ($attempt in 1..5) {
     $attempts = $attempt
     # Re-acquire elements per attempt: interacting (especially mouse
     # click) can stale cached UIA elements; reads on stale elements
@@ -2158,6 +2158,14 @@ def run_all(h, save_a, save_b, sentinel):
             wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])  # Ctrl+S manual
             dlg1 = h.uia_dialog("type", str(sentinel2), "Save", timeout=30,
                                 expected_title="Save Vekta File")
+            if not (isinstance(dlg1, dict) and dlg1.get("readback_ok")):
+                # One bounded automation retry with a fresh picker (both
+                # attempts recorded; app assertions are never retried).
+                time.sleep(0.5)
+                wd.key_actions([("down", "\uE009"), ("press", "s"), ("up", "\uE009")])
+                dlg1b = h.uia_dialog("type", str(sentinel2), "Save", timeout=30,
+                                     expected_title="Save Vekta File")
+                dlg1 = dlg1b if (isinstance(dlg1b, dict) and dlg1b.get("readback_ok")) else dlg1
             q = h.uia_dialog("query", timeout=20, expected_title="Save Vekta File")
             retry_seen = bool(q.get("found"))
             dlg3 = None
