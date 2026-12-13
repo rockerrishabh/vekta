@@ -833,7 +833,7 @@ def main():
                "refusing to start against a shared machine state")
         pad_missing_scenarios()
         RUN_META["finished_at"] = _now_iso()
-        write_results(h, args)
+        write_results(h, args, final=True)
         print(f"done: BLOCKED pre-existing app instances; run_id={RUN_ID}")
         return 2
 
@@ -850,7 +850,7 @@ def main():
                "tauri-driver /status never became ready")
         pad_missing_scenarios()
         RUN_META["finished_at"] = _now_iso()
-        write_results(h, args)
+        write_results(h, args, final=True)
         print(f"done: INFRA driver start failed; run_id={RUN_ID}")
         return 2
 
@@ -872,7 +872,8 @@ def main():
             cleanup(h, sentinel)
         except Exception as e:
             record("CLEANUP", "harness cleanup", "INFRA", repr(e))
-        write_results(h, args)
+            RUN_META["finished_at"] = _now_iso()
+        write_results(h, args, final=True)
     code = classify_exit()
     counts = {s: sum(1 for r in RESULTS if r["status"] == s)
               for s in ("PASS", "FAIL", "BLOCKED", "NOTRUN", "INFRA")}
