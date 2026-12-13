@@ -107,6 +107,8 @@ def _reclassify(status, evidence_text):
         return "INFRA"
     if "execute failed -1" in evidence_text:
         return "BLOCKED"
+    if "foreign recovery" in evidence_text:
+        return "BLOCKED"
     return status
 
 
@@ -147,10 +149,24 @@ def pad_missing_scenarios():
 
 
 def classify_exit():
-    """0 clean PASS; 1 any FAIL; 2 any BLOCKED/INFRA; 3 any NOTRUN only."""
+    """0 clean PASS; 1 any FAIL; 2 any BLOCKED/INFRA or evidence-integrity
+    violation; 3 any NOTRUN only.
+
+    Strict verdict (P1 final correction): exactly one result per
+    expected scenario ID is required for a clean verdict — missing or
+    duplicated IDs are an evidence-integrity failure (exit 2), never a
+    silent pass. Extra non-scenario records (HARNESS/CLEANUP) are
+    allowed and classified by their status.
+    """
     statuses = [r["status"] for r in RESULTS]
     if "FAIL" in statuses:
         return 1
+    counts = {sid: 0 for sid, _ in EXPECTED_SCENARIOS}
+    for r in RESULTS:
+        if r["id"] in counts:
+            counts[r["id"]] += 1
+    if any(c != 1 for c in counts.values()):
+        return 2
     if "BLOCKED" in statuses or "INFRA" in statuses:
         return 2
     if "NOTRUN" in statuses:
@@ -225,11 +241,78 @@ def run(cmd, timeout=60, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
 
 
+def _proc_identity(pid):
+    """(creation_filetime_ticks, exe_path_lower) for pid, or None.
+
+    Ownership is established by this full identity, never by PID alone:
+    a reused PID (different creation time or different executable)
+    does not match a previously claimed identity.
+    """
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_ulong),
+                            ("dwHighDateTime", ctypes.c_ulong)]
+
+            creation = FILETIME()
+            # All four out-buffers must be real: passing None for the
+            # trailing params crashes ctypes marshaling on this host.
+            _exit, _kernel, _user = FILETIME(), FILETIME(), FILETIME()
+            ok = kernel32.GetProcessTimes(handle, ctypes.byref(creation),
+                                          ctypes.byref(_exit), ctypes.byref(_kernel),
+                                          ctypes.byref(_user))
+            if not ok:
+                return None
+            ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            ok2 = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+            exe = buf.value.lower() if ok2 else ""
+            return (int(ticks), exe)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _unix_to_filetime_ticks(unix_seconds):
+    return int((float(unix_seconds) + 11644473600) * 10_000_000)
+
+
+RUN_START_EPOCH = time.time()
+
+
+def _port_owner_pid(port=4444):
+    """PID LISTENING on the WebDriver port, or None (netstat -ano)."""
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                           text=True, timeout=30)
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[0] == "TCP" and parts[3] == "LISTENING":
+                local = parts[1]
+                if local.rsplit(":", 1)[-1] == str(port):
+                    try:
+                        return int(parts[4])
+                    except ValueError:
+                        return None
+    except Exception:
+        return None
+    return None
+
+
 class WD:
     def __init__(self, binary):
         self.binary = str(binary)
         self.driver = None
         self.sid = None
+        self.foreign_endpoint_pid = None
+        self.endpoint_mismatch = False
+        self.endpoint_verified = False
 
     def req(self, method, path, body=None, timeout=60):
         data = json.dumps(body).encode() if body is not None else None
@@ -249,6 +332,22 @@ class WD:
             return -1, {"value": {"message": str(e)}}
 
     def start_driver(self):
+        # Endpoint ownership (P1 final correction): never adopt or kill
+        # a foreign WebDriver endpoint. If the port is already owned,
+        # refuse before spawning anything.
+        self.foreign_endpoint_pid = None
+        self.endpoint_mismatch = False
+        self.endpoint_verified = False
+        owner = _port_owner_pid(4444)
+        # Brief grace for a just-stopped predecessor driver to release
+        # the port (boot-retry path); a persistent owner is foreign.
+        grace_deadline = time.time() + 5
+        while owner and time.time() < grace_deadline:
+            time.sleep(0.5)
+            owner = _port_owner_pid(4444)
+        if owner:
+            self.foreign_endpoint_pid = owner
+            return False
         ISO.mkdir(parents=True, exist_ok=True)
         (ISO / "localappdata").mkdir(parents=True, exist_ok=True)
         (ISO / "appdata").mkdir(parents=True, exist_ok=True)
@@ -262,17 +361,40 @@ class WD:
         self.driver = subprocess.Popen([driver_bin, "--native-driver", native_bin],
                                        env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
+        ready = False
         while time.time() < deadline:
+            if self.driver.poll() is not None:
+                break
             code, _ = self.req("GET", "/status", timeout=5)
             if code == 200:
-                return True
+                ready = True
+                break
             time.sleep(0.5)
+        if not ready:
+            return False
+        # Verify the listening endpoint is the process we spawned.
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            owner = _port_owner_pid(4444)
+            if owner == self.driver.pid:
+                self.endpoint_verified = True
+                return True
+            if owner is not None:
+                self.endpoint_mismatch = True
+                return False
+            time.sleep(0.5)
+        self.endpoint_mismatch = True
         return False
 
     def stop_driver(self):
-        if self.driver:
-            run(["taskkill", "/PID", str(self.driver.pid), "/F", "/T"], timeout=30)
-            self.driver = None
+        """Stops only the driver process this WD spawned. Returns True
+        on clean stop (already-exited counts as stopped)."""
+        if not self.driver:
+            return True
+        pid = self.driver.pid
+        r = run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=30)
+        self.driver = None
+        return r.returncode in (0, 128)
 
     def new_session(self):
         # tauri-driver converts W3C alwaysMatch["tauri:options"] where the
@@ -423,11 +545,15 @@ class Harness:
         self.test_doc_dirs = set()
         self.peak_ws = 0
         self.acl_denied_dir = None
-        # Process ownership (M02.9 P1): only instances launched by this
-        # harness/driver session are ever signalled or measured. The
+        # Process ownership (M02.9 P1 final correction): an instance is
+        # owned only when positively claimed at a boot boundary —
+        # appeared during that session creation, executable path equal
+        # to the tested binary, creation time at/after the boot window.
+        # Identity (pid + creation ticks + exe path) is re-verified on
+        # every use, so PID reuse can never inherit ownership. The
         # harness refuses to start at all if a foreign instance exists.
         self.initial_app_pids = set()
-        self.owned_app_pids_set = set()
+        self.owned_identities = {}  # pid -> (creation_ticks, exe_lower)
 
     # -- filesystem helpers -------------------------------------------------
     def doc_dirs(self):
@@ -436,7 +562,17 @@ class Harness:
         return {p.name for p in self.rec_root.iterdir() if p.is_dir()}
 
     def refresh_test_docs(self):
-        self.test_doc_dirs |= (self.doc_dirs() - self.initial_doc_dirs)
+        # Test-owned = created during this run: absent from the startup
+        # snapshot AND filesystem creation time at/after run start
+        # (5s skew tolerance). Directory difference alone is never
+        # treated as ownership (P1 final correction).
+        for name in self.doc_dirs() - self.initial_doc_dirs:
+            try:
+                ctime = (self.rec_root / name).stat().st_ctime
+            except OSError:
+                continue
+            if ctime >= RUN_START_EPOCH - 5:
+                self.test_doc_dirs.add(name)
         return self.test_doc_dirs
 
     def active_meta(self):
@@ -490,17 +626,37 @@ class Harness:
                     pass
         return pids
 
+    def claim_owned_after_boot(self, pre_boot_pids, boot_epoch):
+        """Claim instances that appeared during session creation.
+
+        Only processes that (a) were not present before this boot,
+        (b) execute exactly the tested binary, and (c) were created at
+        or after the boot window started become owned. Anything else —
+        including independently launched instances — is never claimed.
+        """
+        target_exe = str(self.binary.resolve()).lower()
+        claimed = []
+        for pid in sorted(set(self.app_pids()) - set(pre_boot_pids) - self.initial_app_pids):
+            ident = _proc_identity(pid)
+            if ident is None:
+                continue
+            ticks, exe = ident
+            if exe == target_exe and ticks >= _unix_to_filetime_ticks(boot_epoch):
+                self.owned_identities[int(pid)] = ident
+                claimed.append(int(pid))
+        return claimed
+
     def owned_app_pids(self):
-        # Fresh snapshot: currently-running instances minus the
-        # pre-existing (foreign) set captured at startup. The
-        # accumulated ever-owned set is only used for cleanup targeting.
-        current = set(self.app_pids())
-        owned_now = current - self.initial_app_pids
-        self.owned_app_pids_set |= owned_now
-        return sorted(owned_now)
+        # Currently-running instances whose full identity still matches
+        # the claimed identity (PID-reuse proof).
+        alive = []
+        for pid, ident in list(self.owned_identities.items()):
+            if _proc_identity(pid) == ident:
+                alive.append(pid)
+        return sorted(alive)
 
     def owned_ever_pids(self):
-        return sorted(self.owned_app_pids_set & set(self.app_pids()))
+        return self.owned_app_pids()
 
     def sample_ws(self):
         # Sum the app process plus its direct msedgewebview2 children
@@ -527,12 +683,21 @@ class Harness:
 
     def kill_app(self):
         # Ownership-scoped: never signal a foreign (pre-existing) instance.
+        # Failures are aggregated and raised — never swallowed.
+        failures = []
         for pid in self.owned_ever_pids():
-            run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=30)
+            r = run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=30)
+            if r.returncode != 0:
+                failures.append(f"taskkill pid={pid} rc={r.returncode}: {(r.stdout + r.stderr)[:200]}")
         deadline = time.time() + 20
         while time.time() < deadline and self.owned_ever_pids():
             time.sleep(0.5)
+        survivors = self.owned_ever_pids()
+        if survivors:
+            failures.append(f"owned pids still alive after deadline: {survivors}")
         self.wd.end_session()
+        if failures:
+            raise RuntimeError("kill_app failures: " + "; ".join(failures))
 
     def wm_close(self):
         pids = self.owned_app_pids()
@@ -640,6 +805,8 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
         """Create a session and reach the editor. With discard_pending,
         any pre-existing pending recovery is discarded via the app's own
         dialog; otherwise boot stops at the dialog for the scenario."""
+        pre_boot_pids = set(self.app_pids())
+        boot_epoch = time.time()
         self.wd.end_session()
         sid = self.wd.new_session()
         attempts = 1
@@ -669,11 +836,18 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
             return None
 
         state = wait_until(booted, timeout=timeout, interval=0.7, desc="boot state")
-        if attempts > 1:
-            state = f"{state};session_attempts={attempts}"
+        # Positive ownership claim: only instances that appeared during
+        # this boot window, running the tested binary, become owned.
+        claimed = self.claim_owned_after_boot(pre_boot_pids, boot_epoch)
+        if attempts > 1 or claimed:
+            state = f"{state};session_attempts={attempts};claimed_pids={claimed}"
         discarded = None
-        if state == "dialog" and discard_pending:
+        if state.startswith("dialog") and discard_pending:
             before = self.active_meta()
+            pending_doc = (before or {}).get("document_id")
+            if pending_doc not in self.refresh_test_docs():
+                raise RuntimeError(
+                    f"foreign recovery not test-owned (doc={pending_doc}); refusing to discard")
             clicked = self.click_label("Discard recovery") or self.click_label("Discard")
             discarded = (before or {}).get("document_id")
             self.wait_editor(timeout=60)
@@ -989,7 +1163,8 @@ def _interrupted(signum, frame):
 
 
 def main():
-    global ISO, DOCS_DIR, RUN_ID, RUN_META
+    global ISO, DOCS_DIR, RUN_ID, RUN_META, RUN_START_EPOCH
+    RUN_START_EPOCH = time.time()
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=str(REPO / "target/release/vekta-desktop.exe"))
     ap.add_argument("--max-sustained", type=int, default=MAX_SUSTAINED)
@@ -1041,17 +1216,22 @@ def main():
         if p.exists():
             p.unlink()
 
-    if not h.wd.start_driver():
-        record("N0", "session boot + pre-existing recovery handling", "INFRA",
-               "tauri-driver /status never became ready")
-        pad_missing_scenarios()
-        RUN_META["finished_at"] = _now_iso()
-        write_results(h, args, final=True)
-        print(f"done: INFRA driver start failed; run_id={RUN_ID}")
-        return 2
-
+    # Driver acquisition/startup lives INSIDE the protected lifecycle:
+    # partial startup failures still flow through cleanup below.
     try:
-        run_all(h, save_a, save_b, sentinel)
+        if not h.wd.start_driver():
+            if h.wd.foreign_endpoint_pid:
+                record("N0", "session boot + pre-existing recovery handling", "BLOCKED",
+                       f"WebDriver endpoint 4444 already owned by pid "
+                       f"{h.wd.foreign_endpoint_pid}; refusing to adopt or kill a foreign driver")
+            elif h.wd.endpoint_mismatch:
+                record("N0", "session boot + pre-existing recovery handling", "INFRA",
+                       "WebDriver endpoint ownership could not be verified for spawned driver")
+            else:
+                record("N0", "session boot + pre-existing recovery handling", "INFRA",
+                       "tauri-driver /status never became ready")
+        else:
+            run_all(h, save_a, save_b, sentinel)
     except InterruptedError as e:
         record("HARNESS", "interrupted", "INFRA", f"harness interrupted ({e}); cleanup in finally")
     except Exception as e:
@@ -1060,14 +1240,15 @@ def main():
         traceback.print_exc()
     finally:
         # Persist evidence BEFORE cleanup; cleanup must never lose it.
-        # A cleanup failure is itself recorded (INFRA) and persisted.
+        # Cleanup failures are aggregated, recorded (INFRA), and
+        # persisted in the final write — a failed cleanup can never
+        # leave a clean PASS verdict (classify_exit sees the INFRA).
         pad_missing_scenarios()
         RUN_META["finished_at"] = _now_iso()
         write_results(h, args)
-        try:
-            cleanup(h, sentinel)
-        except Exception as e:
-            record("CLEANUP", "harness cleanup", "INFRA", repr(e))
+        cleanup_errors = cleanup(h, sentinel)
+        if cleanup_errors:
+            record("CLEANUP", "harness cleanup", "INFRA", "; ".join(cleanup_errors))
             RUN_META["finished_at"] = _now_iso()
         write_results(h, args, final=True)
     code = classify_exit()
@@ -1116,39 +1297,63 @@ def write_results(h, args, final=False):
 
 
 def cleanup(h, sentinel):
-    try:
-        if h.acl_denied_dir:
-            run(["icacls", str(h.acl_denied_dir), "/remove:d",
-                 os.environ.get("USERNAME", "")], timeout=30)
+    """Aggregated cleanup (P1 final correction): every step's failure
+    is collected and returned; nothing is swallowed. Only positively
+    test-owned artifacts are touched (identity-verified owned app
+    processes, this run's driver process, run-created recovery dirs).
+    Returns a list of failure strings (empty = clean)."""
+    errors = []
+    if h.acl_denied_dir:
+        try:
+            r = run(["icacls", str(h.acl_denied_dir), "/remove:d",
+                     os.environ.get("USERNAME", "")], timeout=30)
+            if r.returncode != 0:
+                errors.append(f"icacls rc={r.returncode}: {(r.stdout + r.stderr)[:200]}")
             h.acl_denied_dir = None
-    except Exception:
-        pass
+        except Exception as e:
+            errors.append(f"icacls: {e!r}")
     try:
         h.kill_app()
-    except Exception:
-        pass
+    except Exception as e:
+        errors.append(f"kill_app: {e}")
     try:
         h.wd.end_session()
-        h.wd.stop_driver()
-    except Exception:
-        pass
-    # Remove only recovery doc dirs created during this run.
-    h.refresh_test_docs()
-    for name in h.test_doc_dirs:
-        d = h.rec_root / name
-        if d.is_dir():
-            try:
-                run(["powershell", "-NoProfile", "-Command",
-                     f"Remove-Item -LiteralPath '{d}' -Recurse -Force -ErrorAction SilentlyContinue"], timeout=60)
-            except Exception:
-                pass
-    meta = h.active_meta()
-    if meta and meta.get("document_id") in h.test_doc_dirs:
-        p = h.rec_root / "active.json"
-        if p.exists():
-            p.unlink()
-    if sentinel.exists():
-        sentinel.unlink()
+    except Exception as e:
+        errors.append(f"end_session: {e!r}")
+    try:
+        if not h.wd.stop_driver():
+            errors.append("stop_driver: taskkill failed for owned driver pid")
+    except Exception as e:
+        errors.append(f"stop_driver: {e!r}")
+    # Remove only recovery doc dirs positively established test-owned
+    # (created this run; see refresh_test_docs ctime gate).
+    try:
+        h.refresh_test_docs()
+        for name in sorted(h.test_doc_dirs):
+            d = h.rec_root / name
+            if d.is_dir():
+                r = run(["powershell", "-NoProfile", "-Command",
+                         f"Remove-Item -LiteralPath '{d}' -Recurse -Force -ErrorAction Stop"], timeout=60)
+                if r.returncode != 0:
+                    errors.append(f"recovery dir remove {name} rc={r.returncode}: {(r.stdout + r.stderr)[:200]}")
+                elif d.exists():
+                    errors.append(f"recovery dir remains after remove: {name}")
+    except Exception as e:
+        errors.append(f"recovery cleanup: {e!r}")
+    try:
+        meta = h.active_meta()
+        if meta and meta.get("document_id") in h.test_doc_dirs:
+            p = h.rec_root / "active.json"
+            if p.exists():
+                p.unlink()
+    except Exception as e:
+        errors.append(f"active.json cleanup: {e!r}")
+    try:
+        if sentinel.exists():
+            sentinel.unlink()
+    except Exception as e:
+        errors.append(f"sentinel unlink: {e!r}")
+    return errors
 
 
 def run_all(h, save_a, save_b, sentinel):
