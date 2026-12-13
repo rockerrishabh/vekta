@@ -980,6 +980,34 @@ function Set-EditTextHwnd($edit, $text) {
     return $true
   } catch { return $false }
 }
+function Dismiss-Dialog($dlg) {
+  # Cancel via Invoke, else BM_CLICK on the Cancel button, else
+  # WM_CLOSE to the dialog itself (ESC via SendKeys races foreground
+  # focus on reopened dialogs — diagnosed in P1/N14 evidence).
+  if (Invoke-Button $dlg "Cancel") { return "invoke-cancel" }
+  try {
+    $cond2 = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::NameProperty, "Cancel")
+    $btn2 = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond2)
+    $bh = [IntPtr]$btn2.Current.NativeWindowHandle
+    if ($bh -ne [IntPtr]::Zero) {
+      $resB = [IntPtr]::Zero
+      [void][VektaWin32Edit]::SendMessageTimeoutInt($bh, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$resB)
+      return "bm_click-cancel"
+    }
+  } catch {}
+  try {
+    $dh = [IntPtr]$dlg.Current.NativeWindowHandle
+    if ($dh -ne [IntPtr]::Zero) {
+      $resC = [IntPtr]::Zero
+      [void][VektaWin32Edit]::SendMessageTimeoutInt($dh, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$resC)
+      return "wm_close"
+    }
+  } catch {}
+  try { $dlg.SetFocus() } catch {}
+  [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+  return "ESC-fallback"
+}
 function Read-EditValue($edit) {
   try {
     $vp = $null
@@ -1164,9 +1192,7 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
     $result["error"] = "filename_readback_mismatch"
     $fresh5 = Find-FileDialog
     if ($fresh5) { $dlg = $fresh5.Dialog }
-    if (-not (Invoke-Button $dlg "Cancel")) {
-      [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
-    }
+    $result["dismiss_method"] = Dismiss-Dialog $dlg
     $result["dismissed"] = Wait-DialogGone 8
     $result["dismissed_at"] = (Get-Date).ToString('o')
     $result | ConvertTo-Json -Compress
@@ -1183,13 +1209,7 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
 } elseif ($Mode -eq "query") {
   $result["presentOnly"] = $true
 } elseif ($Mode -eq "cancel") {
-  if (Invoke-Button $dlg "Cancel") {
-    $result["clicked"] = "Cancel"
-  } else {
-    $found.Edit.SetFocus()
-    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
-    $result["clicked"] = "ESC-fallback"
-  }
+  $result["clicked"] = Dismiss-Dialog $dlg
   $result["dismissed"] = Wait-DialogGone 8
   $result["dismissed_at"] = (Get-Date).ToString('o')
 }
