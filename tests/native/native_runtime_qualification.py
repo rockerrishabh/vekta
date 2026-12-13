@@ -980,10 +980,48 @@ function Set-EditTextHwnd($edit, $text) {
     return $true
   } catch { return $false }
 }
+function Find-ConfirmDialog {
+  # Overwrite confirmation ("... already exists. Do you want to
+  # replace it?") is a separate modal on top of the file dialog; ESC
+  # lands on it (default No) and never reaches the file dialog behind
+  # it (diagnosed in N14 evidence). PID-scoped like file dialogs.
+  $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
+    [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($w in $windows) {
+    if ($pidSet.Count -gt 0 -and -not $pidSet.ContainsKey($w.Current.ProcessId)) { continue }
+    try {
+      if ($w.Current.Name -match 'Confirm') { return $w }
+    } catch {}
+  }
+  return $null
+}
+function Click-ButtonByName($rootEl, $name) {
+  $cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  $btn = $rootEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+  if (-not $btn) { return $false }
+  $ip = $null
+  if ($btn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+    $ip.Invoke(); return $true
+  }
+  try {
+    $bh = [IntPtr]$btn.Current.NativeWindowHandle
+    if ($bh -ne [IntPtr]::Zero) {
+      $resB = [IntPtr]::Zero
+      [void][VektaWin32Edit]::SendMessageTimeoutInt($bh, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$resB)
+      return $true
+    }
+  } catch {}
+  return $false
+}
 function Dismiss-Dialog($dlg) {
   # Cancel via Invoke, else BM_CLICK on the Cancel button, else
   # WM_CLOSE to the dialog itself (ESC via SendKeys races foreground
   # focus on reopened dialogs — diagnosed in P1/N14 evidence).
+  $conf0 = Find-ConfirmDialog
+  if ($conf0) {
+    if (Click-ButtonByName $conf0 "No") { Start-Sleep -Milliseconds 400 }
+  }
   if (Invoke-Button $dlg "Cancel") { return "invoke-cancel" }
   try {
     $cond2 = New-Object System.Windows.Automation.PropertyCondition(
@@ -1203,6 +1241,19 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
   } else {
     [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
     $result["clicked"] = "ENTER-fallback"
+  }
+  # Overwrite confirmation may appear after Save/ENTER for existing
+  # targets: answer Yes explicitly (recorded), then dismissal polls.
+  $confEnd = (Get-Date).AddSeconds(4)
+  $conf = $null
+  while ((Get-Date) -lt $confEnd -and -not $conf) {
+    $conf = Find-ConfirmDialog
+    if (-not $conf) { Start-Sleep -Milliseconds 250 }
+  }
+  if ($conf) {
+    $result["overwrite_confirm_at"] = (Get-Date).ToString('o')
+    if (Click-ButtonByName $conf "Yes") { $result["overwrite_confirm"] = "yes" }
+    Start-Sleep -Milliseconds 400
   }
   $result["dismissed"] = Wait-DialogGone 8
   $result["dismissed_at"] = (Get-Date).ToString('o')
