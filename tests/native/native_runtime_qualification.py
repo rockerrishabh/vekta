@@ -655,19 +655,36 @@ function Invoke-Button($dlg, $name) {
   return $false
 }
 function Read-EditValue($edit) {
-  $vp = $null
-  if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-    return $vp.Current.Value
-  }
-  $lp = $null
-  if ($edit.TryGetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$lp)) {
-    return $lp.Value
-  }
+  try {
+    $vp = $null
+    if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+      return $vp.Current.Value
+    }
+  } catch {}
+  try {
+    $lp = $null
+    if ($edit.TryGetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$lp)) {
+      $v = $lp.Value
+      if ($null -ne $v) { return $v }
+    }
+  } catch {}
+  # The common-dialog filename Edit exposes neither pattern on this
+  # host (the historical set="clipboard" path). Fall back to copy-back:
+  # focus the edit, select-all + copy, then read the clipboard. This
+  # uses the same channel as the paste, so it verifies what the dialog
+  # actually contains.
+  try {
+    $edit.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait("^a")
+    [System.Windows.Forms.SendKeys]::SendWait("^c")
+    Start-Sleep -Milliseconds 200
+    return [System.Windows.Forms.Clipboard]::GetText()
+  } catch {}
   return $null
 }
 function Norm-Path($s) {
   if ($null -eq $s) { return $null }
-  return ($s.Trim() -replace '\\', '/').ToLowerInvariant()
+  return (($s.Trim() -replace [string][char]0, '') -replace '\\', '/').ToLowerInvariant()
 }
 function Wait-DialogGone([int]$Seconds) {
   $end2 = (Get-Date).AddSeconds($Seconds)
@@ -712,7 +729,14 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $result["readback"] = $readback
   $result["readback_ok"] = ((Norm-Path $readback) -eq (Norm-Path $PathToType))
   if (-not $result["readback_ok"]) {
+    # Abort the click (never save to an unverified path) but dismiss the
+    # dialog cleanly so later scenarios are not wedged by a modal.
     $result["error"] = "filename_readback_mismatch"
+    if (-not (Invoke-Button $dlg "Cancel")) {
+      [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+    }
+    $result["dismissed"] = Wait-DialogGone 8
+    $result["dismissed_at"] = (Get-Date).ToString('o')
     $result | ConvertTo-Json -Compress
     exit 0
   }
