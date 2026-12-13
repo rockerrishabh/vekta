@@ -881,7 +881,7 @@ def main():
     return code
 
 
-def write_results(h, args):
+def write_results(h, args, final=False):
     counts = {s: sum(1 for r in RESULTS if r["status"] == s)
               for s in ("PASS", "FAIL", "BLOCKED", "NOTRUN", "INFRA")}
     out = {
@@ -900,16 +900,19 @@ def write_results(h, args):
     }
     payload = json.dumps(out, indent=2, ensure_ascii=False)
     RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    # Immutable per-run artifact (exclusive create; never overwritten).
-    evidence_path = EVIDENCE_DIR / f"{RUN_ID}.json"
-    try:
-        with open(evidence_path, "x", encoding="utf-8") as f:
-            f.write(payload)
-    except FileExistsError:
-        alt = EVIDENCE_DIR / f"{RUN_ID}-again.json"
-        with open(alt, "x", encoding="utf-8") as f:
-            f.write(payload)
+    if final:
+        # Immutable per-run artifact: written exactly once, at the end
+        # of the run (exclusive create; never overwritten). Intermediate
+        # writes during the run go only to the latest-run pointer.
+        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+        evidence_path = EVIDENCE_DIR / f"{RUN_ID}.json"
+        try:
+            with open(evidence_path, "x", encoding="utf-8") as f:
+                f.write(payload)
+        except FileExistsError:
+            alt = EVIDENCE_DIR / f"{RUN_ID}-again.json"
+            with open(alt, "x", encoding="utf-8") as f:
+                f.write(payload)
     # Latest-run pointer (same payload).
     RESULTS_PATH.write_text(payload, encoding="utf-8")
 
