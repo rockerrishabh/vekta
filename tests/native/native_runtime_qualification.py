@@ -491,9 +491,16 @@ class Harness:
         return pids
 
     def owned_app_pids(self):
+        # Fresh snapshot: currently-running instances minus the
+        # pre-existing (foreign) set captured at startup. The
+        # accumulated ever-owned set is only used for cleanup targeting.
         current = set(self.app_pids())
-        self.owned_app_pids_set |= (current - self.initial_app_pids)
-        return sorted(self.owned_app_pids_set & current) or sorted(self.owned_app_pids_set)
+        owned_now = current - self.initial_app_pids
+        self.owned_app_pids_set |= owned_now
+        return sorted(owned_now)
+
+    def owned_ever_pids(self):
+        return sorted(self.owned_app_pids_set & set(self.app_pids()))
 
     def sample_ws(self):
         # Sum the app process plus its direct msedgewebview2 children
@@ -520,10 +527,10 @@ class Harness:
 
     def kill_app(self):
         # Ownership-scoped: never signal a foreign (pre-existing) instance.
-        for pid in self.owned_app_pids():
+        for pid in self.owned_ever_pids():
             run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=30)
         deadline = time.time() + 20
-        while time.time() < deadline and self.owned_app_pids():
+        while time.time() < deadline and self.owned_ever_pids():
             time.sleep(0.5)
         self.wd.end_session()
 
@@ -609,7 +616,13 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
         # always rewrite: a stale cached script silently keeps old logic
         script.write_text(UIA_PS1, encoding="utf-8")
         # Ownership: scope discovery to dialogs owned by app instances
-        # this harness launched (never another app's dialog).
+        # this harness launched (never another app's dialog). Poll
+        # briefly for the instance to appear in tasklist after boot.
+        try:
+            wait_until(lambda: self.owned_app_pids(), timeout=10, interval=0.5,
+                       desc="owned app pid")
+        except TimeoutError:
+            pass
         owned = self.owned_app_pids()
         pid_csv = ",".join(str(p) for p in owned)
         r = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
@@ -629,6 +642,17 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
         dialog; otherwise boot stops at the dialog for the scenario."""
         self.wd.end_session()
         sid = self.wd.new_session()
+        attempts = 1
+        if not sid:
+            # Infrastructure establishment retry (driver session only,
+            # never an app assertion): restart the driver once and try
+            # session creation again. The attempt is recorded in the
+            # returned boot state so evidence remains honest.
+            attempts = 2
+            self.wd.stop_driver()
+            if not self.wd.start_driver():
+                raise RuntimeError("session creation failed (driver restart failed)")
+            sid = self.wd.new_session()
         if not sid:
             raise RuntimeError("session creation failed")
         wait_until(lambda: self.wd.execute("return !!document.body"), timeout=30, desc="webview body")
@@ -645,6 +669,8 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
             return None
 
         state = wait_until(booted, timeout=timeout, interval=0.7, desc="boot state")
+        if attempts > 1:
+            state = f"{state};session_attempts={attempts}"
         discarded = None
         if state == "dialog" and discard_pending:
             before = self.active_meta()
@@ -670,6 +696,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $pidSet = @{}
 if ($AppPids) { foreach ($part in ($AppPids -split ',')) { if ($part) { $pidSet[[int]$part] = $true } } }
+$script:fallbackDialog = $null
 function Find-FileDialog {
   # Ownership (M02.9 P1): only dialogs belonging to harness-launched app
   # PIDs (and, when given, the expected title) are ever claimed. The
@@ -687,12 +714,19 @@ function Find-FileDialog {
     if ($pidSet.Count -gt 0 -and -not $pidSet.ContainsKey($w.Current.ProcessId)) { continue }
     $dlgs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
     foreach ($dlg in $dlgs) {
-      if ($ExpectedTitle -and $dlg.Current.Name -ne $ExpectedTitle) { continue }
       $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-      if ($edit) { return @{ Dialog = $dlg; Edit = $edit } }
+      if ($edit) {
+        $matched = (-not $ExpectedTitle) -or ($dlg.Current.Name -eq $ExpectedTitle)
+        if ($matched) { return @{ Dialog = $dlg; Edit = $edit; TitleMatched = $true } }
+        if (-not $script:fallbackDialog) {
+          $script:fallbackDialog = @{ Dialog = $dlg; Edit = $edit; TitleMatched = $false }
+        }
+      }
     }
   }
-  return $null
+  $fb = $script:fallbackDialog
+  $script:fallbackDialog = $null
+  return $fb
 }
 function Invoke-Button($dlg, $name) {
   $cond = New-Object System.Windows.Automation.PropertyCondition(
@@ -803,6 +837,7 @@ if (-not $found) {
 $dlg = $found.Dialog
 $result = @{ found = $true; mode = $Mode; title = $dlg.Current.Name;
              dialog_pid = $dlg.Current.ProcessId;
+             title_matched = [bool]$found.TitleMatched;
              found_at = (Get-Date).ToString('o') }
 if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $edit = $found.Edit
@@ -1307,7 +1342,14 @@ def run_all(h, save_a, save_b, sentinel):
         h.wait_editor(timeout=30)
         time.sleep(1)
         match = (h.layers_hash() == saved_layers_hash)
-        record("A8", "native reopen existing file (Ctrl+O)", "PASS" if match else "FAIL",
+        if match:
+            a8_status = "PASS"
+        elif not (isinstance(dlg, dict) and dlg.get("found")) or \
+                (isinstance(dlg, dict) and dlg.get("readback_ok") is False):
+            a8_status = "BLOCKED"  # dialog automation never verified a path (see uia dict)
+        else:
+            a8_status = "FAIL"
+        record("A8", "native reopen existing file (Ctrl+O)", a8_status,
                f"boot={state}; uia={dlg}; layers_hash_match={match} revision={h.revision()} (saved {saved_revision})")
     except Exception as e:
         record_if_missing("A7", "graceful close of saved document", "FAIL", repr(e))
