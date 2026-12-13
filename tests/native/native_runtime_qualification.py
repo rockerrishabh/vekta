@@ -845,7 +845,16 @@ window.__TAURI_INTERNALS__.invoke(arguments[0], arguments[1])
         if state.startswith("dialog") and discard_pending:
             before = self.active_meta()
             pending_doc = (before or {}).get("document_id")
-            if pending_doc not in self.refresh_test_docs():
+            owned_docs = self.refresh_test_docs()
+            if pending_doc is not None:
+                allowed = pending_doc in owned_docs
+            else:
+                # No active meta (e.g. retired mid-run): the dialog doc
+                # is provably test-owned only if every recovery dir on
+                # disk is accounted for (initial snapshot or this run).
+                unknown = self.doc_dirs() - self.initial_doc_dirs - owned_docs
+                allowed = not unknown and bool(owned_docs)
+            if not allowed:
                 raise RuntimeError(
                     f"foreign recovery not test-owned (doc={pending_doc}); refusing to discard")
             clicked = self.click_label("Discard recovery") or self.click_label("Discard")
