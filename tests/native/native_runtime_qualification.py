@@ -2032,7 +2032,7 @@ def run_all(h, save_a, save_b, sentinel):
         record_if_missing("N10a", "PR4C degraded recovery (corrupt journal -> snapshot copy)",
                           "FAIL", repr(e))
         record_if_missing("N10b", "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
-                          "NOTRUN", "skipped: N10 raised before completion")
+                          "NOTRUN", f"skipped: N10 raised before completion: {e!r}")
 
     # N11 S05 legacy extreme geometry on GPU ---------------------------------
     try:
