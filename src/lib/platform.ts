@@ -35,12 +35,26 @@ export function detectPlatform(): PlatformCapabilities {
   return cached;
 }
 
+/** Effective browser storage backend after runtime health probing
+ * (M02.9 P3): starts at the detected capability and demotes when a
+ * real write fails, so labels always reflect the working backend. */
+let effectiveBrowserStorage: BrowserStorageKind | null = null;
+
+export function reportBrowserStorageHealth(kind: BrowserStorageKind): void {
+  effectiveBrowserStorage = kind;
+}
+
+export function browserStorageHealth(): BrowserStorageKind {
+  if (effectiveBrowserStorage !== null) return effectiveBrowserStorage;
+  const caps = detectPlatform();
+  return caps.persistentStorage === "native" ? "none" : caps.persistentStorage;
+}
+
 /** Honest header/diagnostics label for where persistence lives. */
 export function platformStorageLabel(): string {
   const caps = detectPlatform();
-  switch (caps.persistentStorage) {
-    case "native":
-      return "Native recovery";
+  if (caps.persistentStorage === "native") return "Native recovery";
+  switch (browserStorageHealth()) {
     case "opfs":
       return "Browser autosave (OPFS, experimental)";
     case "indexeddb":

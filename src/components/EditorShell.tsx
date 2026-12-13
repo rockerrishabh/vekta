@@ -83,6 +83,17 @@ import {
   loadBrowserAutosave,
   saveBrowserAutosave,
 } from "@/lib/browserStorage";
+import {
+  clearBinding,
+  ensureWritePermission,
+  fingerprintOf,
+  getStoredBinding,
+  pickOpenHandle,
+  pickSaveHandle,
+  storeBinding,
+  supportsFileSystemAccess,
+  writeToHandle,
+} from "@/lib/browserFiles";
 import { platformStorageLabel } from "@/lib/platform";
 import initWasm, { VektaWasmEngine } from "@/wasm-pkg/vekta_wasm";
 
@@ -294,7 +305,17 @@ export function EditorShell() {
   const [contextMenuPosition, setContextMenuPosition] = useState<{ x: number; y: number } | null>(
     null,
   );
-  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(false);
+  // Browser autosave preference persists across sessions (P3
+  // consistency: boot restore is gated on it, so it must survive
+  // reloads). Native preference behavior is unchanged.
+  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(() => {
+    if (isTauriRuntime()) return false;
+    try {
+      return window.localStorage.getItem("vekta-browser-autosave-enabled") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [preferredLayersWidth, setPreferredLayersWidth] = useState<number>(() =>
     readStoredPanelWidth(
       LAYERS_WIDTH_STORAGE_KEY,
@@ -687,12 +708,17 @@ export function EditorShell() {
             // Whole-archive snapshot only — not journal recovery.
             try {
               const saved = await loadBrowserAutosave();
-              if (saved && !disposed) {
+              if (saved && !autosaveEnabledRef.current) {
+                // Preference consistency (P3): autosave off means no
+                // restore and no stale snapshot carried forward.
+                void clearBrowserAutosave();
+              } else if (saved && !disposed) {
                 const payload = JSON.parse(eng.load_archive_bytes(saved)) as {
                   document_json: string;
                   created_at_unix_ms: number;
                 };
                 eng.load_document_json(payload.document_json, false);
+                sessionGenerationRef.current = crypto.randomUUID();
                 createdAtUnixMsRef.current = payload.created_at_unix_ms;
                 setCreatedAtUnixMs(payload.created_at_unix_ms);
                 setBrowserNotice("Recovered browser autosave (experimental)");
@@ -770,33 +796,85 @@ export function EditorShell() {
             currentView.document_id;
 
         if (!isTauriRuntime()) {
-          // Browser save = download the serialized archive. The native
-          // fingerprint/conflict machinery does not apply; subsequent
-          // saves download again (Save As semantics every time).
+          // Browser saving (M02.9 P2): File System Access where supported
+          // (Save updates the retained handle; Save As rebinds only after
+          // a successful close; mark_saved only after persistence), else
+          // an explicitly labeled Download Copy that never claims saved.
           if (isAutosave || !isSameDocument()) return false;
+          const capturedRevision = currentView.revision;
+          const docId = currentView.document_id;
+          const suggestedName = `${(currentView.title || "Untitled").replace(/[\\/:*?"<>|]/g, "_")}.vekta`;
+          if (supportsFileSystemAccess()) {
+            try {
+              let handle: Awaited<ReturnType<typeof pickSaveHandle>>;
+              if (forceSaveAs) {
+                handle = await pickSaveHandle(suggestedName);
+                if (!handle) return false; // cancelled: handle/dirty preserved
+              } else {
+                const binding = await getStoredBinding(docId);
+                if (binding) {
+                  const fp = await fingerprintOf(binding.handle);
+                  if (fp.size !== binding.size || fp.lastModified !== binding.lastModified) {
+                    setStatusError(
+                      `"${binding.handle.name}" changed outside Vekta. Use Save As to choose a destination.`,
+                    );
+                    return false;
+                  }
+                  if (!(await ensureWritePermission(binding.handle))) {
+                    setStatusError(
+                      `Permission denied for "${binding.handle.name}". Use Save As to choose a destination.`,
+                    );
+                    return false;
+                  }
+                  handle = binding.handle;
+                } else {
+                  handle = await pickSaveHandle(suggestedName);
+                  if (!handle) return false; // cancelled first save: still untitled/dirty
+                }
+              }
+              if (!isSameDocument()) return false;
+              const bytes = eng.export_archive_bytes(createdAtUnixMsRef.current);
+              await writeToHandle(handle, bytes); // resolves only after close
+              if (!isSameDocument()) return false; // stale completion: never ack
+              const fpAfter = await fingerprintOf(handle);
+              eng.mark_saved(BigInt(capturedRevision), null);
+              eng.ack_journal_revision(docId, BigInt(capturedRevision));
+              // Bind only after successful close + ack (Save As rebind
+              // point); binding persistence failure is non-fatal.
+              await storeBinding(docId, { handle, ...fpAfter });
+              const liveRevision = (JSON.parse(eng.view_state_json()) as EditorViewState).revision;
+              if (liveRevision === capturedRevision) txSinceCheckpointRef.current = 0;
+              setRecoveryError(null);
+              setStatusError(null);
+              currentFilePathRef.current = handle.name;
+              setCurrentFilePath(handle.name);
+              currentFileFingerprintRef.current = `${fpAfter.size}:${fpAfter.lastModified}`;
+              setCurrentFileFingerprint(`${fpAfter.size}:${fpAfter.lastModified}`);
+              setBrowserNotice(`Saved ${handle.name}`);
+              syncViewFromEngine(eng);
+              return true;
+            } catch (err) {
+              setStatusError(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+              return false;
+            }
+          }
+          // Download Copy fallback (unsupported browsers): downloads a
+          // copy only — never marks saved, never acks as persisted.
           try {
             const bytes = eng.export_archive_bytes(createdAtUnixMsRef.current);
             const blob = new Blob([bytes as unknown as BlobPart], {
               type: "application/octet-stream",
             });
-            const fileName = `${(currentView.title || "Untitled").replace(/[\\/:*?"<>|]/g, "_")}.vekta`;
             const url = URL.createObjectURL(blob);
             const anchor = document.createElement("a");
             anchor.href = url;
-            anchor.download = fileName;
+            anchor.download = suggestedName;
             document.body.appendChild(anchor);
             anchor.click();
             anchor.remove();
             window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-            eng.mark_saved(BigInt(currentView.revision), null);
-            eng.ack_journal_revision(currentView.document_id, BigInt(currentView.revision));
-            txSinceCheckpointRef.current = 0;
-            setRecoveryError(null);
-            setStatusError(null);
-            currentFilePathRef.current = fileName;
-            setCurrentFilePath(fileName);
-            setBrowserNotice(`Saved ${fileName} (download)`);
-            return true;
+            setBrowserNotice(`Downloaded copy of ${suggestedName} (not saved)`);
+            return false;
           } catch (err) {
             setStatusError(err instanceof Error ? err.message : String(err));
             return false;
@@ -982,14 +1060,32 @@ export function EditorShell() {
   // native file autosave remains the Tauri path.
   const scheduleBrowserAutosave = useCallback(() => {
     if (isTauriRuntime() || !autosaveEnabledRef.current) return;
+    const engAtSchedule = engineRef.current;
+    if (!engAtSchedule) return;
+    // Generation fencing (M02.9 P3): capture session generation +
+    // document identity now; a transition before the timer fires (or
+    // during the write) drops the stale snapshot instead of letting
+    // it resurrect the previous document after New/Open.
+    const genAtSchedule = sessionGenerationRef.current;
+    let docIdAtSchedule = "";
+    try {
+      docIdAtSchedule = (JSON.parse(engAtSchedule.view_state_json()) as EditorViewState)
+        .document_id;
+    } catch {
+      return;
+    }
     if (browserAutosaveTimerRef.current !== null) {
       window.clearTimeout(browserAutosaveTimerRef.current);
     }
     browserAutosaveTimerRef.current = window.setTimeout(() => {
       browserAutosaveTimerRef.current = null;
+      if (sessionGenerationRef.current !== genAtSchedule) return;
       const eng = engineRef.current;
       if (!eng) return;
       try {
+        const liveId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+        if (liveId !== docIdAtSchedule) return;
+        if (sessionGenerationRef.current !== genAtSchedule) return;
         const bytes = eng.export_archive_bytes(createdAtUnixMsRef.current);
         void saveBrowserAutosave(bytes);
       } catch {
@@ -1181,6 +1277,11 @@ export function EditorShell() {
         await recoveryRetireDocumentNative(prevDocId, sessionGenerationRef.current);
       } else {
         void clearBrowserAutosave();
+        void clearBinding(prevDocId);
+        // Browser session-generation advancement (P2/P3 fencing base):
+        // stale async completions from the previous document must
+        // never ack into the new one.
+        sessionGenerationRef.current = crypto.randomUUID();
         setBrowserNotice(null);
       }
       setNativeSessionReady(false);
@@ -1206,6 +1307,22 @@ export function EditorShell() {
     }
   }, [activateNativeRecoverySession, cancelPendingAutosave, syncViewFromEngine]);
 
+  // Legacy file-input cancellation settlement (M02.9 P3 finding 4):
+  // Chromium fires `cancel` on the input when the picker is dismissed;
+  // without this the pending promise (and the lifecycle queue holding
+  // it) never settles.
+  useEffect(() => {
+    const el = browserFileInputRef.current;
+    if (!el) return;
+    const onCancel = () => {
+      const resolve = browserFileResolverRef.current;
+      browserFileResolverRef.current = null;
+      resolve?.(null);
+    };
+    el.addEventListener("cancel", onCancel);
+    return () => el.removeEventListener("cancel", onCancel);
+  }, []);
+
   const pickBrowserFile = useCallback((): Promise<File | null> => {
     return new Promise((resolve) => {
       // A previous pending pick (dialog cancelled without a change
@@ -1221,8 +1338,31 @@ export function EditorShell() {
     if (!eng) return;
 
     if (!isTauriRuntime()) {
-      const file = await pickBrowserFile();
-      if (!file) return;
+      const prevDocIdForOpen = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+      let file: File | null = null;
+      let pickedHandle: Awaited<ReturnType<typeof pickOpenHandle>> = null;
+      if (supportsFileSystemAccess()) {
+        try {
+          pickedHandle = await pickOpenHandle();
+        } catch (err) {
+          setStatusError(
+            `Open dialog could not be opened: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+        if (!pickedHandle) return; // cancelled: state preserved
+        try {
+          file = await pickedHandle.getFile();
+        } catch (err) {
+          setStatusError(
+            `Could not read the selected file: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+      } else {
+        file = await pickBrowserFile();
+        if (!file) return;
+      }
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const payload = JSON.parse(eng.load_archive_bytes(bytes)) as {
@@ -1250,6 +1390,22 @@ export function EditorShell() {
         setPendingFileConflict(null);
         setConfirmConflictReload(false);
         setNativeSessionReady(true);
+        // Browser transition: advance generation (fencing), drop the
+        // previous document's file binding, retain the new handle.
+        sessionGenerationRef.current = crypto.randomUUID();
+        if (prevDocIdForOpen !== loadedView.document_id) {
+          void clearBinding(prevDocIdForOpen);
+        }
+        if (pickedHandle) {
+          try {
+            await storeBinding(loadedView.document_id, {
+              handle: pickedHandle,
+              ...(await fingerprintOf(pickedHandle)),
+            });
+          } catch {
+            // Binding is an optimization; import already succeeded.
+          }
+        }
         syncViewFromEngine(eng);
         // Make the imported document the browser autosave immediately,
         // so a reload restores it rather than the previous document.
@@ -2090,14 +2246,25 @@ export function EditorShell() {
     }
   };
 
+  // Browser fallback honesty (M02.9 P2): without File System Access,
+  // browser "saves" are downloads of a copy — label them as such.
+  const browserDownloadOnly = !isTauriRuntime() && !supportsFileSystemAccess();
   const editorMenus: { label: string; items: EditorMenuItem[] }[] = [
     {
       label: "File",
       items: [
         { label: "New", action: "new", shortcut: "Ctrl+N" },
         { label: "Open…", action: "open", shortcut: "Ctrl+O" },
-        { label: "Save", action: "save", shortcut: "Ctrl+S" },
-        { label: "Save As…", action: "save-as", shortcut: "Ctrl+Shift+S" },
+        {
+          label: browserDownloadOnly ? "Download Copy" : "Save",
+          action: "save",
+          shortcut: "Ctrl+S",
+        },
+        {
+          label: browserDownloadOnly ? "Download Copy As…" : "Save As…",
+          action: "save-as",
+          shortcut: "Ctrl+Shift+S",
+        },
       ],
     },
     {
@@ -2485,7 +2652,17 @@ export function EditorShell() {
                 <Button
                   variant={autosaveEnabled ? "activeTool" : "outline"}
                   size="sm"
-                  onClick={() => setAutosaveEnabled((prev) => !prev)}
+                  onClick={() => {
+                    const next = !autosaveEnabled;
+                    setAutosaveEnabled(next);
+                    if (!isTauriRuntime()) {
+                      try {
+                        window.localStorage.setItem("vekta-browser-autosave-enabled", String(next));
+                      } catch {
+                        // Preference persistence is best-effort.
+                      }
+                    }
+                  }}
                   aria-pressed={autosaveEnabled}
                 >
                   <Clock />
