@@ -1,4 +1,9 @@
-import { detectPlatform } from "@/lib/platform";
+import {
+  browserStorageHealth,
+  detectPlatform,
+  reportBrowserStorageHealth,
+  type BrowserStorageKind,
+} from "@/lib/platform";
 
 /**
  * Experimental browser persistence (Phase 3W): a single autosave
@@ -104,22 +109,62 @@ async function clearIdb(): Promise<void> {
   }
 }
 
+// Serialized operation chain (M02.9 P3): saves, loads, and clears can
+// never interleave — a clear queued after a write always wins, and a
+// write queued after a clear always lands after it.
+let storageChain: Promise<unknown> = Promise.resolve();
+function enqueueStorage<T>(fn: () => Promise<T>): Promise<T> {
+  const run = storageChain.then(fn, fn);
+  storageChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function kindOrder(): BrowserStorageKind[] {
+  const preferred = browserStorageHealth();
+  const detected = detectPlatform().persistentStorage;
+  const head = preferred !== "none" ? preferred : detected;
+  const order: BrowserStorageKind[] = [];
+  if (head === "opfs" || head === "indexeddb") order.push(head);
+  if (head !== "indexeddb" && detected !== "none") order.push("indexeddb");
+  if (head !== "opfs" && detectPlatform().persistentStorage === "opfs") order.push("opfs");
+  return [...new Set(order)];
+}
+
 export async function saveBrowserAutosave(bytes: Uint8Array): Promise<boolean> {
-  const kind = detectPlatform().persistentStorage;
-  if (kind === "opfs") return saveToOpfs(bytes);
-  if (kind === "indexeddb") return saveToIdb(bytes);
-  return false;
+  return enqueueStorage(async () => {
+    for (const kind of kindOrder()) {
+      const ok = kind === "opfs" ? await saveToOpfs(bytes) : await saveToIdb(bytes);
+      if (ok) {
+        reportBrowserStorageHealth(kind);
+        return true;
+      }
+    }
+    reportBrowserStorageHealth("none");
+    return false;
+  });
 }
 
 export async function loadBrowserAutosave(): Promise<Uint8Array | null> {
-  const kind = detectPlatform().persistentStorage;
-  if (kind === "opfs") return loadFromOpfs();
-  if (kind === "indexeddb") return loadFromIdb();
-  return null;
+  return enqueueStorage(async () => {
+    for (const kind of kindOrder()) {
+      const data = kind === "opfs" ? await loadFromOpfs() : await loadFromIdb();
+      if (data) {
+        reportBrowserStorageHealth(kind);
+        return data;
+      }
+    }
+    return null;
+  });
 }
 
 export async function clearBrowserAutosave(): Promise<void> {
-  const kind = detectPlatform().persistentStorage;
-  if (kind === "opfs") await clearOpfs();
-  else if (kind === "indexeddb") await clearIdb();
+  return enqueueStorage(async () => {
+    for (const kind of kindOrder()) {
+      if (kind === "opfs") await clearOpfs();
+      else await clearIdb();
+    }
+  });
 }
