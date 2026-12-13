@@ -862,9 +862,25 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
   $attempts = 0
   foreach ($attempt in 1..3) {
     $attempts = $attempt
+    # Re-acquire elements per attempt: interacting (especially mouse
+    # click) can stale cached UIA elements; reads on stale elements
+    # throw and previously poisoned read-back/cancel (P1 full-run 4).
+    $fresh = Find-FileDialog
+    if ($fresh) { $dlg = $fresh.Dialog; $edit = $fresh.Edit }
     try { $edit.SetFocus() } catch {}
     Start-Sleep -Milliseconds 250
-    if (-not $edit.Current.HasKeyboardFocus) {
+    # Focus settles asynchronously after activation; poll briefly
+    # before resorting to a synthetic mouse click.
+    $focusEnd = (Get-Date).AddSeconds(3)
+    $hasFocus = $false
+    while ((Get-Date) -lt $focusEnd) {
+      try { $hasFocus = $edit.Current.HasKeyboardFocus } catch { $hasFocus = $false }
+      if ($hasFocus) { break }
+      Start-Sleep -Milliseconds 250
+      $fresh2 = Find-FileDialog
+      if ($fresh2) { $dlg = $fresh2.Dialog; $edit = $fresh2.Edit }
+    }
+    if (-not $hasFocus) {
       try {
         $rect = $edit.Current.BoundingRectangle
         $cx = [int]($rect.X + $rect.Width / 2)
@@ -874,6 +890,8 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
         [VektaWin32Edit]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
         $result["focus_via"] = "mouse-click"
         Start-Sleep -Milliseconds 300
+        $fresh3 = Find-FileDialog
+        if ($fresh3) { $dlg = $fresh3.Dialog; $edit = $fresh3.Edit }
       } catch {}
     }
     [System.Windows.Forms.Clipboard]::SetText($PathToType)
@@ -881,7 +899,11 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
     [System.Windows.Forms.SendKeys]::SendWait("^v")
     $result["set"] = "clipboard"
     Start-Sleep -Milliseconds 300
+    $fresh4 = Find-FileDialog
+    if ($fresh4) { $dlg = $fresh4.Dialog; $edit = $fresh4.Edit }
     try { $readback = $edit.Current.Name } catch { $readback = $null }
+    if ($null -eq $readback) { $readback = Get-EditTextHwnd $edit }
+    if ($null -eq $readback) { $readback = Read-EditValue $edit }
     if ((Norm-Path $readback) -eq (Norm-Path $PathToType)) { break }
     $result.Remove("set")
     $readback = $null
@@ -896,6 +918,8 @@ if ($Mode -eq "type" -or $Mode -eq "open-type") {
     # Abort the click (never save to an unverified path) but dismiss the
     # dialog cleanly so later scenarios are not wedged by a modal.
     $result["error"] = "filename_readback_mismatch"
+    $fresh5 = Find-FileDialog
+    if ($fresh5) { $dlg = $fresh5.Dialog }
     if (-not (Invoke-Button $dlg "Cancel")) {
       [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
     }
@@ -1325,10 +1349,18 @@ def run_all(h, save_a, save_b, sentinel):
         h.wd.end_session()
         time.sleep(1)
         if alive_before_end:
-            # close guard dialog present -> Discard (dirty path would retire;
-            # here doc was saved, so this indicates guard interference)
-            record("A7", "graceful close of saved document", "FAIL",
-                   "process still alive after WM_CLOSE (close guard or close failure)")
+            # Close guard present. When A5 did not PASS the document is
+            # legitimately unsaved, so the guard firing is expected
+            # application behavior — classify BLOCKED (prerequisite),
+            # not an application FAIL.
+            statuses = {r["id"]: r["status"] for r in RESULTS}
+            if statuses.get("A5") != "PASS":
+                record("A7", "graceful close of saved document", "BLOCKED",
+                       f"process still alive after WM_CLOSE (close guard expected: A5 status "
+                       f"{statuses.get('A5')}, document unsaved)")
+            else:
+                record("A7", "graceful close of saved document", "FAIL",
+                       "process still alive after WM_CLOSE (close guard or close failure)")
             h.kill_app()
         else:
             record("A7", "graceful close of saved document", "PASS", "process exited after WM_CLOSE")
