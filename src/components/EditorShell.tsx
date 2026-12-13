@@ -84,10 +84,12 @@ import {
   saveBrowserAutosave,
 } from "@/lib/browserStorage";
 import {
+  archiveTooLargeMessage,
   clearBinding,
   ensureWritePermission,
   fingerprintOf,
   getStoredBinding,
+  MAX_BROWSER_ARCHIVE_BYTES,
   pickOpenHandle,
   pickSaveHandle,
   storeBinding,
@@ -708,7 +710,12 @@ export function EditorShell() {
             // Whole-archive snapshot only — not journal recovery.
             try {
               const saved = await loadBrowserAutosave();
-              if (saved && !autosaveEnabledRef.current) {
+              if (saved && saved.byteLength > MAX_BROWSER_ARCHIVE_BYTES) {
+                // Oversized stored snapshot (P5 ingress bound): discard
+                // without applying; fresh document boots instead.
+                void clearBrowserAutosave();
+                setBrowserNotice("Browser autosave was too large and was discarded");
+              } else if (saved && !autosaveEnabledRef.current) {
                 // Preference consistency (P3): autosave off means no
                 // restore and no stale snapshot carried forward.
                 void clearBrowserAutosave();
@@ -1362,6 +1369,12 @@ export function EditorShell() {
       } else {
         file = await pickBrowserFile();
         if (!file) return;
+      }
+      // Ingress bound (M02.9 P5): reject from metadata BEFORE reading
+      // the file into memory; active document untouched on rejection.
+      if (file.size > MAX_BROWSER_ARCHIVE_BYTES) {
+        setStatusError(archiveTooLargeMessage(file.size));
+        return;
       }
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());

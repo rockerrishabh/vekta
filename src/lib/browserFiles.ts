@@ -14,6 +14,22 @@
  *   fallback in EditorShell and never reach this module.
  */
 
+/**
+ * Compressed archive ingress limit for browser loading paths
+ * (M02.9 P5). Aligned with the core decompression cap
+ * (MAX_TOTAL_ARCHIVE_BYTES = 512 MiB in vekta-core): anything larger
+ * compressed cannot pass core validation anyway, and materializing it
+ * in the tab (JS bytes + Rust copy) risks OOM. Checked BEFORE
+ * `file.arrayBuffer()` on every browser ingress path (FSAccess
+ * picker, legacy input, OPFS restore) so oversized files are rejected
+ * from metadata alone, without replacing the active document.
+ */
+export const MAX_BROWSER_ARCHIVE_BYTES = 512 * 1024 * 1024;
+
+export function archiveTooLargeMessage(size: number): string {
+  return `Archive is too large (${size} bytes; limit ${MAX_BROWSER_ARCHIVE_BYTES} bytes). The document was not opened.`;
+}
+
 export interface FsWritable {
   write(data: BufferSource): Promise<void>;
   close(): Promise<void>;

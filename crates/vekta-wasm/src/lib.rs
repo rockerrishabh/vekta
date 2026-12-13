@@ -2677,27 +2677,34 @@ impl VektaWasmEngine {
     /// `{document_json, created_at_unix_ms, path, file_fingerprint}`.
     pub fn load_archive_bytes(&mut self, bytes: js_sys::Uint8Array) -> Result<String, JsValue> {
         let raw = bytes.to_vec();
-        let pkg = vekta_core::read_vekta_archive(std::io::Cursor::new(raw.clone()))
+        // Fingerprint before consuming the buffer: no full-archive clone
+        // (M02.9 P5 copy elimination; the single to_vec copy from JS
+        // remains inherent to the typed-array boundary).
+        let fingerprint = vekta_core::sha256_hex(&raw);
+        let pkg = vekta_core::read_vekta_archive(std::io::Cursor::new(raw))
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.archive_assets = pkg
-            .assets
-            .iter()
+        let vekta_core::VektaPackage {
+            manifest,
+            document,
+            assets,
+        } = pkg;
+        self.archive_assets = assets
+            .into_iter()
             .map(|(digest, data)| {
-                let mime = pkg
-                    .manifest
+                let mime = manifest
                     .assets
-                    .get(digest)
+                    .get(&digest)
                     .map(|entry| entry.mime_type.clone())
                     .unwrap_or_else(|| "application/octet-stream".to_string());
-                (digest.clone(), (mime, data.clone()))
+                (digest, (mime, data))
             })
             .collect();
         let payload = serde_json::json!({
-            "document_json": serde_json::to_string(&pkg.document)
+            "document_json": serde_json::to_string(&document)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?,
-            "created_at_unix_ms": pkg.manifest.created_at_unix_ms,
+            "created_at_unix_ms": manifest.created_at_unix_ms,
             "path": "",
-            "file_fingerprint": vekta_core::sha256_hex(&raw),
+            "file_fingerprint": fingerprint,
         });
         serde_json::to_string(&payload).map_err(|e| JsValue::from_str(&e.to_string()))
     }

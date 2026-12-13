@@ -1,3 +1,4 @@
+import { MAX_BROWSER_ARCHIVE_BYTES } from "@/lib/browserFiles";
 import {
   browserStorageHealth,
   detectPlatform,
@@ -36,6 +37,16 @@ async function loadFromOpfs(): Promise<Uint8Array | null> {
     const root = await navigator.storage.getDirectory();
     const handle = await root.getFileHandle(OPFS_FILE);
     const file = await handle.getFile();
+    // Ingress bound (M02.9 P5): reject from metadata before reading;
+    // an oversized stored snapshot is removed so it is not retried.
+    if (file.size > MAX_BROWSER_ARCHIVE_BYTES) {
+      try {
+        await root.removeEntry(OPFS_FILE);
+      } catch {
+        // Best-effort removal.
+      }
+      return null;
+    }
     return new Uint8Array(await file.arrayBuffer());
   } catch {
     return null;
