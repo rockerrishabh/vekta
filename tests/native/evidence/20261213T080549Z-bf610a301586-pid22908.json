@@ -1,0 +1,236 @@
+{
+  "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
+  "binary_sha256": "b43bc73e99deb4f16b5abd642ebaa42ecdb629936ca5cf649d9222afe0140502",
+  "peak_working_set_bytes": 0,
+  "run_id": "20261213T080549Z-bf610a301586-pid22908",
+  "started_at": "2026-12-13T13:35:49+05:30",
+  "finished_at": "2026-12-13T13:35:49+05:30",
+  "git_commit": "bf610a301586",
+  "host": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7"
+  },
+  "initial_doc_dirs": [
+    "7810fb98-9a12-4fab-8adc-d873bad0aa80",
+    "ab3859dc-8d71-479e-8c67-1672a3560a70",
+    "c92fe4cb-c848-48bd-9ed2-b6e8e1b6a691"
+  ],
+  "counts": {
+    "PASS": 0,
+    "FAIL": 0,
+    "BLOCKED": 1,
+    "NOTRUN": 25,
+    "INFRA": 0
+  },
+  "exit_code": 2,
+  "results": [
+    {
+      "id": "N0",
+      "name": "session boot + pre-existing recovery handling",
+      "status": "BLOCKED",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "pre-existing vekta-desktop instances running (pids=[23276]); refusing to start against a shared machine state"
+    },
+    {
+      "id": "A1",
+      "name": "native draw 3 rectangles",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A2",
+      "name": "native layer-row drag reorder (HTML5 DnD handlers)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A3",
+      "name": "keyboard ownership (Space button vs pan)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A4",
+      "name": "inspector preview runtime (no commit, Escape restores)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A5",
+      "name": "native Save As via file dialog",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A6",
+      "name": "Ctrl+S writes authorized file without dialog",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A7",
+      "name": "graceful close of saved document",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "A8",
+      "name": "native reopen existing file (Ctrl+O)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "B0",
+      "name": "fresh document for sustained phase",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N1",
+      "name": "sustained editing + checkpoint cadence",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N1b",
+      "name": "persisted-history pruning past retention boundary",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N2",
+      "name": "undo crossing retained boundary (checkpoint-first)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N3",
+      "name": "redo after boundary crossing",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N4",
+      "name": "ack/revision correspondence + journal integrity",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N5",
+      "name": "failed checkpoint admission (ACL deny) then recovery",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N6",
+      "name": "stale generation + invalid admission rejected via IPC",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N8",
+      "name": "process kill + restart recovery equality",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N9",
+      "name": "S13 recovered path does not authorize autosave/save",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N10a",
+      "name": "PR4C degraded recovery (corrupt journal -> snapshot copy)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N10b",
+      "name": "degraded Save As + retirement prompt (evidence preserved, hash-gated)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N11",
+      "name": "S05 legacy extreme geometry (1.7e308) loads on GPU",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N12",
+      "name": "graceful dirty shutdown (WM_CLOSE -> Discard -> exit)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N13",
+      "name": "graceful clean shutdown (no edits)",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "N7",
+      "name": "concurrent mutations during checkpointing",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    },
+    {
+      "id": "M1",
+      "name": "peak memory sample",
+      "status": "NOTRUN",
+      "ts": "2026-12-13T13:35:49+05:30",
+      "run_id": "20261213T080549Z-bf610a301586-pid22908",
+      "evidence": "not reached (see earlier BLOCKED/INFRA/FAIL records)"
+    }
+  ]
+}
