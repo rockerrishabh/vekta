@@ -158,6 +158,58 @@ def classify_exit():
     return 0
 
 
+def collect_environment(wd):
+    """WebView2/DPI startup diagnostics (M02.9 P1 record).
+
+    Captures Windows applied scaling, WebView2 runtime version, and —
+    when an editor session is live — devicePixelRatio plus canvas
+    backing-buffer vs CSS dimensions. Purely observational: nothing is
+    suppressed or adjusted based on these values.
+    """
+    env = {}
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics") as k:
+            applied, _ = winreg.QueryValueEx(k, "AppliedDPI")
+            env["applied_dpi"] = int(applied)
+            env["windows_scale_percent"] = round(int(applied) / 96 * 100)
+    except Exception as e:
+        env["applied_dpi_error"] = repr(e)[:200]
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        ) as k:
+            pv, _ = winreg.QueryValueEx(k, "pv")
+            env["webview2_runtime"] = pv
+    except Exception as e:
+        env["webview2_runtime_error"] = repr(e)[:200]
+    # Edge LLM execution message classification (recorded, not acted on):
+    # upstream WebView2/Chromium runtime capability diagnostic (on-device
+    # LLM unsupported on this GPU/driver stack). No application change;
+    # diagnostics are never globally suppressed by this harness.
+    env["edge_llm_note"] = (
+        "WebView2 startup LLM-capability messages, when present, are "
+        "upstream runtime capability diagnostics requiring no application "
+        "change; this harness does not filter WebView2 stderr/stdout."
+    )
+    if wd is not None:
+        try:
+            env["webview"] = wd.execute("""return (() => {
+              const c = document.querySelector('canvas[aria-label="Editor canvas"]');
+              if (!c) return null;
+              const r = c.getBoundingClientRect();
+              return {devicePixelRatio: window.devicePixelRatio,
+                      canvas_backing_width: c.width, canvas_backing_height: c.height,
+                      canvas_css_width: r.width, canvas_css_height: r.height,
+                      inner_width: window.innerWidth, inner_height: window.innerHeight};
+            })()""")
+        except Exception as e:
+            env["webview_error"] = repr(e)[:200]
+    return env
+
+
 def poll_exists(path, timeout=60, interval=0.5):
     """Bounded existence wait returning (exists, waited_seconds)."""
     deadline = time.time() + timeout
@@ -894,6 +946,7 @@ def write_results(h, args, final=False):
         "finished_at": RUN_META.get("finished_at"),
         "git_commit": RUN_META.get("git_commit"),
         "host": RUN_META.get("host"),
+        "environment": RUN_META.get("environment"),
         "initial_doc_dirs": sorted(h.initial_doc_dirs),
         "counts": counts,
         "exit_code": classify_exit(),
@@ -964,8 +1017,11 @@ def run_all(h, save_a, save_b, sentinel):
                              "Get-Content \"$HOME\\.cargo\\.crates.toml\" | "
                              "Select-String 'tauri-driver|msedgedriver-tool' | "
                              "ForEach-Object { $_.Line }"], capture_output=True, text=True).stdout.strip()
+    environment = collect_environment(wd)
+    RUN_META["environment"] = environment
     record("N0", "session boot + pre-existing recovery handling", "PASS",
-           f"boot_state={state}; __TAURI_INTERNALS__={internals}; cargo crates={crates[:160]}")
+           f"boot_state={state}; __TAURI_INTERNALS__={internals}; cargo crates={crates[:160]}; "
+           f"environment={json.dumps(environment)[:600]}")
 
     # Phase A1: small-doc interactions -----------------------------------
     h.click_label("Rectangle Tool")
