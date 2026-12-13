@@ -705,11 +705,19 @@ function Find-FileDialog {
     [System.Windows.Automation.Condition]::TrueCondition)
   $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ClassNameProperty, "#32770")
-  $aidCond = New-Object System.Windows.Automation.PropertyCondition(
+  # Save dialog filename Edit: AutomationId 1001. Open dialog filename
+  # combo/edit: AutomationId 1148 (diagnosed in P1: the dialogs differ).
+  # Both require ClassName=Edit to exclude the Address toolbar (also
+  # AutomationId 1001).
+  $aid1001 = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1001")
+  $aid1148 = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "1148")
   $clsCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ClassNameProperty, "Edit")
-  $editCond = New-Object System.Windows.Automation.AndCondition($aidCond, $clsCond)
+  $and1001 = New-Object System.Windows.Automation.AndCondition($aid1001, $clsCond)
+  $and1148 = New-Object System.Windows.Automation.AndCondition($aid1148, $clsCond)
+  $editCond = New-Object System.Windows.Automation.OrCondition($and1001, $and1148)
   foreach ($w in $windows) {
     if ($pidSet.Count -gt 0 -and -not $pidSet.ContainsKey($w.Current.ProcessId)) { continue }
     $dlgs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
