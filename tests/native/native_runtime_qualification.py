@@ -479,6 +479,20 @@ return [...document.querySelectorAll('[data-layer-name]')]
 
 JS_HEADER = "return document.querySelector('header')?.innerText ?? ''"
 
+JS_RECOVERY_ERROR_TITLE = """
+return (() => {
+  const els = [...document.querySelectorAll('header *')];
+  const hit = els.find(e => /Recovery pending/.test(e.textContent || ''));
+  if (!hit) return null;
+  let el = hit;
+  for (let i = 0; i < 5 && el; i++) {
+    const t = el.getAttribute && el.getAttribute('title');
+    if (t) return t;
+    el = el.parentElement;
+  }
+  return null;
+})()"""
+
 JS_PENDING = """
 return (() => {
   const t = document.querySelector('header')?.innerText ?? '';
@@ -1301,6 +1315,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=str(REPO / "target/release/vekta-desktop.exe"))
     ap.add_argument("--max-sustained", type=int, default=MAX_SUSTAINED)
+    ap.add_argument("--sustained-probe", action="store_true",
+                    help="bounded instrumented attribution probe instead of full qualification")
+    ap.add_argument("--probe-edits", type=int, default=1400)
+    ap.add_argument("--probe-settle-seconds", type=int, default=240)
     args = ap.parse_args()
 
     # Unique run ID + per-run isolation directory (M02.9 P1). Evidence
@@ -1363,6 +1381,8 @@ def main():
             else:
                 record("N0", "session boot + pre-existing recovery handling", "INFRA",
                        "tauri-driver /status never became ready")
+        elif args.sustained_probe:
+            run_sustained_probe(h, args)
         else:
             run_all(h, save_a, save_b, sentinel)
     except InterruptedError as e:
@@ -1487,6 +1507,138 @@ def cleanup(h, sentinel):
     except Exception as e:
         errors.append(f"sentinel unlink: {e!r}")
     return errors
+
+
+def run_sustained_probe(h, args):
+    """Bounded instrumented attribution probe (M02.9 Appendix B follow-up).
+
+    Fresh boot, sustained draws, then periodic sampling of: displayed
+    header pending count, recovery-error title, live revision, persisted
+    snapshot revision, persisted journal tail revision, active document /
+    generation. This distinguishes a stale displayed count (persisted
+    journal drained to live revision while the header still shows
+    pending) from an actually unflushed journal (persisted revisions
+    behind live), and captures whether the recovery error path was taken.
+    This is a diagnostic probe, not a qualification scenario.
+    """
+    t0 = time.time()
+    samples = []
+
+    def sample(label):
+        try:
+            dom_pending = h.wd.execute(JS_PENDING)
+        except Exception as e:
+            dom_pending = f"err:{e!r}"
+        try:
+            err_title = h.wd.execute(JS_RECOVERY_ERROR_TITLE)
+        except Exception as e:
+            err_title = f"err:{e!r}"
+        try:
+            live = h.wd.execute(JS_REVISION)
+        except Exception:
+            live = None
+        snap = h.snapshot()
+        snap_rev = None
+        if snap and isinstance(snap.get("document"), dict):
+            snap_rev = snap["document"].get("revision")
+        lines = h.journal_lines()
+        last_rev = None
+        if lines:
+            try:
+                last = json.loads(lines[-1])
+                last_rev = last.get("resulting_revision", last.get("revision"))
+            except Exception:
+                last_rev = "unparsable"
+        meta = h.active_meta() or {}
+        s = {
+            "label": label,
+            "t_s": round(time.time() - t0, 1),
+            "dom_pending": dom_pending,
+            "recovery_error_title": err_title,
+            "live_revision": live,
+            "snapshot_revision": snap_rev,
+            "journal_records": len(lines),
+            "journal_last_revision": last_rev,
+            "active_doc": meta.get("document_id"),
+            "active_generation": meta.get("generation"),
+        }
+        samples.append(s)
+        print("probe-sample", json.dumps(s)[:400], flush=True)
+        return s
+
+    def persist_samples():
+        try:
+            p = ISO / "sustained-probe-samples.json"
+            p.write_text(json.dumps(samples, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"probe-sample persist failed: {e!r}", flush=True)
+
+    try:
+        state = h.boot()
+        record("SP0", "sustained probe boot", "PASS" if state else "FAIL", f"boot={state}")
+        rect = h.wd.execute(JS_CANVAS_RECT)
+        if not rect:
+            record("SP1", "instrumented sustained probe", "INFRA", "canvas rect unavailable")
+            persist_samples()
+            return
+        cols, rows_n = 28, 20
+        edits_target = args.probe_edits
+        for i in range(edits_target):
+            gx, gy = i % cols, (i // cols) % rows_n
+            layer_off = (i // (cols * rows_n)) * 7
+            x = rect["x"] + rect["w"] * (0.05 + 0.032 * gx) + layer_off
+            y = rect["y"] + rect["h"] * (0.08 + 0.04 * gy) + layer_off
+            h.click_label("Rectangle Tool")
+            h.draw_rect(rect, x, y, w=22, h=14)
+            if i % 10 == 9:
+                h.sample_ws()
+            if i % 200 == 199:
+                sample(f"draws-{i + 1}")
+        sample("draws-complete")
+
+        deadline = time.time() + args.probe_settle_seconds
+        settled = False
+        while time.time() < deadline:
+            s = sample("settle")
+            if s["dom_pending"] == 0:
+                settled = True
+                break
+            time.sleep(5)
+        final = sample("settle-final")
+        persist_samples()
+
+        live = final["live_revision"] if isinstance(final["live_revision"], int) else None
+        persisted_candidates = [
+            v for v in (final["snapshot_revision"], final["journal_last_revision"])
+            if isinstance(v, int)
+        ]
+        persisted = max(persisted_candidates) if persisted_candidates else None
+        error_path = (
+            isinstance(final["recovery_error_title"], str)
+            and final["recovery_error_title"] != "Recovery journal write pending"
+        )
+        if settled:
+            classification = "SETTLED"
+        elif live is not None and persisted is not None and persisted >= live:
+            classification = "PERSISTED_DRAINED_BUT_DISPLAY_PENDING"
+        elif live is not None and persisted is not None and persisted < live:
+            classification = "ACTUAL_UNFLUSHED_PERSISTED_BEHIND_LIVE"
+        else:
+            classification = "INCONCLUSIVE_INCOMPLETE_SAMPLES"
+        evidence = json.dumps({
+            "classification": classification,
+            "edits_target": edits_target,
+            "settled": settled,
+            "error_path_taken": error_path,
+            "final": final,
+            "samples_file": "sustained-probe-samples.json",
+        })
+        record("SP1", "instrumented sustained probe",
+               "PASS" if settled else "FAIL", evidence[:1900])
+    except Exception as e:
+        persist_samples()
+        record("SP1", "instrumented sustained probe", "INFRA",
+               f"{e!r}; samples={len(samples)}; last={samples[-1] if samples else None}")
 
 
 def run_all(h, save_a, save_b, sentinel):

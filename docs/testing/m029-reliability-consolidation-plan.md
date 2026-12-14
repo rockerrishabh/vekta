@@ -1,6 +1,16 @@
 # M02.9 — Reliability and Architecture Consolidation (target: v0.2.0-alpha.8)
 
-Status: investigation complete at source level; implementation NOT started.
+Status: P0–P5 implemented and merged (PRs #53–#56); `v0.2.0-alpha.7`
+tagged at `ea532f4` (Merge PR #56). Post-tag RC qualification attempts
+1–3 are unresolved INFRA (sustained phase; see Appendix B). P6–P8 are
+the remaining alpha.8 work; execution authorised 2026-12-14 per the
+grill-me decision record in Appendix A. First execution batch completed
+2026-12-14: P6 remediation, P7 coverage, P8 read-only inventory, and
+ratchet enforcement (Appendices B–F). Sustained-phase attribution is
+**UNRESOLVED** (Appendix B, including the inconclusive instrumented
+probe) and the appearance contract is implemented (Appendix F);
+production extractions remain blocked until the Appendix A
+prerequisites are satisfied. Phase 4 remains blocked.
 Plan first, per maintainer direction. No new features, no schema changes,
 no dependency upgrades in this milestone. All document/command/inverse/
 journal/recovery invariants preserved.
@@ -443,3 +453,468 @@ maintainer approval; Phase 4 blocked until exit criteria are met.
 - No schema, command, journal, or recovery-format changes.
 
 Phase 4 (M03a shapes) remains blocked until these criteria are met.
+
+## Appendix A — Grill-me decision record (2026-12-14)
+
+Persisted from the grill-me review of the original proposal
+"refactoring everything, removing unnecessary tests, things etc."
+Planning is closed; execution proceeded under the boundaries below.
+Settled decisions reopen only on new repository evidence that
+materially invalidates them.
+
+### Decision under review
+
+- **Subject:** M02.9 P6–P8 scope: recovery/conflict correctness (P6),
+  inspector regression coverage (P7), and targeted architecture
+  consolidation with evidence-based test rationalisation (P8).
+- **Decision:** Amend this plan only. No parallel milestone, no
+  competing exit criteria, no new document as a parallel plan.
+- **Date / by whom:** 2026-12-14, maintainer. Owner: maintainer,
+  assisted by the coding agent. Solo-maintainer project; bus-factor-one
+  is an accepted, recorded risk.
+
+### Verdict
+
+- [x] **Kill it — original proposal.** "Refactor everything and remove
+      unnecessary tests" is rejected: no measurable goal, no deletion
+      criterion, and it would have removed the baseline needed to prove a
+      refactor behaviour-preserving. No blanket restructuring, arbitrary
+      line-count reduction, test deletion, or evidence removal is
+      authorised.
+- [x] **Ship with changes — revised proposal.** The changes are the
+      authorisation boundaries and prerequisites below.
+- Proceeding against verdict? **No.**
+
+### Approved scope (authorised 2026-12-14)
+
+1. Two-working-day sustained-phase attribution review (bounded,
+   targeted probes only; memo linked from this plan).
+2. P6 correctness remediation: retirement ordering (Finding 9) and
+   fingerprint-guarantee documentation at true strength (detection,
+   not atomic CAS). Test-seam inventory first; smallest testable
+   boundary; no production fault-injection interface added solely for
+   tests.
+3. P7 inspector reselect residual regression coverage (Finding 6).
+4. P8 **read-only** responsibility inventory and verification mapping
+   for the eight files over 1,000 lines; five core files
+   (`command.rs`, `model.rs`, `session.rs`, `storage.rs`, `ops.rs`)
+   are inventory-only except their existing P6/appearance obligations.
+5. `xtask check-file-sizes` ratchet enforcement (1,000-line threshold,
+   recorded baselines, nonzero exit) wired into required CI, before
+   any production extraction.
+6. Appearance contract restricted to the existing gate: default fill,
+   default stroke, default opacity, default corner radius — one
+   authoritative representation, no independently maintained semantic
+   duplication, consistency regression test. Phase 4 appearance design
+   (shape stroke semantics, fill rules, hit-testing) is excluded.
+
+### Rejected original proposal
+
+"Refactoring everything, removing unnecessary tests, things etc." in
+its original form: blanket rewrites of all large files, deletion of
+tests judged unnecessary without redundancy evidence, arbitrary
+tightened line limits (500/800), a completion date derived from
+inside-view estimates, and any claim of independent human review by
+the producing agent. Each element was withdrawn under evidence during
+the grill and is recorded here as rejected, not deferred.
+
+### Authorisation boundaries
+
+- **Zero native-affecting production extractions are authorised** until
+  sustained-phase attribution, P6/P7 completion, the approved
+  inventory, and exact per-extraction verification mappings exist.
+  NOTRUN native scenarios are no-evidence, never PASS.
+- The first mandatory P8 production extraction is the **save-pipeline
+  extraction** from `EditorShell.tsx` (actual production path, not
+  relocated dead code). A trivial split does not satisfy the tranche.
+  The 10-working-day tranche clock starts only after P6/P7, baseline,
+  inventory approval, and defined native verification.
+- Test rationalisation beyond organisation/inventory is unauthorised:
+  classification (RETAIN/CONSOLIDATE/PARAMETERIZE/RELOCATE/REPAIR/
+  DEFER/REMOVE) requires proof another retained test covers the same
+  invariant including failure conditions. Protected coverage (schema
+  compat/migration, journal replay, undo/inverse completeness,
+  validation, persistence/ack ordering, generation fencing, native
+  and browser save semantics, S01–S17, renderer lifecycle) is never
+  deleted to reduce count or runtime.
+- Finding 10 is amended: **every extraction PR requires all required
+  deterministic hosted suites green**; relevant targeted native
+  scenarios run when native behaviour is affected; the **full native
+  qualification runs at the integrated release boundary** (and after
+  any cross-cutting native change that cannot be isolated).
+- No schema, archive-format, command, journal, or public-protocol
+  changes for cleanup. No git history rewrites, no evidence removal,
+  no alpha.8 tag/publication, no Phase 4 work.
+- Review: same-agent fresh-context review finds implementation mistakes
+  but cannot establish independent completeness. The maintainer is the
+  accountable reviewer: full production-diff read, assertion-diff
+  inspection, invariant check against specifications, actual CI/native
+  evidence inspection, 30–60 min normal budget (split the PR rather
+  than skip review). The external-tester gate remains **waived, not
+  passed**, for alpha.8 if no tester is available; it must be revisited
+  before any stable release.
+- Schedule: no external alpha.8 date commitment. No fabricated
+  P50/P80. Optional scope slips first; the release date slips before
+  any correctness gate is weakened.
+
+### Success criteria (measurable)
+
+- Sustained-phase attribution memo merged (classification + evidence).
+- P6: retirement-ordering defect fixed; acceptance cases pass
+  (load fail → not retired; activation fail → not retired; success →
+  eligible; retirement fail → observable, evidence preserved; stale
+  generation → rejected; external destination change → conflict
+  guarantees intact).
+- P7: picker-input-then-reselect and reselect-during-preview Playwright
+  cases pass on available renderers.
+- Ratchet: `cargo run -p xtask -- check-file-sizes` green on `main`
+  with recorded baselines; over-threshold files cannot grow.
+- Inventory: responsibility map, test-to-invariant classification, and
+  exact per-extraction verification matrix approved before extraction.
+- P8 exit (unchanged): save-pipeline extraction landed on the actual
+  production path; appearance gate satisfied; full local + hosted
+  suites green and renewed native qualification 27/27 on the alpha.8
+  candidate.
+
+### Load-bearing assumptions
+
+| #   | Assumption                                                                | Type                         | If false                                                 | Validation                                  |
+| --- | ------------------------------------------------------------------------- | ---------------------------- | -------------------------------------------------------- | ------------------------------------------- |
+| 1   | Sustained-phase stall is attributable within a bounded review             | Estimate                     | Journal/recovery extraction stays blocked; schedule void | Attribution memo (App. B)                   |
+| 2   | A testable seam for P6 exists or is small                                 | Unknown until seam inventory | P6 grows; re-estimate                                    | Seam inventory (App. C)                     |
+| 3   | Deterministic suites can prove behaviour parity for mechanical extraction | Hope until mapping approved  | Extraction authorisation withheld                        | Per-extraction verification matrix (App. E) |
+| 4   | Solo maintainer review (30–60 min/PR) catches inventory blind spots       | Accepted risk                | Correlated agent errors ship                             | Evidence pack + spec-based check per PR     |
+
+### Residual risks (ranked)
+
+1. **Unattributed sustained-phase failure** — latest run PASS 10 /
+   NOTRUN 17 / INFRA 1 (`recovery pending stuck at 10 after 240s`).
+   Likelihood unknown; impact high (blocks recovery extraction and
+   alpha.8 qualification). Mitigation: bounded attribution review.
+2. **Same-agent correlated blind spots** in inventory/review. Impact
+   medium-high. Mitigation: maintainer spec-based review; deterministic
+   suites as the uncorrelated floor.
+3. **Bus-factor-one.** Impact high, likelihood n/a (structural).
+   Mitigation: small revertible PRs, immutable evidence, no history
+   rewrites.
+4. **External-tester waiver** carried since M02.5. Impact medium.
+   Mitigation: explicit waiver recording; mandatory revisit before
+   stable.
+
+### Cheapest next test
+
+The attribution review itself: targeted probes across mutation
+admission → pending-journal accounting → checkpoint scheduling →
+native IPC → persistence/ack → WebDriver liveness. A timeout alone
+does not establish infrastructure attribution; a later passing probe
+does not erase the original failure.
+
+### Kill / pivot criteria
+
+- Attribution unresolved after 2 working days → record blocker, stop
+  repeating identical probes, continue only non-dependent work.
+- 10-working-day save-pipeline tranche ends without the approved
+  boundary on the production path, green deterministic suites, and
+  passing targeted native verification → stop optional extraction;
+  one ≤5-day extension only with demonstrable progress. Never
+  substitute easier extractions. If the save-pipeline extraction
+  proves unsafe/disproportionate, amend the exit criterion by explicit
+  decision — never silently declare P8 complete.
+- Any application-side journal/recovery defect → mandatory remediation
+  before affected extraction; alpha.8 qualification does not inherit
+  the alpha.7 exception.
+
+### Reversibility
+
+Two-way door at PR granularity: each extraction is independently
+revertible; archive/schema/journal compatibility is preserved; history
+and evidence are never rewritten. Cost to reverse grows only if the
+tranche gate (above) is bypassed — which this record forbids.
+
+## Appendix B — Sustained-phase attribution review (2026-12-14, bounded)
+
+Scope: source inspection + preserved evidence only. No full native
+qualification reruns (per Appendix A execution budget).
+
+### Evidence (preserved, immutable)
+
+| Attempt                                                               | Source              | Signature                                                                                                                | Classification in evidence |
+| --------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
+| 1 (`20261213T192438Z-ea532f4`)                                        | `ea532f4` (alpha.7) | A1–B0 PASS, then WebView2 session deleted during sustained draws; no WER entries; memory healthy                         | INFRA                      |
+| 2 (`20261214T065611Z-ea532f4`)                                        | `ea532f4`           | Same signature at sustained start: WebDriver remote-closed                                                               | INFRA                      |
+| 3 (`20261214T065839Z-dbfec47` tree, binary `CD0D548A` from `ea532f4`) | alpha.7 binary      | All 1,400 draws completed; `wait_settled` timed out: displayed `Recovery pending (10)` stuck for 240 s; N1–N14/M1 NOTRUN | INFRA (see below)          |
+
+Attempts 1–2 (session/WebDriver death mid-draws) and attempt 3
+(draws complete, pending-display stall) are **distinct signatures** and
+are not merged into a single infrastructure bucket.
+
+### Attempt 3: what the record does and does not prove
+
+The attempt-3 commit message states a targeted 1,400-draw probe on the
+same binary settles in ~1 s and records the stall as infrastructure-side
+timing. **No preserved probe evidence exists in the repository**
+(no probe script/output under `tests/` or `docs/`). Per the Appendix A
+rule — a timeout alone does not establish infrastructure attribution,
+and a passing later probe does not erase the original failure —
+attempt 3 is therefore **not** confirmed infrastructure attribution.
+
+### Code-inspection loci (reachable, trigger unobserved)
+
+The stall readout is the header's React `recoveryPendingCount`, parsed
+from DOM text by the harness (`native_runtime_qualification.py:482-487`),
+not the engine's `pending_journal_count()` directly. In
+`EditorShell.tsx` `flushRecoveryQueue` (lines 534–631):
+
+1. **No reschedule after failure.** The catch path (622–630) records the
+   error and pending count, then exits; the only retrigger is the next
+   committed transaction (`handleTransactionCommitted`, line 1139).
+   `wait_settled` makes no further edits, so a transient append/
+   compaction IPC failure at the end of the draws would present exactly
+   as a permanent stall.
+2. **Crossed-batch exit.** If boundary-crossing compaction returns
+   null (584–587), the loop breaks with `flushNeeded` set but exits;
+   `maybeCompactRecovery` retries compaction at most once. A null from
+   generation/engine change after the await (514) or compaction
+   re-entrancy (497) is not rescheduled.
+3. **Stale display on mismatch paths.** Batch appends that fail the
+   generation/document recheck `continue` (608–614) without refreshing
+   the pending count; if no further flush is needed the loop exits with
+   the header showing the pre-ack count. Successful paths do refresh
+   (598, 618).
+4. **`ack_journal_revision` silently no-ops on document-id mismatch**
+   (`crates/vekta-wasm/src/lib.rs:2619-2622`); guarded by the flush
+   recheck, but combined with (3) leaves engine pending > 0 with no
+   scheduled retry.
+
+None of these is proven to be the attempt-3 trigger: the preserved
+evidence contains no `recoveryError` text (rendered only as the pending
+indicator's `title`, `EditorShell.tsx:2697`), no engine pending count,
+no flush-queue state, and no native log at the stall.
+
+### Classification
+
+**UNRESOLVED** for attempt 3. Attempts 1–2 remain infrastructure-classified
+session deaths for their own signatures. No application defect is
+confirmed; equally, infrastructure attribution is not established for
+the pending stall. Consequences per Appendix A: zero native-affecting
+extractions authorised; recovery/journal/persistence extraction blocked
+until a future instrumented probe captures, at stall: `recoveryError`,
+engine `pending_journal_count()` via JS, and flush/compaction state.
+That probe is a separate harness decision — this review does not
+authorise rerunning the full suite hoping for a different outcome.
+
+### Instrumented probe execution (2026-12-14, one bounded run)
+
+A `--sustained-probe` mode was added to
+`tests/native/native_runtime_qualification.py` (fresh boot, 1,400
+draws, then 5 s sampling of DOM pending, recovery-error title, live
+revision, persisted snapshot/journal revisions, active doc/generation;
+classification distinguishes persisted-drained-but-display-pending from
+actually-unflushed). Exactly one run was executed against a freshly
+built release binary (run `20261214T091332Z-65c878d21047-pid23284`,
+evidence preserved immutably in `tests/native/evidence/`).
+
+**Outcome: INCONCLUSIVE (INFRA at boot).** The WebDriver session was
+created and the webview body appeared, but no editor/dialog boot state
+was reached within 90 s (`TimeoutError: timed out waiting for boot
+state`), yielding zero samples. A direct binary launch afterwards stayed
+alive without completing recovery-session activation within 20 s under
+then-current machine load. No locus above was triggered, confirmed, or
+excluded. Per the authorisation, the probe is not repeated and no
+full-suite rerun was made: the extraction blocker is **retained**, the
+evidence is preserved, and the four loci remain separate, source-proven
+reachable paths with unobserved triggers. No deterministic application
+defect was established by probe evidence, so no correctness fix was
+authorised from this probe; any future fix to the no-reschedule paths
+must be scoped and evidenced separately (it borders the blocked
+save-pipeline extraction).
+
+## Appendix C — P6 seam inventory and remediation (2026-12-14)
+
+### Seam inventory
+
+| Boundary                                         | Existing seam                                                                                                    | P6 use                                                                                                                                                                  |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frontend lifecycle (`EditorShell.tsx` callbacks) | No unit-test harness; Playwright drives the browser build where `isTauriRuntime()` gates retirement out entirely | Ordering extracted to pure helper `switchDocument` (`src/lib/recovery-switch.ts`); ordering locked by pure Playwright spec `tests/ui/recovery-switch.spec.ts` (6 tests) |
+| WASM engine (`load_document_json`)               | Throws `JsValue`; no mock seam; Rust acceptance tests exercise the real engine                                   | No new production fault-injection interface added (per Appendix A)                                                                                                      |
+| Native bridge (`src/lib/tauri-bridge.ts`)        | Thin `invoke` wrappers                                                                                           | One wrapper added: `recoveryRetirePreviousAfterSwitchNative`                                                                                                            |
+| Native store (`src-tauri/src/storage.rs`)        | Deterministic `storage_tests.rs` harness (40 tests)                                                              | **Chosen seam**: `retire_document_after_switch` + `retire_after_switch_preserves_successor_and_fences_stale_generation`                                                 |
+
+### Structural finding that shapes the fix
+
+Active-recovery metadata is a **singleton** (`active.json`); activating
+the successor session overwrites the previous document's generation
+(`storage.rs:583-618`), and `retire_document` requires the generation
+to still be the active one (`storage.rs:909-921`). Simply moving the
+frontend retire call after activation would therefore always fail
+generation fencing. P6 instead: (1) loads and activates first, then
+(2) retires the previous document via `retire_document_after_switch` —
+generation-verified when the document is still active, successor-meta
+preserving when a switch completed — with the switch serialized by the
+frontend lifecycle queue. Deterministic storage test proves successor
+recovery/active metadata survive and stale generations stay fenced.
+
+### Retirement call-site inventory (all paths reviewed)
+
+| Site                                     | Finding                                                                                                                                                                                             | Action                                                          |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `reloadFileConflict` (`EditorShell.tsx`) | Finding 9: retire before load (was line 1568 pre-P6)                                                                                                                                                | Fixed via `switchDocument`                                      |
+| `executeOpenSession`                     | Same ordering defect (was line 1463)                                                                                                                                                                | Fixed via `switchDocument`                                      |
+| `executeNewSession`                      | Same class: retire before `new_untitled`/activate (was line 1284)                                                                                                                                   | Fixed via `switchDocument` (Tauri path; browser path unchanged) |
+| `executeCloseApp`                        | Retire then confirm-close: intended clean-shutdown semantics                                                                                                                                        | Unchanged                                                       |
+| Discard-recovery                         | Activate same document with fresh generation, then retire it                                                                                                                                        | Unchanged (order already safe under its generation)             |
+| Degraded-original prompt ("Keep files")  | Clears `degradedOriginalRef` (now ≈line 3315): cannot re-prompt; evidence files remain on disk; dialog text states keeping is safe. "Remove" failure surfaces a status error and preserves evidence | Reviewed; no change in P6 scope                                 |
+
+`recoveryRetireDocumentNative` (pre-switch retirement) remains in use
+only where its ordering is correct (close/discard paths above).
+
+### Acceptance evidence
+
+- Load failure → retirement never attempted; activation failure →
+  retirement never attempted; success (different document) → retire
+  last; same document → skipped; stale → skipped; retire failure →
+  returned in outcome for caller to surface — `recovery-switch.spec.ts`
+  (6/6 pass, 2026-12-14).
+- Successor preservation + stale fencing + empty-generation rejection
+  — `retire_after_switch_preserves_successor_and_fences_stale_generation`
+  (pass, 2026-12-14).
+- External destination change → fingerprint recheck in
+  `reloadFileConflict` still precedes the switch and returns without
+  touching recovery (unchanged code path).
+- Native end-to-end (N10b retirement prompt) remains a release-gate
+  scenario; not run in this batch (Appendix B block).
+
+Fingerprint guarantee boundary documented in
+`docs/testing/scene-recovery-validation.md` ("detection, not
+prevention; not atomic CAS").
+
+## Appendix D — P7 inspector regression coverage (2026-12-14)
+
+Added to `tests/ui/fill-opacity-selection.spec.ts` (now 7 tests; 7/7
+pass 2026-12-14, Chromium CPU-renderer fixture — GPU frame proof remains
+in `crates/vekta-wasm/tests/inspector_preview_selection_acceptance.rs`):
+
+1. **Reselect during picker input** resolves the previewed color
+   exactly once (revision +1, hex `#00FF00`, no double-commit on a late
+   picker `change`).
+2. **Programmatic cross-field focus**: hex typed, alpha focused
+   programmatically — hex blur commits hex at the committed alpha
+   (+1, alpha still 100), alpha edit commits separately (+1, combined
+   `#00AA444D`); undo steps alpha → hex. This locks the unified-pending
+   semantics in `InspectorPanel.tsx` `FillSection` (lines 1212–1338:
+   blur/Enter on either field commits the combined pending RGBA;
+   picker `input` previews bypass the dirty set and resolve through the
+   engine preview path on selection).
+
+## Appendix E — P8 read-only inventory and verification mapping (2026-12-14)
+
+Execution status: **inventory only; no production extraction performed
+or authorised by this appendix.** Line counts are the ratchet checker's
+physical-line counts at baseline recording (Appendix F).
+
+### Files over the 1,000-line limit (8)
+
+| File                                | Lines | Responsibility map (principal blocks)                                                                                                                                                                                                                                                                               | P8 disposition                                                                                                                                                |
+| ----------------------------------- | ----: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/vekta-wasm/src/lib.rs`      | 3,678 | Types/state 40–417; camera/views 521–750; tools+gestures 751–1853 (`pointer_down/move/up` bulk); inspector preview 1854–2032; rulers/scope/align/group/clipboard/pages 2033–2558; selection/undo/journal/archive bindings 2559–2762; render 2763–2857; second impl (hit-test/camera) 2881–3368; helpers+tests 3369+ | Primary target; candidate splits by block above; **blocked** by Appendix B                                                                                    |
+| `src/components/EditorShell.tsx`    | 3,364 | Single `EditorShell` component (252–3364): queues 471–484; recovery flush/compaction 488–676; save pipeline `executeSerializedSave` 773–1032; autosave 1033–1105; transaction intake 1106–1256; lifecycle new/open/close/conflict 1279–1665; commands/clipboard/actions 1666–1738+; render JSX remainder            | Primary target; tranche 1 = save-pipeline extraction (below); **blocked** by Appendix B                                                                       |
+| `crates/vekta-core/src/command.rs`  | 1,996 | `Transaction`/`EditorCommand`/inverses 16–240; depth/capacity guards 242–340; `apply_transaction_atomic` 341–1676; `apply_inverse_actions` 1677–1749; structural helpers 1750–1996                                                                                                                                  | Inventory-only: cohesive atomicity core; splitting by command kind would scatter the atomic boundary. Cohesive-exception candidate pending tranche-2 decision |
+| `src/components/InspectorPanel.tsx` | 1,603 | `InspectorPanel` 70–198; `NodeInspector` 199–710; `PageInspector` 711–1004; `MultiSelectInspector` 1005–1184; `FillSection` 1187–1600 (incl. duplicated `DEFAULT_FALLBACK_SOLID` at 1185)                                                                                                                           | Primary target after tranche 1; appearance-contract duplication removal implemented 2026-12-14 (Appendix F)                                                   |
+| `src-tauri/src/storage.rs`          | 1,558 | Errors/types 24–105; bounded IO/assets 106–249; archive save/open+fencing 250–517; `RecoveryStore` 518–1486 (sessions, snapshots, journal, compaction, retire, pending/degraded recovery); revision helper 1487+                                                                                                    | Inventory-only except P6 (done, Appendix C)                                                                                                                   |
+| `crates/vekta-core/src/model.rs`    | 1,470 | IDs/colors 32–236 (incl. `DEFAULT_RECT_FILL` 59,130,246 at 126); node/page/frame/group/rect types 237–486; `Document` + validation 487–1450                                                                                                                                                                         | Inventory-only except appearance contract                                                                                                                     |
+| `crates/vekta-core/src/session.rs`  | 1,311 | Degraded-recovery types 21–265; snapshot pruning/budgets 266–342; view types 343–452; `EditorSession` 453–1311 (apply/undo/redo/journal/snapshots)                                                                                                                                                                  | Inventory-only (cohesive-exception candidate)                                                                                                                 |
+| `crates/vekta-core/src/ops.rs`      | 1,114 | Snap engine 17–300; command builders (align/distribute/resize/inspector/rotate) 301–731; preview validation/application 732–932; OBB resize/group builders 933–1114                                                                                                                                                 | Inventory-only                                                                                                                                                |
+
+### Tranche-1 candidate: save-pipeline extraction (mapping, blocked)
+
+Boundary to extract from `EditorShell.tsx` into the actual production
+path (ownership: save-queue admission `enqueueSave` 473; serialized
+execution `executeSerializedSave` 773–1032 incl. bounded recovered-path
+retry, destination authorization, conflict handling, revision ack,
+dirty transitions; browser FSAccess/download semantics; `performSave`
+1270; conflict surface 1554–1575). Preconditions before authorisation:
+Appendix B attribution resolved or invariably-scoped exemption recorded;
+exact function-level mapping reviewed; maintainer evidence pack.
+
+Verification mapping for tranche 1 (exact identifiers):
+
+- Deterministic: `cargo test --workspace` (incl. `core_tests.rs` 87,
+  `storage_tests.rs` 40); `cargo run -p xtask -- check-file-sizes`;
+  `pnpm run typecheck`, `lint`, `format:check`, `build`.
+- Playwright: `editor-workflows.spec.ts` (20), `browser-filesystem.spec.ts`
+  (10), `recovery-boundary.spec.ts` (4), `web-platform.spec.ts` (3).
+- Native targeted (release-gated while Appendix B unresolved):
+  A5, A6, A8, N9, N10b, N14. Full native qualification only at the
+  alpha.8 boundary (27/27 incl. N14) per amended Finding 10.
+
+Later candidates (inventory-only until tranche 1 closes): wasm gesture/
+render split (Playwright `gesture-multipointer`, `renderer-lifecycle`,
+`infinite-canvas`; native A1–A4, N11); Inspector `FillSection` split
+(Playwright `inspector-color`, `fill-opacity-selection`; native A4).
+
+### Test-to-invariant classification (this batch)
+
+**RETAIN all** existing coverage; no CONSOLIDATE/REMOVE candidate is
+authorised or proven. Evidence basis: every Rust test name in
+`core_tests.rs` (87) and `storage_tests.rs` (40 incl. the new P6 test)
+maps to a named invariant group (schema/archive compatibility,
+journal replay/chain/budgets, undo/inverse completeness, bounds/
+depth/atomic rollback, S06 placement, revision-exhaustion, fenced
+save, generation fencing, degraded recovery, asset staging S14);
+Playwright suites map per-spec in Appendix E table above (72 tests
+incl. 6 pure `recovery-switch` ordering tests and 2 new P7 tests);
+native scenarios N0–N14/A1–A8/B0/M1 (27 records) retained with
+immutable evidence. Absence of historical failure was not used as
+redundancy evidence for any test.
+
+### Reference class (P1–P5 actuals from git)
+
+| PR  | Content              | Branch commits | Fix commits | Merged     |
+| --- | -------------------- | -------------: | ----------: | ---------- |
+| #52 | M02.9 plan           |              3 |           0 | 2026-12-13 |
+| #53 | P1 harness hardening |             16 |          12 | 2026-12-13 |
+| #54 | P4 save pipeline     |              9 |           6 | 2026-12-13 |
+| #55 | P2 browser save      |              4 |           1 | 2026-12-13 |
+| #56 | P5 archive ingress   |              1 |           1 | 2026-12-14 |
+| #57 | RC evidence          |              2 |           0 | 2026-12-14 |
+
+All P1–P5 work landed within a single 2-day calendar window with
+interleaved branches and continuous maintainer+agent execution; no
+active-effort records exist. Calendar duration is therefore not an
+effort reference class, and **no calibrated forecast is issued**.
+Conditional planning ranges from the grill record (16–32 working days
+across P6–P8 + qualification, correlated, infra excluded) remain
+planning bounds only; P6 actuals in this batch (storage change +
+frontend ordering + 13 new tests) are recorded in Appendices C–D for
+any future estimate to use. CI duration was not measured in this batch
+(CI optimisation remains first-to-slip optional scope); no CI claim is
+made.
+
+## Appendix F — File-size ratchet implementation (2026-12-14)
+
+- `xtask check-file-sizes`: scans hand-written production Rust/TS/TSX
+  (`crates/*/src`, `src` excl. generated/wasm-pkg, `src-tauri/src`,
+  `xtask/src`); 1,000-physical-line limit; baselines in
+  `xtask/file-size-baseline.tsv` (`path, max_lines, rationale, owner,
+  revisit` — the 8 files in Appendix E at their recorded ceilings).
+  Over-ceiling growth, missing/stale baselines, and missing files all
+  fail with nonzero exit. 5 deterministic unit tests in `xtask`.
+- Wired into the required Verify workflow
+  (`.github/workflows/ci.yml`: "Check production file sizes
+  (1,000-line ratchet)").
+- First green run 2026-12-14: **48 candidate files, 8 baseline
+  exceptions, exit 0.** The ratchet applies from this change; no claim
+  of earlier enforcement is made.
+- Appearance contract **implemented** 2026-12-14 (separate PR): Rust
+  core is authoritative (`RgbaColor::DEFAULT_RECT_FILL` plus
+  `DEFAULT_STROKE = None`, `DEFAULT_OPACITY_ALPHA = 255`,
+  `DEFAULT_CORNER_RADIUS = 0.0` in `model.rs`, re-exported from
+  `vekta-core`); frontend consumes `src/lib/appearance.ts` and the
+  independent `59,130,246` literal was removed from `InspectorPanel`.
+  Consistency locked by Rust test
+  `appearance_contract_defaults_are_the_single_source` and Playwright
+  `appearance-contract.spec.ts` (parses the Rust source). Stroke and
+  corner radius have no document-model attribute yet, so their defaults
+  record current behaviour (no stroke, square corners) for M03a to
+  consume; no Phase 4 design was introduced and no rendering,
+  serialization, or compatibility behaviour changed.
