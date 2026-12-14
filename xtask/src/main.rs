@@ -196,6 +196,194 @@ fn cmd_check_versions(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// M02.9 file-size ratchet (`check-file-sizes`)
+//
+// Hand-written production implementation files (Rust / TS / TSX under
+// `crates/*/src`, `src` excluding generated output, `src-tauri/src`,
+// `xtask/src`) must not exceed 1,000 physical lines. Files already over
+// the limit carry a recorded baseline in `xtask/file-size-baseline.tsv`
+// and may not grow beyond it; once a file falls to the limit or below,
+// its baseline entry must be removed. Test-only files, generated code,
+// lockfiles, schemas, fixtures, evidence and documentation are excluded
+// (test organization is governed by responsibility, not line count).
+// ---------------------------------------------------------------------------
+
+const FILE_SIZE_LIMIT: usize = 1_000;
+const FILE_SIZE_BASELINE: &str = "xtask/file-size-baseline.tsv";
+
+fn count_physical_lines(path: &Path) -> Result<usize, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.lines().count())
+}
+
+fn is_ratchet_candidate(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments.iter().any(|s| {
+        matches!(
+            *s,
+            "generated" | "wasm-pkg" | "wasm-pkg-fault-injection" | "target" | "node_modules"
+        )
+    }) {
+        return false;
+    }
+    let in_scope = (segments.len() >= 3 && segments[0] == "crates" && segments[2] == "src")
+        || segments[0] == "src"
+        || (segments.len() >= 2 && segments[0] == "src-tauri" && segments[1] == "src")
+        || (segments.len() >= 2 && segments[0] == "xtask" && segments[1] == "src");
+    in_scope && (rel.ends_with(".rs") || rel.ends_with(".ts") || rel.ends_with(".tsx"))
+}
+
+fn collect_ratchet_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ratchet_files(root, &path, out)?;
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_ratchet_candidate(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses baseline rows: `path<TAB>max_lines<TAB>rationale<TAB>owner<TAB>revisit`.
+/// Blank lines and `#` comments are ignored.
+fn parse_file_size_baseline(
+    text: &str,
+) -> Result<std::collections::BTreeMap<String, usize>, String> {
+    let mut baseline = std::collections::BTreeMap::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 5 {
+            return Err(format!(
+                "file-size baseline line {}: expected 5 tab-separated fields \
+                 (path, max_lines, rationale, owner, revisit), got {}",
+                idx + 1,
+                fields.len()
+            ));
+        }
+        let max_lines: usize = fields[1].trim().parse().map_err(|_| {
+            format!(
+                "file-size baseline line {}: max_lines is not a number: {:?}",
+                idx + 1,
+                fields[1]
+            )
+        })?;
+        if baseline
+            .insert(fields[0].trim().to_string(), max_lines)
+            .is_some()
+        {
+            return Err(format!(
+                "file-size baseline line {}: duplicate entry for {}",
+                idx + 1,
+                fields[0]
+            ));
+        }
+    }
+    Ok(baseline)
+}
+
+fn evaluate_file_sizes(
+    files: &[(String, usize)],
+    baseline: &std::collections::BTreeMap<String, usize>,
+    limit: usize,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut seen_in_baseline = std::collections::HashSet::new();
+    for (path, lines) in files {
+        match baseline.get(path) {
+            Some(max_lines) => {
+                seen_in_baseline.insert(path.clone());
+                if *lines <= limit {
+                    violations.push(format!(
+                        "{path}: {lines} lines is within the {limit}-line limit; \
+                         remove its stale baseline exception"
+                    ));
+                } else if lines > max_lines {
+                    violations.push(format!(
+                        "{path}: {lines} lines exceeds its recorded baseline of \
+                         {max_lines} lines (limit {limit}); extract code or record a \
+                         reviewed baseline change in {FILE_SIZE_BASELINE}"
+                    ));
+                }
+            }
+            None if *lines > limit => {
+                violations.push(format!(
+                    "{path}: {lines} lines exceeds the {limit}-line limit and has no \
+                     baseline exception in {FILE_SIZE_BASELINE}"
+                ));
+            }
+            None => {}
+        }
+    }
+    for path in baseline.keys() {
+        if !seen_in_baseline.contains(path) {
+            violations.push(format!(
+                "{path}: baseline entry names no ratchet candidate file; remove it \
+                 from {FILE_SIZE_BASELINE}"
+            ));
+        }
+    }
+    violations
+}
+
+fn cmd_check_file_sizes(root: &Path) -> Result<(), String> {
+    let baseline_text = fs::read_to_string(root.join(FILE_SIZE_BASELINE))
+        .map_err(|e| format!("{FILE_SIZE_BASELINE}: {e}"))?;
+    let baseline = parse_file_size_baseline(&baseline_text)?;
+
+    let mut rel_files = Vec::new();
+    for scan_dir in ["crates", "src", "src-tauri/src", "xtask/src"] {
+        let abs = root.join(scan_dir);
+        if abs.is_dir() {
+            collect_ratchet_files(root, &abs, &mut rel_files)?;
+        }
+    }
+    rel_files.sort();
+    rel_files.dedup();
+
+    let mut files = Vec::new();
+    for rel in rel_files {
+        let lines = count_physical_lines(&root.join(&rel))?;
+        files.push((rel, lines));
+    }
+
+    let violations = evaluate_file_sizes(&files, &baseline, FILE_SIZE_LIMIT);
+    if violations.is_empty() {
+        let baselined = files
+            .iter()
+            .filter(|(path, lines)| *lines > FILE_SIZE_LIMIT && baseline.contains_key(path))
+            .count();
+        println!(
+            "All {} production implementation files satisfy the {}-line ratchet \
+             ({} recorded baseline exceptions).",
+            files.len(),
+            FILE_SIZE_LIMIT,
+            baselined
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "File-size ratchet violations:\n  - {}",
+            violations.join("\n  - ")
+        ))
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let subcmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -205,7 +393,10 @@ fn main() -> ExitCode {
         "gen-schemas" => cmd_gen_schemas(&root),
         "check-schemas" => cmd_check_schemas(&root),
         "check-versions" => cmd_check_versions(&root),
-        _ => Err("usage: xtask <gen-schemas|check-schemas|check-versions>".to_string()),
+        "check-file-sizes" => cmd_check_file_sizes(&root),
+        _ => Err(
+            "usage: xtask <gen-schemas|check-schemas|check-versions|check-file-sizes>".to_string(),
+        ),
     };
 
     match res {
@@ -214,5 +405,64 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod file_size_ratchet_tests {
+    use super::{evaluate_file_sizes, parse_file_size_baseline};
+    use std::collections::BTreeMap;
+
+    fn files(pairs: &[(&str, usize)]) -> Vec<(String, usize)> {
+        pairs.iter().map(|(p, n)| (p.to_string(), *n)).collect()
+    }
+
+    #[test]
+    fn within_limit_without_baseline_passes() {
+        let baseline = BTreeMap::new();
+        assert!(evaluate_file_sizes(&files(&[("src/a.ts", 1_000)]), &baseline, 1_000).is_empty());
+    }
+
+    #[test]
+    fn over_limit_without_baseline_fails() {
+        let baseline = BTreeMap::new();
+        let violations = evaluate_file_sizes(&files(&[("src/a.ts", 1_001)]), &baseline, 1_000);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("no baseline"));
+    }
+
+    #[test]
+    fn baselined_file_may_not_grow_and_stale_baseline_fails() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert("src/big.ts".to_string(), 1_500);
+        assert!(evaluate_file_sizes(&files(&[("src/big.ts", 1_500)]), &baseline, 1_000).is_empty());
+        let grew = evaluate_file_sizes(&files(&[("src/big.ts", 1_501)]), &baseline, 1_000);
+        assert_eq!(grew.len(), 1);
+        assert!(grew[0].contains("recorded baseline"));
+        let shrunk = evaluate_file_sizes(&files(&[("src/big.ts", 900)]), &baseline, 1_000);
+        assert_eq!(shrunk.len(), 1);
+        assert!(shrunk[0].contains("stale baseline"));
+    }
+
+    #[test]
+    fn baseline_for_missing_file_fails() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert("src/gone.ts".to_string(), 1_200);
+        let violations = evaluate_file_sizes(&files(&[("src/ok.ts", 10)]), &baseline, 1_000);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("names no ratchet candidate"));
+    }
+
+    #[test]
+    fn baseline_parser_requires_five_fields_and_rejects_duplicates() {
+        let parsed = parse_file_size_baseline(
+            "# comment\nsrc/big.ts\t1500\tlegacy monolith\tmaintainer\tP8 extraction\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.get("src/big.ts"), Some(&1_500));
+        assert!(parse_file_size_baseline("src/big.ts\t1500\n").is_err());
+        assert!(parse_file_size_baseline("src/big.ts\tmany\tr\tm\tr\n").is_err());
+        let dup = "src/big.ts\t1500\tr\tm\tr\nsrc/big.ts\t1600\tr\tm\tr\n";
+        assert!(parse_file_size_baseline(dup).is_err());
     }
 }
