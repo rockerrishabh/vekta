@@ -1,0 +1,13 @@
+{
+  "run_id": "20261214T-targeted-a8n14-pid27380",
+  "git_commit": "dc5a052+extraction",
+  "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
+  "binary_sha256": "cea7388e16a26755842eb9e0736c8a0c0b42473eadaabff76888d5e6e28c9adf",
+  "results": [
+    {
+      "id": "TARGETED",
+      "status": "INFRA",
+      "evidence": "RuntimeError('foreign recovery not test-owned (doc=c9d66a04-951a-457b-81aa-1fd844601a3b); refusing to discard')"
+    }
+  ]
+}

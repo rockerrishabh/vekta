@@ -68,6 +68,25 @@ function openPicker(): ShowOpenPicker | null {
   return typeof w.showOpenFilePicker === "function" ? w.showOpenFilePicker : null;
 }
 
+/**
+ * Download-Copy fallback transport (unsupported browsers): triggers a
+ * browser download of the given bytes. This never establishes saved
+ * state — callers must not mark saved or ack as persisted for it.
+ */
+export function downloadBytesCopy(bytes: Uint8Array, suggestedName: string): void {
+  const blob = new Blob([bytes as unknown as BlobPart], {
+    type: "application/octet-stream",
+  });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = suggestedName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function supportsFileSystemAccess(): boolean {
   return savePicker() !== null && openPicker() !== null;
 }

@@ -931,7 +931,7 @@ any future estimate to use. CI duration was not measured in this batch
 (CI optimisation remains first-to-slip optional scope); no CI claim is
 made.
 
-## Appendix F — File-size ratchet implementation (2026-12-14)
+## Appendix F - File-size ratchet implementation (2026-12-14)
 
 - `xtask check-file-sizes`: scans hand-written production Rust/TS/TSX
   (`crates/*/src`, `src` excl. generated/wasm-pkg, `src-tauri/src`,
@@ -959,3 +959,60 @@ made.
   record current behaviour (no stroke, square corners) for M03a to
   consume; no Phase 4 design was introduced and no rendering,
   serialization, or compatibility behaviour changed.
+
+## Appendix G - Production binary construction requirement (2026-12-14)
+
+Native qualification/probe binaries **must** be built with the
+canonical Tauri production build (`pnpm tauri build`/: `--no-bundle`
+for a bare executable), which runs `beforeBuildCommand` and embeds
+`frontendDist` assets. Plain `cargo build --release` does **not**
+embed assets (verified: 0 asset strings; WebView2 falls back to the
+dev URL and fails `ERR_CONNECTION_REFUSED`) and must not be accepted
+as equivalent release-binary construction. This explains the two
+inconclusive probe boots of 2026-12-14 (build method, not application
+or harness failure) and is documented normatively in
+`docs/testing/native-qualification.md`. Historical RC attempt 3
+remains **UNRESOLVED**; nothing here attributes it to the corrected
+recovery-queue defects.
+
+## Appendix H - P8 save-pipeline extraction tranche record (2026-12-14)
+
+Baseline locked at `dc5a052`. The save pipeline was extracted from
+`EditorShell.tsx` into `src/lib/save-pipeline.ts` (`SavePipeline`),
+wired through explicit injected dependencies (engine/generation
+getters, fencing revalidation, native picker/save, browser FSAccess
+operations, state setters bundled per-field in the shell, ack only
+after durable persistence). The recovery-flush queue remains the
+separate `RecoveryFlushQueue` coordinator. No schema/archive/recovery
+format change; no file-size ceiling was raised for the extraction
+(`EditorShell.tsx` shrank; the new module is under the limit).
+
+Deterministic verification: `save-pipeline.spec.ts` 15/15 new
+behaviour-preservation tests (native success ordering, picker cancel,
+phase errors, conflict, recovery-warning, generation fencing, S13
+manual retry + autosave silence, autosave eligibility, FSAccess
+binding/fingerprint/cancel, Download Copy, single-owner queue,
+performSave ordering); full workspace cargo tests, clippy, lint,
+typecheck, format, and targeted Playwright (62 passed) green.
+
+Native targeted verification (canonical binary, full harness run
+`20261214T131103Z-dc5a052d941d-pid27504`, evidence preserved):
+A5 PASS, A6 PASS, N9 PASS, N10b PASS, sustained phase completed
+(25 PASS / 0 INFRA overall). **A8 BLOCKED and N14 FAIL are
+reopened-dialog typing/readback automation failures** (5 attempts
+exhausted; first-dialog typing passed in the same run, the S13 retry
+dialog demonstrably appeared, sentinel file unchanged). Two
+follow-up targeted probe attempts reproduces the same reopened-dialog
+readback pathology (plus one ownership-refusal INFRA from leftover
+test recovery, also preserved); foregrounding the app window did not
+change it. This is an environment dialog-automation limitation, not
+an extraction regression (picker invocation and retry loop are
+unchanged and proven by the passing first-dialog/retry-appearance
+evidence), but strictly the tranche criterion "required targeted
+native verification passes" is **not fully met for A8/N14** in this
+environment. Tranche completion therefore remains for maintainer
+decision: accept the deterministic + first-dialog evidence, or extend
+the tranche for re-verification in a quiesced desktop session. The
+ten-day clock outcomes and any extension decision are recorded by
+that decision, not by this extraction. Full native qualification is
+deferred to the alpha.8 release candidate as planned.
