@@ -25,6 +25,9 @@ const MAX_RECOVERY_ASSET_INDEX_BYTES: usize = 16 * 1024 * 1024;
 /// Bound for `active.json` reads (4.4): the meta file is a few hundred
 /// bytes of JSON; anything larger is corrupt or hostile.
 const MAX_RECOVERY_ACTIVE_META_BYTES: usize = 64 * 1024;
+/// Bound for the per-document session-generation marker (P6 after-switch
+/// retirement binding): a UUID string plus slack.
+const MAX_RECOVERY_GENERATION_BYTES: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -614,7 +617,39 @@ impl RecoveryStore {
             updated_at_unix_ms: now_unix_ms(),
         };
         atomic_write_bytes(&self.active_meta_path(), &serde_json::to_vec_pretty(&meta)?)?;
+        // P6: record this document's generation inside its own recovery
+        // directory. The singleton active metadata is overwritten when a
+        // successor document activates, so after-switch retirement later
+        // verifies the caller's captured generation against this marker
+        // instead of trusting it. A marker-only directory is inert for
+        // pending-recovery scans (no snapshot => no bundle).
+        fs::create_dir_all(self.doc_dir(document_id))?;
+        atomic_write_bytes(
+            &self.generation_marker_path(document_id),
+            generation.as_bytes(),
+        )?;
         Ok(())
+    }
+
+    fn generation_marker_path(&self, doc_id: DocumentId) -> std::path::PathBuf {
+        self.doc_dir(doc_id).join("session-generation")
+    }
+
+    fn read_recorded_generation(&self, doc_id: DocumentId) -> Result<Option<String>, StorageError> {
+        let path = self.generation_marker_path(doc_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = read_bounded(
+            &path,
+            MAX_RECOVERY_GENERATION_BYTES,
+            "session generation marker",
+        )?;
+        Ok(Some(String::from_utf8(bytes).map_err(|e| {
+            StorageError::Core(CoreError::RecoveryError(format!(
+                "session generation marker is not valid UTF-8: {e}"
+            )))
+        })?))
     }
 
     /// Checks the active document and generation while the caller holds the native recovery lock.
@@ -905,17 +940,11 @@ impl RecoveryStore {
         Ok(true)
     }
 
-    /// Retires recovery storage for a document after a clean save/close/discard switch.
-    pub fn retire_document(
-        &self,
-        doc_id: DocumentId,
-        generation: &str,
-    ) -> Result<(), StorageError> {
-        let doc_lock = self.lock_for_doc(doc_id);
-        let _guard = doc_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.require_generation(doc_id, generation)?;
+    /// Deletes a document's recovery directory and, when the active
+    /// metadata still names that document, the active metadata itself.
+    /// Caller must hold the per-document lock and have already applied
+    /// whatever generation policy its path requires.
+    fn delete_document_recovery(&self, doc_id: DocumentId) -> Result<(), StorageError> {
         let dir = self.doc_dir(doc_id);
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -933,6 +962,77 @@ impl RecoveryStore {
             let _ = fs::remove_file(&active_path);
         }
         Ok(())
+    }
+
+    /// Retires recovery storage for a document after a clean save/close/discard switch.
+    pub fn retire_document(
+        &self,
+        doc_id: DocumentId,
+        generation: &str,
+    ) -> Result<(), StorageError> {
+        let doc_lock = self.lock_for_doc(doc_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.require_generation(doc_id, generation)?;
+        self.delete_document_recovery(doc_id)
+    }
+
+    /// Retires the *previous* document's recovery after a document switch
+    /// has completed (new document loaded and its session activated).
+    ///
+    /// Active-recovery metadata is a singleton: activation of the new
+    /// document overwrites the previous document's generation there.
+    /// When the active metadata still names `doc_id`, the generation is
+    /// verified exactly as in [`Self::retire_document`]. When it names a
+    /// successor document (or is absent), the caller's captured
+    /// generation must match the marker recorded in `doc_id`'s own
+    /// recovery directory at activation (`session-generation`, written
+    /// by [`Self::activate_session`]); missing/mismatched markers fail
+    /// closed. On success the previous document's files are removed and
+    /// the successor's active metadata is left intact. This ordering
+    /// (load + activate first, retire second) ensures a failed load or
+    /// activation never destroys the previous recovery evidence, and
+    /// the marker prevents a stale caller from retiring a document
+    /// under a superseded generation (including after A→B→A switches,
+    /// where re-activation rewrites the marker).
+    pub fn retire_document_after_switch(
+        &self,
+        doc_id: DocumentId,
+        generation: &str,
+    ) -> Result<(), StorageError> {
+        if generation.trim().is_empty() {
+            return Err(StorageError::Core(CoreError::RecoveryError(
+                "session generation must not be empty".to_string(),
+            )));
+        }
+        let doc_lock = self.lock_for_doc(doc_id);
+        let _guard = doc_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(meta) = self.read_active_meta()?
+            && meta.document_id == doc_id
+        {
+            // Still the active document: the singleton metadata is
+            // authoritative and the generation must match it exactly.
+            self.require_generation(doc_id, generation)?;
+        } else {
+            // Switched away (or no active metadata): the singleton meta
+            // no longer records this document's generation, so verify the
+            // caller's captured generation against the marker recorded in
+            // this document's own recovery directory at activation.
+            // Missing/mismatched marker fails closed: evidence preserved.
+            match self.read_recorded_generation(doc_id)? {
+                Some(recorded) if recorded == generation => {}
+                _ => {
+                    return Err(StorageError::Core(CoreError::RecoveryError(format!(
+                        "stale or unverifiable session generation for document {doc_id}; \
+                         after-switch retirement was not applied"
+                    ))));
+                }
+            }
+        }
+        self.delete_document_recovery(doc_id)
     }
 
     fn assets_dir(&self, doc_id: DocumentId) -> PathBuf {

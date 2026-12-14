@@ -146,6 +146,21 @@ export async function recoveryRetireDocumentNative(
   await invoke("recovery_retire_document", { documentId, generation });
 }
 
+/**
+ * Retires the previous document's recovery after a document switch has
+ * completed (new document loaded and its session activated). M02.9 P6:
+ * retiring before the load destroyed the previous recovery evidence
+ * when the load then failed; retiring after activation is safe because
+ * the native store preserves the successor's active metadata.
+ */
+export async function recoveryRetirePreviousAfterSwitchNative(
+  documentId: string,
+  generation: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("recovery_retire_previous_after_switch", { documentId, generation });
+}
+
 export async function recoveryCheckPendingNative(): Promise<PendingRecoveryPayload | null> {
   if (!isTauriRuntime()) return null;
   return invoke<PendingRecoveryPayload | null>("recovery_check_pending");

@@ -521,6 +521,32 @@ fn recovery_retire_document(
         .map_err(|e| e.to_string())
 }
 
+/// Retires the previous document's recovery after a completed document
+/// switch (M02.9 P6). Unlike `recovery_retire_document`, this does not
+/// require the previous generation to still be the active one: the
+/// successor session's activation overwrote the singleton active
+/// metadata. When the active metadata still names this document, the
+/// generation is verified first (see `RecoveryStore::retire_document_after_switch`).
+#[tauri::command]
+fn recovery_retire_previous_after_switch(
+    app: tauri::AppHandle,
+    state: State<'_, AppRuntimeState>,
+    document_id: String,
+    generation: String,
+) -> Result<(), String> {
+    let doc_id: DocumentId = serde_json::from_str(&format!("\"{document_id}\""))
+        .map_err(|e| format!("invalid document_id: {e}"))?;
+    let _guard = state.recovery_lock.lock().map_err(|e| e.to_string())?;
+    let store = RecoveryStore::new(recovery_root(&app)?).map_err(|e| e.to_string())?;
+    store
+        .retire_document_after_switch(doc_id, &generation)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut map) = state.doc_assets.lock() {
+        map.remove(&doc_id);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn recovery_check_pending(
     app: tauri::AppHandle,
@@ -654,6 +680,7 @@ pub fn run() {
             recovery_append_records,
             recovery_compact_checkpoint,
             recovery_retire_document,
+            recovery_retire_previous_after_switch,
             recovery_check_pending,
             recovery_retire_original,
         ])
