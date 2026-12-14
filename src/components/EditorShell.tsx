@@ -66,11 +66,13 @@ import {
   recoveryCompactCheckpointNative,
   recoveryInitSnapshotNative,
   recoveryRetireDocumentNative,
+  recoveryRetirePreviousAfterSwitchNative,
   retireOriginalRecoveryNative,
   saveVektaDocumentNative,
   setWindowTitleNative,
 } from "@/lib/tauri-bridge";
 import { simulateJournalBatch } from "@/lib/recovery-boundary";
+import { switchDocument } from "@/lib/recovery-switch";
 import {
   applyTheme,
   loadThemePreference,
@@ -1279,20 +1281,7 @@ export function EditorShell() {
     if (!eng) return;
     cancelPendingAutosave();
     const prevDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-    try {
-      if (isTauriRuntime()) {
-        await recoveryRetireDocumentNative(prevDocId, sessionGenerationRef.current);
-      } else {
-        void clearBrowserAutosave();
-        void clearBinding(prevDocId);
-        // Browser session-generation advancement (P2/P3 fencing base):
-        // stale async completions from the previous document must
-        // never ack into the new one.
-        sessionGenerationRef.current = crypto.randomUUID();
-        setBrowserNotice(null);
-      }
-      setNativeSessionReady(false);
-      eng.new_untitled();
+    const resetForFreshDocument = () => {
       ackedUndoDepthRef.current = 0;
       ackedRedoDepthRef.current = 0;
       txSinceCheckpointRef.current = 0;
@@ -1306,7 +1295,41 @@ export function EditorShell() {
       degradedOriginalRef.current = null;
       setCreatedAtUnixMs(null);
       setStatusError(null);
-      await activateNativeRecoverySession(eng, null, null);
+    };
+    try {
+      if (isTauriRuntime()) {
+        // M02.9 P6: create and activate the new session first; retire the
+        // previous recovery only after the switch succeeded, so a failed
+        // creation/activation never destroys previous recovery evidence.
+        const prevGeneration = sessionGenerationRef.current;
+        const outcome = await switchDocument({
+          load: () => {
+            setNativeSessionReady(false);
+            eng.new_untitled();
+            resetForFreshDocument();
+          },
+          activate: () => activateNativeRecoverySession(eng, null, null),
+          shouldRetirePrevious: () => true,
+          retirePrevious: () => recoveryRetirePreviousAfterSwitchNative(prevDocId, prevGeneration),
+        });
+        if (outcome.retireError) {
+          setStatusError(
+            `Previous recovery could not be retired: ${outcome.retireError instanceof Error ? outcome.retireError.message : String(outcome.retireError)}`,
+          );
+        }
+      } else {
+        void clearBrowserAutosave();
+        void clearBinding(prevDocId);
+        // Browser session-generation advancement (P2/P3 fencing base):
+        // stale async completions from the previous document must
+        // never ack into the new one.
+        sessionGenerationRef.current = crypto.randomUUID();
+        setBrowserNotice(null);
+        setNativeSessionReady(false);
+        eng.new_untitled();
+        resetForFreshDocument();
+        await activateNativeRecoverySession(eng, null, null);
+      }
       setNativeSessionReady(true);
       syncViewFromEngine(eng);
     } catch (err) {
@@ -1459,31 +1482,44 @@ export function EditorShell() {
         id?: string;
         revision?: number;
       };
-      if (isTauriRuntime() && loadedDoc.id !== prevDocId) {
-        await recoveryRetireDocumentNative(prevDocId, sessionGenerationRef.current);
+      // M02.9 P6: load and activate the opened document first; retire the
+      // previous recovery only after both succeed (Finding 9 ordering).
+      const prevGeneration = sessionGenerationRef.current;
+      let loadedView: EditorViewState | null = null;
+      const outcome = await switchDocument({
+        load: () => {
+          setNativeSessionReady(false);
+          eng.load_document_json(loaded.document_json, true);
+          ackedUndoDepthRef.current = 0;
+          ackedRedoDepthRef.current = 0;
+          loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
+          txSinceCheckpointRef.current = 0;
+          lastRevisionTrackedRef.current = loadedDoc.revision ?? 0;
+          createdAtUnixMsRef.current = loaded.created_at_unix_ms;
+          currentFilePathRef.current = loaded.path;
+          currentFileFingerprintRef.current = loaded.file_fingerprint;
+          setCurrentFilePath(loaded.path);
+          setCurrentFileFingerprint(loaded.file_fingerprint);
+          setRecoveredFilePath(null);
+          degradedOriginalRef.current = null;
+          setCreatedAtUnixMs(loaded.created_at_unix_ms);
+          setStatusError(null);
+        },
+        activate: () =>
+          activateNativeRecoverySession(
+            eng,
+            loaded.path,
+            loaded.created_at_unix_ms,
+            loadedView?.document_id === prevDocId,
+          ),
+        shouldRetirePrevious: () => isTauriRuntime() && loadedDoc.id !== prevDocId,
+        retirePrevious: () => recoveryRetirePreviousAfterSwitchNative(prevDocId, prevGeneration),
+      });
+      if (outcome.retireError) {
+        setStatusError(
+          `Previous recovery could not be retired: ${outcome.retireError instanceof Error ? outcome.retireError.message : String(outcome.retireError)}`,
+        );
       }
-      setNativeSessionReady(false);
-      eng.load_document_json(loaded.document_json, true);
-      ackedUndoDepthRef.current = 0;
-      ackedRedoDepthRef.current = 0;
-      const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
-      txSinceCheckpointRef.current = 0;
-      lastRevisionTrackedRef.current = loadedDoc.revision ?? 0;
-      createdAtUnixMsRef.current = loaded.created_at_unix_ms;
-      currentFilePathRef.current = loaded.path;
-      currentFileFingerprintRef.current = loaded.file_fingerprint;
-      setCurrentFilePath(loaded.path);
-      setCurrentFileFingerprint(loaded.file_fingerprint);
-      setRecoveredFilePath(null);
-      degradedOriginalRef.current = null;
-      setCreatedAtUnixMs(loaded.created_at_unix_ms);
-      setStatusError(null);
-      await activateNativeRecoverySession(
-        eng,
-        loaded.path,
-        loaded.created_at_unix_ms,
-        loadedView.document_id === prevDocId,
-      );
       setNativeSessionReady(true);
       syncViewFromEngine(eng);
     } catch (err) {
@@ -1564,35 +1600,52 @@ export function EditorShell() {
             id?: string;
             revision?: number;
           };
-          if (isTauriRuntime() && loadedDocument.id !== previousDocumentId) {
-            await recoveryRetireDocumentNative(previousDocumentId, sessionGenerationRef.current);
-          }
-          setNativeSessionReady(false);
-          eng.load_document_json(loaded.document_json, true);
-          ackedUndoDepthRef.current = 0;
-          ackedRedoDepthRef.current = 0;
-          const loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
-          txSinceCheckpointRef.current = 0;
-          lastRevisionTrackedRef.current = loadedDocument.revision ?? 0;
-          createdAtUnixMsRef.current = loaded.created_at_unix_ms;
-          currentFilePathRef.current = loaded.path;
-          currentFileFingerprintRef.current = loaded.file_fingerprint;
-          setCurrentFilePath(loaded.path);
-          setCurrentFileFingerprint(loaded.file_fingerprint);
-          setRecoveredFilePath(null);
-          degradedOriginalRef.current = null;
-          setCreatedAtUnixMs(loaded.created_at_unix_ms);
-          await activateNativeRecoverySession(
-            eng,
-            loaded.path,
-            loaded.created_at_unix_ms,
-            loadedView.document_id === previousDocumentId,
-          );
+          // M02.9 P6 (Finding 9): load and activate first; retire the
+          // previous recovery only after both succeed, so a failed load
+          // can no longer destroy the previous recovery evidence. The
+          // fingerprint re-check above already ran before any of this.
+          const prevGeneration = sessionGenerationRef.current;
+          let loadedView: EditorViewState | null = null;
+          const outcome = await switchDocument({
+            load: () => {
+              setNativeSessionReady(false);
+              eng.load_document_json(loaded.document_json, true);
+              ackedUndoDepthRef.current = 0;
+              ackedRedoDepthRef.current = 0;
+              loadedView = JSON.parse(eng.view_state_json()) as EditorViewState;
+              txSinceCheckpointRef.current = 0;
+              lastRevisionTrackedRef.current = loadedDocument.revision ?? 0;
+              createdAtUnixMsRef.current = loaded.created_at_unix_ms;
+              currentFilePathRef.current = loaded.path;
+              currentFileFingerprintRef.current = loaded.file_fingerprint;
+              setCurrentFilePath(loaded.path);
+              setCurrentFileFingerprint(loaded.file_fingerprint);
+              setRecoveredFilePath(null);
+              degradedOriginalRef.current = null;
+              setCreatedAtUnixMs(loaded.created_at_unix_ms);
+            },
+            activate: () =>
+              activateNativeRecoverySession(
+                eng,
+                loaded.path,
+                loaded.created_at_unix_ms,
+                loadedView?.document_id === previousDocumentId,
+              ),
+            shouldRetirePrevious: () =>
+              isTauriRuntime() && loadedDocument.id !== previousDocumentId,
+            retirePrevious: () =>
+              recoveryRetirePreviousAfterSwitchNative(previousDocumentId, prevGeneration),
+          });
           setNativeSessionReady(true);
           setPendingFileConflict(null);
           setConfirmConflictReload(false);
           setStatusError(null);
           syncViewFromEngine(eng);
+          if (outcome.retireError) {
+            setStatusError(
+              `Previous recovery could not be retired: ${outcome.retireError instanceof Error ? outcome.retireError.message : String(outcome.retireError)}`,
+            );
+          }
           await resumeConflictIntent();
         } catch (err) {
           setStatusError(err instanceof Error ? err.message : String(err));

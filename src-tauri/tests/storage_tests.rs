@@ -1843,6 +1843,112 @@ fn s14_retired_document_assets_load_legitimately_empty() {
     );
 }
 
+/// M02.9 P6 (Finding 9): after a document switch completes, retiring the
+/// previous document must succeed even though the singleton active
+/// metadata now names the successor, must leave the successor's active
+/// recovery intact, and must still fence a stale generation against the
+/// document that is still active.
+#[test]
+fn retire_after_switch_preserves_successor_and_fences_stale_generation() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let session_a = EditorSession::new_untitled();
+    let doc_a = session_a.document().id;
+    store.activate_session(doc_a, "gen-a", None, false).unwrap();
+    store
+        .write_snapshot(&session_a.to_recovery_snapshot(None, None), "gen-a")
+        .unwrap();
+
+    let session_b = EditorSession::new_untitled();
+    let doc_b = session_b.document().id;
+    assert_ne!(doc_a, doc_b);
+    store.activate_session(doc_b, "gen-b", None, false).unwrap();
+    store
+        .write_snapshot(&session_b.to_recovery_snapshot(None, None), "gen-b")
+        .unwrap();
+
+    // Empty generation is rejected before anything is deleted.
+    assert!(store.retire_document_after_switch(doc_a, "").is_err());
+
+    // Switch completed (B active): retire A with its captured generation.
+    store.retire_document_after_switch(doc_a, "gen-a").unwrap();
+
+    // Successor recovery and active metadata are untouched.
+    let pending_b = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(pending_b.document_id, doc_b);
+
+    // Stale generation against the still-active document stays fenced.
+    assert!(store.retire_document_after_switch(doc_b, "gen-a").is_err());
+    let pending_b = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(pending_b.document_id, doc_b);
+
+    // Correct generation retires the active document; nothing remains.
+    store.retire_document_after_switch(doc_b, "gen-b").unwrap();
+    assert!(store.check_pending_recovery().unwrap().is_none());
+}
+
+/// P6 authorization binding: after-switch retirement must be bound to the
+/// generation recorded for that document at its own activation — a wrong
+/// or superseded generation (including across A→B→A reactivations, which
+/// rewrite the marker) fails closed and preserves evidence, and a missing
+/// marker cannot be bypassed with the correct generation string.
+#[test]
+fn retire_after_switch_binds_recorded_generation_across_reactivation() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("recovery");
+    let store = RecoveryStore::new(root.clone()).unwrap();
+
+    let activate_with_snapshot = |session: &EditorSession, generation: &str| {
+        store
+            .activate_session(session.document().id, generation, None, false)
+            .unwrap();
+        store
+            .write_snapshot(&session.to_recovery_snapshot(None, None), generation)
+            .unwrap();
+    };
+
+    let session_a = EditorSession::new_untitled();
+    let doc_a = session_a.document().id;
+    let session_b = EditorSession::new_untitled();
+    let doc_b = session_b.document().id;
+
+    activate_with_snapshot(&session_a, "gen-a1");
+    activate_with_snapshot(&session_b, "gen-b");
+
+    // Wrong generation after switch: fails closed, A evidence preserved
+    // (proven by retiring B normally and discovering A again).
+    assert!(
+        store
+            .retire_document_after_switch(doc_a, "gen-WRONG")
+            .is_err()
+    );
+    store.retire_document(doc_b, "gen-b").unwrap();
+    let pending_a = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(pending_a.document_id, doc_a);
+
+    // Reopen A (new generation rewrites the marker), then switch to B again.
+    activate_with_snapshot(&session_a, "gen-a2");
+    activate_with_snapshot(&session_b, "gen-b2");
+
+    // Superseded gen-a1 can no longer retire A after the switch…
+    assert!(store.retire_document_after_switch(doc_a, "gen-a1").is_err());
+    // …but the recorded gen-a2 can, leaving B's active recovery intact.
+    store.retire_document_after_switch(doc_a, "gen-a2").unwrap();
+    let pending_b = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(pending_b.document_id, doc_b);
+
+    // Missing marker fails closed even with the correct generation:
+    // remove B's marker, switch away to A, then attempt B retirement.
+    fs::remove_file(root.join(doc_b.to_string()).join("session-generation")).unwrap();
+    activate_with_snapshot(&session_a, "gen-a3");
+    assert!(store.retire_document_after_switch(doc_b, "gen-b2").is_err());
+    // B evidence preserved (discoverable once A is retired normally).
+    store.retire_document(doc_a, "gen-a3").unwrap();
+    let pending_b = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(pending_b.document_id, doc_b);
+}
+
 // ---------------------------------------------------------- PR4C degraded preparation
 
 /// (original_id, planted_snapshot_bytes, assets, first_rect_id)
