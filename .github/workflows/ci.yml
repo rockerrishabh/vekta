@@ -163,6 +163,9 @@ jobs:
       - name: Check manifest version alignment
         run: cargo run -p xtask -- check-versions
 
+      - name: Check production file sizes (1,000-line ratchet)
+        run: cargo run -p xtask -- check-file-sizes
+
       - name: Frontend lint
         run: pnpm run lint
 

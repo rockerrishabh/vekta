@@ -1,0 +1,14 @@
+# M02.9 file-size ratchet baselines (check-file-sizes).
+# One row per oversized hand-written production file:
+#   path <TAB> max_lines <TAB> rationale <TAB> owner <TAB> revisit
+# max_lines is the recorded ceiling: the file may not grow beyond it.
+# Remove the row entirely once the file is at or under 1,000 lines.
+# Never raise a ceiling silently; changes require reviewed justification.
+crates/vekta-core/src/command.rs	1996	Core command application/validation/inverses monolith; inventory-only in P8 per grill record	maintainer	P8 inventory decides extraction or cohesive-exception
+crates/vekta-core/src/model.rs	1470	Document model core; inventory-only except appearance contract (ceiling raised 1450->1470 for appearance contract consts, reviewed)	maintainer	Appearance contract (P8) then inventory review
+crates/vekta-core/src/ops.rs	1114	Operation implementations; inventory-only in P8 per grill record	maintainer	P8 inventory decides extraction or cohesive-exception
+crates/vekta-core/src/session.rs	1311	Session/history/journal coordination; inventory-only in P8 per grill record	maintainer	P8 inventory decides extraction or cohesive-exception
+crates/vekta-wasm/src/lib.rs	3678	WASM bindings/engine/gestures/rendering monolith; primary P8 extraction target	maintainer	Save-pipeline tranche lands first; wasm extraction after native baseline gates
+src-tauri/src/storage.rs	1558	Archive + recovery storage; inventory-only except P6 correctness (ceiling raised 1502->1558 for P6 after-switch retirement + generation marker, reviewed)	maintainer	P6 complete; P8 inventory decides extraction or cohesive-exception
+src/components/EditorShell.tsx	3364	Editor shell monolith; primary P8 extraction target (save pipeline first)	maintainer	Tranche 1 save-pipeline extraction
+src/components/InspectorPanel.tsx	1603	Inspector monolith; primary P8 extraction target (ceiling raised 1600->1603 for appearance-contract import, reviewed)	maintainer	P7 coverage complete; P8 extraction after tranche 1
