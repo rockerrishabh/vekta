@@ -3,10 +3,11 @@ use std::io::Cursor;
 
 use vekta_core::math::{NodePose, resize_with_fixed_anchor, world_delta_to_local};
 use vekta_core::{
-    COMMAND_SCHEMA_VERSION, CoreError, Document, EditorCommand, EditorSession, FrameNode,
-    MAX_HIERARCHY_DEPTH, Node, NodeId, PageSurface, RecoveryRecord, RecoveryRecordKind,
-    RecoverySnapshot, RgbaColor, Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest,
-    VektaPackage, parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
+    COMMAND_SCHEMA_VERSION, CoreError, DEFAULT_CORNER_RADIUS, DEFAULT_OPACITY_ALPHA,
+    DEFAULT_STROKE, Document, EditorCommand, EditorSession, FrameNode, MAX_HIERARCHY_DEPTH, Node,
+    NodeId, PageSurface, RecoveryRecord, RecoveryRecordKind, RecoverySnapshot, RgbaColor,
+    Transaction, TransactionId, VEKTA_FORMAT_VERSION, VektaManifest, VektaPackage,
+    parse_recovery_journal, read_vekta_archive, sha256_hex, write_vekta_archive,
     write_vekta_archive_json,
 };
 
@@ -5243,4 +5244,20 @@ fn infinite_page_dimensions_are_canonical_zero_everywhere() {
         }
         other => panic!("expected duplicated infinite page, got {other:?}"),
     }
+}
+
+/// M02.9 appearance contract: the Rust core defaults are the single
+/// authoritative source. The frontend mirror in `src/lib/appearance.ts`
+/// is consistency-tested against these values by
+/// `tests/ui/appearance-contract.spec.ts`.
+#[test]
+fn appearance_contract_defaults_are_the_single_source() {
+    assert_eq!(
+        RgbaColor::DEFAULT_RECT_FILL,
+        RgbaColor::rgba(59, 130, 246, 255)
+    );
+    assert_eq!(RgbaColor::DEFAULT_RECT_FILL.a, DEFAULT_OPACITY_ALPHA);
+    assert_eq!(DEFAULT_OPACITY_ALPHA, 255);
+    assert_eq!(DEFAULT_STROKE, None);
+    assert_eq!(DEFAULT_CORNER_RADIUS, 0.0);
 }

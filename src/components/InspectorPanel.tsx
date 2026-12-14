@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { RgbaColor } from "@/generated/editor-command";
 import type { EditorViewState } from "@/generated/editor-view";
+import { DEFAULT_FILL } from "@/lib/appearance";
 import { CURATED_SWATCHES, hexToRgba, rgbaToHex, rgbaToHexOpaque, sameRgba } from "@/lib/color";
 
 export interface InspectorTransformPatch {
@@ -1182,7 +1183,9 @@ interface FillSectionProps {
   onClearPreview?: () => void;
 }
 
-const DEFAULT_FALLBACK_SOLID: RgbaColor = { r: 59, g: 130, b: 246, a: 255 };
+// Fallback solid mirrors the Rust core appearance contract
+// (`src/lib/appearance.ts`); never reintroduce an independent literal.
+const DEFAULT_FALLBACK_SOLID = DEFAULT_FILL;
 
 function FillSection({
   label,

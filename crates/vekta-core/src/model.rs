@@ -231,6 +231,26 @@ impl RgbaColor {
     }
 }
 
+/// M02.9 appearance contract (P8 gate): the single authoritative source
+/// for document appearance defaults, consumed by the engine and mirrored
+/// by the frontend (`src/lib/appearance.ts`, consistency-tested).
+///
+/// - Fill: [`RgbaColor::DEFAULT_RECT_FILL`] (opaque).
+/// - Stroke: no stroke attribute exists in the current document model;
+///   the default is therefore *no stroke*. M03a shape work must consume
+///   this constant rather than inventing a second default.
+/// - Opacity: fully opaque (`a = 255`, i.e. 100%) for new content.
+/// - Corner radius: rectangles render with square corners (radius 0);
+///   there is no corner-radius attribute yet.
+///
+/// These values describe current behaviour exactly; introducing them
+/// changes no rendering, serialization, or document compatibility.
+pub const DEFAULT_STROKE: Option<RgbaColor> = None;
+/// Default opacity for new content, as a straight alpha byte (255 = opaque).
+pub const DEFAULT_OPACITY_ALPHA: u8 = 255;
+/// Default corner radius for new rect content (square corners today).
+pub const DEFAULT_CORNER_RADIUS: f64 = 0.0;
+
 /// Orientation axis for a page guide line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

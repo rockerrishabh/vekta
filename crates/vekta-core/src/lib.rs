@@ -28,9 +28,10 @@ pub use format::{
     write_vekta_archive, write_vekta_archive_json,
 };
 pub use model::{
-    CURRENT_DOCUMENT_SCHEMA_VERSION, Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis,
-    MAX_DOCUMENT_GUIDES, MAX_DOCUMENT_NODES, MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node,
-    NodeId, PageNode, PageSurface, RectNode, RgbaColor, TransactionId,
+    CURRENT_DOCUMENT_SCHEMA_VERSION, DEFAULT_CORNER_RADIUS, DEFAULT_OPACITY_ALPHA, DEFAULT_STROKE,
+    Document, DocumentId, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_GUIDES,
+    MAX_DOCUMENT_NODES, MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode,
+    PageSurface, RectNode, RgbaColor, TransactionId,
 };
 pub use ops::{
     AlignOption, DistributeAxis, SnapGuideLine, SnapOutcome, build_group_selection_commands,
