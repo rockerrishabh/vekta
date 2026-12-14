@@ -422,6 +422,92 @@ fn save_checkpoint_trims_covered_journal_entries_and_retains_newer_edits() {
     assert_eq!(retained[0].resulting_revision, 2);
 }
 
+/// M02.9 recovery-queue correctness: an append retry after a lost IPC
+/// response must be safe even when a checkpoint has since covered and
+/// trimmed the original records. The records are durable (covered by
+/// the snapshot), so reconciliation returns the snapshot revision
+/// instead of failing — otherwise the frontend's bounded retry would
+/// strand ackable records behind a permanent-looking error.
+#[test]
+fn append_retry_after_checkpoint_trim_reconciles_covered_records() {
+    let dir = TempDir::new().unwrap();
+    let store = RecoveryStore::new(dir.path().join("recovery")).unwrap();
+
+    let mut session = EditorSession::new_untitled();
+    activate(&store, session.document().id);
+    store
+        .write_snapshot(&session.to_recovery_snapshot(None, None), TEST_GENERATION)
+        .unwrap();
+
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    let m1 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Create",
+            vec![EditorCommand::CreateRectangle {
+                id: rect_id,
+                page_id,
+                name: None,
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 80.0,
+                fill: RgbaColor::BLACK,
+            }],
+        ))
+        .unwrap();
+    let m2 = session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Move",
+            vec![EditorCommand::MoveNodes {
+                node_ids: vec![rect_id],
+                dx: 20.0,
+                dy: 30.0,
+            }],
+        ))
+        .unwrap();
+
+    // First append lands durably (response then "lost" in the retry scenario).
+    let acked_first = store
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m1.recovery_record.clone(), m2.recovery_record.clone()],
+        )
+        .unwrap();
+    assert_eq!(acked_first, 2);
+
+    // A checkpoint now covers both revisions and trims the journal.
+    let snap_at_r2 = session.to_recovery_snapshot(None, None);
+    assert_eq!(snap_at_r2.document.revision, 2);
+    store
+        .checkpoint_after_save(TEST_GENERATION, 2, &snap_at_r2)
+        .unwrap();
+    let pending = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(
+        parse_recovery_journal(&pending.journal_text).unwrap().len(),
+        0
+    );
+
+    // Retry of the same (now covered) records reconciles to the snapshot
+    // revision instead of erroring, and writes no duplicates.
+    let acked_retry = store
+        .append_records(
+            session.document().id,
+            TEST_GENERATION,
+            &[m1.recovery_record, m2.recovery_record],
+        )
+        .unwrap();
+    assert_eq!(acked_retry, 2);
+    let pending = store.check_pending_recovery().unwrap().unwrap();
+    assert_eq!(
+        parse_recovery_journal(&pending.journal_text).unwrap().len(),
+        0
+    );
+}
+
 #[test]
 fn newer_format_file_is_reported_without_overwriting_source() {
     let dir = TempDir::new().unwrap();
