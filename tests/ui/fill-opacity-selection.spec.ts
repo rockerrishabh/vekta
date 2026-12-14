@@ -128,4 +128,81 @@ test.describe("fill opacity and selection", () => {
     await page.keyboard.press("Control+y");
     await expect(page.getByLabel("Fill opacity percent")).toHaveValue("80");
   });
+
+  // M02.9 P7 residual (Finding 6): rapid reselect while native picker
+  // `input` events are still previewing (picker not yet closed, no
+  // `change` commit). The pending picker color must resolve exactly
+  // once through the selection path — not be lost, not commit twice.
+  test("reselect during picker input resolves the previewed color once", async ({
+    editorPage: page,
+  }) => {
+    await drawRectangle(page, { xFrac: 0.3, yFrac: 0.3, wFrac: 0.24, hFrac: 0.2 });
+    const afterDraw = await getRevisionNumber(page);
+
+    const picker = page.getByLabel("Fill color picker");
+    await picker.evaluate((el, v) => {
+      const input = el as HTMLInputElement;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, v);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, "#00ff00");
+    // Preview only: no commit while the picker is still "open".
+    expect(await getRevisionNumber(page)).toBe(afterDraw);
+
+    // Reselect the same layer mid-picker-input: the preview resolves as
+    // exactly one transaction with the picked color.
+    await page.getByRole("button", { name: "Rectangle 1", exact: true }).click();
+    await expect.poll(() => getRevisionNumber(page)).toBe(afterDraw + 1);
+    await expect(page.getByLabel("Fill hex")).toHaveValue("#00FF00");
+    const pixel = await centerPixel(page, 0.42, 0.4);
+    expect(pixel[1]).toBeGreaterThan(pixel[0]);
+    expect(pixel[1]).toBeGreaterThan(pixel[2]);
+
+    // A late picker `change` after the selection resolve must not
+    // double-commit the same color.
+    await picker.evaluate((el) => {
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(await getRevisionNumber(page)).toBe(afterDraw + 1);
+  });
+
+  // M02.9 P7 residual (Finding 6): cross-field editing reached by
+  // programmatic focus (hex typed, then alpha focused without an
+  // Enter/blur commit in between). Blur commits the hex edit as its
+  // own step at the committed alpha; the alpha edit then commits
+  // separately. End values must be exact and undo must step back
+  // through each field's edit — no merged, lost, or stale-alpha steps.
+  test("programmatic cross-field focus commits hex then alpha stepwise", async ({
+    editorPage: page,
+  }) => {
+    await drawRectangle(page, { xFrac: 0.3, yFrac: 0.3, wFrac: 0.24, hFrac: 0.2 });
+    const afterDraw = await getRevisionNumber(page);
+
+    await page.getByLabel("Fill hex").fill("#00AA44");
+    expect(await getRevisionNumber(page)).toBe(afterDraw);
+
+    // Programmatic focus (no keyboard Enter): hex blur commits hex only.
+    await page
+      .getByLabel("Fill opacity percent")
+      .evaluate((el) => (el as HTMLInputElement).focus());
+    await expect.poll(() => getRevisionNumber(page)).toBe(afterDraw + 1);
+    await expect(page.getByLabel("Fill hex")).toHaveValue("#00AA44");
+    await expect(page.getByLabel("Fill opacity percent")).toHaveValue("100");
+
+    await page.getByLabel("Fill opacity percent").fill("30");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => getRevisionNumber(page)).toBe(afterDraw + 2);
+    await expect(page.getByLabel("Fill hex")).toHaveValue("#00AA444D");
+    await expect(page.getByLabel("Fill opacity percent")).toHaveValue("30");
+
+    // Undo steps back through alpha first, then hex. Click the layer row
+    // first: while the alpha input is focused, Ctrl+Z is native text
+    // undo, not the app (keyboard ownership).
+    await page.getByRole("button", { name: "Rectangle 1", exact: true }).click();
+    await page.keyboard.press("Control+z");
+    await expect(page.getByLabel("Fill opacity percent")).toHaveValue("100");
+    await expect(page.getByLabel("Fill hex")).toHaveValue("#00AA44");
+    await page.keyboard.press("Control+z");
+    await expect(page.getByLabel("Fill hex")).not.toHaveValue("#00AA44");
+  });
 });
