@@ -729,6 +729,47 @@ authorised from this probe; any future fix to the no-reschedule paths
 must be scoped and evidenced separately (it borders the blocked
 save-pipeline extraction).
 
+### Successful bounded probe in post-reboot environment (2026-12-14)
+
+Executed under the follow-up authorisation (steps 1–5), after a machine
+reboot (last boot 2026-12-14 15:56; ~3.6 GB free RAM at assessment).
+
+- **Step 2 (direct startup, no WebDriver): PASS.** Correctly built
+  release binary reached the editor (`Untitled - Vekta`) in <1 s,
+  activated its recovery session (active.json + generation marker +
+  snapshot), and retired cleanly on graceful close.
+- **Step 3 (WebDriver independence): PASS, with a build-method finding.**
+  Initial diagnostic showed the WebView2 page at
+  `chrome-error://chromewebdata/` with `ERR_CONNECTION_REFUSED` to
+  localhost: the manually `cargo build --release`-produced binary did
+  not embed `dist/` assets (0 asset strings) and pointed at the dev
+  URL. This explains both earlier inconclusive probe boots — they used
+  manually built binaries. It is **not** an application startup defect
+  and not harness flake: the canonical `pnpm tauri build` binary embeds
+  assets correctly. With that binary, a WebDriver session reached the
+  editor in 9 s (`tauri.localhost`, canvas present, header
+  `Recovery synced`, WASM loaded).
+- **Steps 4–5 (one bounded instrumented probe): PASS / SETTLED.**
+  Run `20261214T114516Z-fd02777dc349-pid3344` (source `fd02777`, binary
+  SHA-256 `e1dfbc7e…`, evidence + full samples preserved in
+  `tests/native/evidence/`): 1,400 sustained draws (live revision
+  1353); at draws-complete DOM pending was 6 with snapshot at 1076 and
+  274 journal records; within one 5 s settle interval DOM pending
+  reached **0**, snapshot compacted to **1353**, journal drained to
+  **0**; recovery-error title was null at every sample (error path
+  never taken) and the active generation never changed. SP0/SP1 PASS
+  (harness exit 3 reflects NOTRUN padding in probe mode, not a probe
+  failure).
+
+Interpretation bounds: current-source correctness is now established
+independently (deterministic queue evidence from PR #63 plus this
+sampled native probe). This does **not** retrospectively attribute
+historical attempt 3 — different binary, no accumulated full-suite
+session load, and the queue fixes have since landed. The historical
+verdict remains **UNRESOLVED** above. Evidence is returned for the
+save-pipeline extraction authorisation decision; the ten-day tranche
+has not been started by this probe.
+
 ## Appendix C — P6 seam inventory and remediation (2026-12-14)
 
 ### Seam inventory
