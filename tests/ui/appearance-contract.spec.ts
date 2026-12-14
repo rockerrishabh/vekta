@@ -16,14 +16,8 @@ import {
 // fails on any drift from the frontend mirror, and proves the semantic
 // default literal is not independently maintained in InspectorPanel.
 
-const modelRs = readFileSync(
-  join(process.cwd(), "crates/vekta-core/src/model.rs"),
-  "utf8",
-);
-const inspectorTsx = readFileSync(
-  join(process.cwd(), "src/components/InspectorPanel.tsx"),
-  "utf8",
-);
+const modelRs = readFileSync(join(process.cwd(), "crates/vekta-core/src/model.rs"), "utf8");
+const inspectorTsx = readFileSync(join(process.cwd(), "src/components/InspectorPanel.tsx"), "utf8");
 
 test("frontend appearance defaults mirror the Rust core contract", () => {
   const fill = modelRs.match(/DEFAULT_RECT_FILL[^=]*=\s*Self::rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
