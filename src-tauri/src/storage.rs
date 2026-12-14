@@ -785,13 +785,15 @@ impl RecoveryStore {
                         rec.transaction_id
                     ))));
                 }
+            } else if rec.resulting_revision <= base_rev {
+                // Already covered by the disk snapshot (a checkpoint has
+                // since trimmed the journal). This is the retry-after-lost-
+                // response / save-checkpoint interleaving: the record is
+                // durable via the snapshot, so reconcile by skipping it
+                // rather than failing. Identical-id conflicts above still
+                // error, and the contiguous-revision return covers it.
+                continue;
             } else {
-                if rec.resulting_revision <= base_rev {
-                    return Err(StorageError::Core(CoreError::RecoveryError(format!(
-                        "new recovery record revision {} is already covered by snapshot revision {base_rev}",
-                        rec.resulting_revision
-                    ))));
-                }
                 records_by_id.insert(rec.transaction_id, rec.clone());
             }
         }

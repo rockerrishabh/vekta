@@ -72,6 +72,7 @@ import {
   setWindowTitleNative,
 } from "@/lib/tauri-bridge";
 import { simulateJournalBatch } from "@/lib/recovery-boundary";
+import { RecoveryFlushQueue } from "@/lib/recovery-queue";
 import { switchDocument } from "@/lib/recovery-switch";
 import {
   applyTheme,
@@ -341,8 +342,7 @@ export function EditorShell() {
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
 
-  const recoveryQueueRunningRef = useRef(false);
-  const recoveryFlushNeededRef = useRef(false);
+  const recoveryFlushQueueRef = useRef<RecoveryFlushQueue | null>(null);
   const recoveryCompactionRunningRef = useRef(false);
   const txSinceCheckpointRef = useRef(0);
   const lastRevisionTrackedRef = useRef(0);
@@ -533,103 +533,100 @@ export function EditorShell() {
     await runRecoveryCompaction();
   }, [runRecoveryCompaction]);
 
-  const flushRecoveryQueue = useCallback(async () => {
-    const eng = engineRef.current;
-    if (!eng || !isTauriRuntime()) return;
-    if (recoveryQueueRunningRef.current) {
-      recoveryFlushNeededRef.current = true;
-      return;
-    }
-    recoveryQueueRunningRef.current = true;
-    let activeGeneration: string | null = null;
-    try {
-      do {
-        recoveryFlushNeededRef.current = false;
-        const recordsJson = eng.unacked_journal_records_json();
-        const records = JSON.parse(recordsJson) as unknown[];
-        if (records.length === 0) break;
-
-        // RLC-01 boundary simulation over this batch, from acked depths:
-        // an Undo/Redo record is replay-safe only while the simulated
-        // live depth stays above the count pruned away at checkpoint.
-        const droppedUndo = Math.max(
-          0,
-          checkpointLiveUndoRef.current - checkpointRetainedUndoRef.current,
-        );
-        const droppedRedo = Math.max(
-          0,
-          checkpointLiveRedoRef.current - checkpointRetainedRedoRef.current,
-        );
-        const simulation = simulateJournalBatch(
-          ackedUndoDepthRef.current,
-          ackedRedoDepthRef.current,
-          droppedUndo,
-          droppedRedo,
-          (records as Array<{ action?: { kind?: string } }>).map(
-            (record) => record.action?.kind ?? "apply_transaction",
-          ),
-        );
-        const crossedThisBatch = simulation.crossed;
-
-        const targetDocId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
-        const generation = sessionGenerationRef.current;
-        activeGeneration = generation;
-
-        if (crossedThisBatch) {
-          // PR4D.1: establish the compatible checkpoint BEFORE admitting a
-          // boundary-crossing batch. The snapshot is exported at the live
-          // revision, which covers this batch; ack locally against it
-          // instead of appending records the snapshot already covers.
-          // A crash before/during compaction leaves the previous checkpoint
-          // + journal intact and this batch simply unacked in-session.
-          const ckptRev = await runRecoveryCompaction();
-          if (ckptRev === null) {
-            recoveryFlushNeededRef.current = true;
-            break;
+  // M02.9 recovery-queue correctness: scheduling/liveness (single drain
+  // owner, lost-wakeup-safe retries with bounded backoff, generation
+  // fencing at every await, pending-count synchronization on every exit)
+  // lives in RecoveryFlushQueue; this shell wires it to the engine, the
+  // RLC-01 simulation, checkpoint compaction, and native append/ack.
+  // Acknowledgement happens only after durable native persistence (append
+  // resolution or checkpoint resolution) and only when the engine applies
+  // it to the captured document.
+  const flushRecoveryQueue = useCallback(() => {
+    let queue = recoveryFlushQueueRef.current;
+    if (!queue) {
+      queue = new RecoveryFlushQueue({
+        isEnabled: () => engineRef.current !== null && isTauriRuntime(),
+        captureContext: () => {
+          const eng = engineRef.current;
+          if (!eng) return null;
+          const documentId = (JSON.parse(eng.view_state_json()) as EditorViewState).document_id;
+          return {
+            generation: sessionGenerationRef.current,
+            documentId,
+            engineToken: eng,
+          };
+        },
+        isCurrent: (ctx) => {
+          const eng = engineRef.current;
+          if (!eng || eng !== ctx.engineToken) return false;
+          if (sessionGenerationRef.current !== ctx.generation) return false;
+          return (
+            (JSON.parse(eng.view_state_json()) as EditorViewState).document_id === ctx.documentId
+          );
+        },
+        fetchRecordsJson: () => engineRef.current?.unacked_journal_records_json() ?? "[]",
+        prepareBatch: (recordsJson) => {
+          const records = JSON.parse(recordsJson) as Array<{
+            action?: { kind?: string };
+          }>;
+          // RLC-01 boundary simulation over this batch, from acked depths:
+          // an Undo/Redo record is replay-safe only while the simulated
+          // live depth stays above the count pruned away at checkpoint.
+          const droppedUndo = Math.max(
+            0,
+            checkpointLiveUndoRef.current - checkpointRetainedUndoRef.current,
+          );
+          const droppedRedo = Math.max(
+            0,
+            checkpointLiveRedoRef.current - checkpointRetainedRedoRef.current,
+          );
+          const simulation = simulateJournalBatch(
+            ackedUndoDepthRef.current,
+            ackedRedoDepthRef.current,
+            droppedUndo,
+            droppedRedo,
+            records.map((record) => record.action?.kind ?? "apply_transaction"),
+          );
+          return {
+            crossed: simulation.crossed,
+            undoAfter: simulation.undoAfter,
+            redoAfter: simulation.redoAfter,
+          };
+        },
+        compact: () => runRecoveryCompaction(),
+        append: (ctx, recordsJson) =>
+          recoveryAppendRecordsNative(ctx.documentId, ctx.generation, recordsJson),
+        ackAppended: (ctx, revision, undoAfter, redoAfter) => {
+          const eng = engineRef.current;
+          if (!eng || eng !== ctx.engineToken) return false;
+          const applied = eng.ack_journal_revision(ctx.documentId, BigInt(revision));
+          if (applied) {
+            ackedUndoDepthRef.current = undoAfter;
+            ackedRedoDepthRef.current = redoAfter;
           }
-          if (
-            engineRef.current !== eng ||
-            sessionGenerationRef.current !== generation ||
-            (JSON.parse(eng.view_state_json()) as EditorViewState).document_id !== targetDocId
-          ) {
-            continue;
+          return applied;
+        },
+        ackCheckpoint: (ctx, revision) => {
+          const eng = engineRef.current;
+          if (!eng || eng !== ctx.engineToken) return false;
+          const applied = eng.ack_journal_revision(ctx.documentId, BigInt(revision));
+          if (applied) {
+            ackedUndoDepthRef.current = checkpointLiveUndoRef.current;
+            ackedRedoDepthRef.current = checkpointLiveRedoRef.current;
           }
-          eng.ack_journal_revision(targetDocId, BigInt(ckptRev));
-          ackedUndoDepthRef.current = checkpointLiveUndoRef.current;
-          ackedRedoDepthRef.current = checkpointLiveRedoRef.current;
-          setRecoveryPendingCount(eng.pending_journal_count());
-          setRecoveryError(null);
-          continue;
-        }
-
-        const ackedRevision = await recoveryAppendRecordsNative(
-          targetDocId,
-          generation,
-          recordsJson,
-        );
-        if (
-          engineRef.current !== eng ||
-          sessionGenerationRef.current !== generation ||
-          (JSON.parse(eng.view_state_json()) as EditorViewState).document_id !== targetDocId
-        ) {
-          continue;
-        }
-        eng.ack_journal_revision(targetDocId, BigInt(ackedRevision));
-        ackedUndoDepthRef.current = simulation.undoAfter;
-        ackedRedoDepthRef.current = simulation.redoAfter;
-        setRecoveryPendingCount(eng.pending_journal_count());
-        setRecoveryError(null);
-      } while (recoveryFlushNeededRef.current);
-      await maybeCompactRecovery();
-    } catch (err) {
-      if (engineRef.current === eng && sessionGenerationRef.current === activeGeneration) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setRecoveryError(msg);
-        setRecoveryPendingCount(eng.pending_journal_count());
-      }
-    } finally {
-      recoveryQueueRunningRef.current = false;
+          return applied;
+        },
+        syncPending: () => {
+          const eng = engineRef.current;
+          if (eng) setRecoveryPendingCount(eng.pending_journal_count());
+        },
+        setError: setRecoveryError,
+        maybeCompact: () => maybeCompactRecovery(),
+        schedule: (fn, delayMs) => setTimeout(fn, delayMs),
+      });
+      recoveryFlushQueueRef.current = queue;
     }
+    queue.flush();
   }, [maybeCompactRecovery, runRecoveryCompaction]);
 
   const initNativeRecoverySnapshot = useCallback(

@@ -2616,9 +2616,14 @@ impl VektaWasmEngine {
         serde_json::to_string(&slice).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    pub fn ack_journal_revision(&mut self, document_id: &str, up_to_revision: u64) {
+    /// Acknowledges journal records up to `up_to_revision` for the
+    /// *current* document. Returns `false` (and acknowledges nothing)
+    /// when `document_id` does not match the current document, so the
+    /// host can fence stale acknowledgements instead of silently
+    /// believing durable progress was recorded (M02.9 finding 4).
+    pub fn ack_journal_revision(&mut self, document_id: &str, up_to_revision: u64) -> bool {
         if self.session.document().id.to_string() != document_id {
-            return;
+            return false;
         }
         while let Some(front) = self.pending_journal.front() {
             if front.resulting_revision <= up_to_revision {
@@ -2627,6 +2632,7 @@ impl VektaWasmEngine {
                 break;
             }
         }
+        true
     }
 
     pub fn pending_journal_count(&self) -> usize {
@@ -3417,6 +3423,39 @@ fn set_node_local_origin(doc: &mut Document, node_id: NodeId, x: f64, y: f64) {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    #[test]
+    fn ack_journal_revision_reports_document_mismatch_without_acknowledging() {
+        let mut engine = VektaWasmEngine::new();
+        let page_id = engine.session.active_page();
+        let mutation = engine
+            .session
+            .apply_transaction(Transaction::new(
+                engine.session.revision(),
+                "Create Rectangle",
+                vec![EditorCommand::CreateRectangle {
+                    id: NodeId::new(),
+                    page_id,
+                    name: None,
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    fill: RgbaColor::DEFAULT_RECT_FILL,
+                }],
+            ))
+            .unwrap();
+        engine.finalize_committed_mutation_with(mutation, |_| Ok(()));
+        assert_eq!(engine.pending_journal_count(), 1);
+
+        let doc_id = engine.session.document().id.to_string();
+        // Mismatched document (stale session): rejected, nothing acked.
+        assert!(!engine.ack_journal_revision("not-the-current-document", 1));
+        assert_eq!(engine.pending_journal_count(), 1);
+        // Matching document: acknowledged.
+        assert!(engine.ack_journal_revision(&doc_id, 1));
+        assert_eq!(engine.pending_journal_count(), 0);
+    }
 
     #[test]
     fn committed_mutation_survives_render_failure_and_retry_does_not_repeat_edit() {
