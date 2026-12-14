@@ -6,6 +6,21 @@ executed for RLC-01 closure. Harness:
 `tests/native/native_runtime_qualification.py` (Python 3 stdlib
 only). Results: `tests/native/native-qualification-results.json`.
 
+## Production binary construction requirement (mandatory)
+
+Native qualification binaries **must** be produced with the canonical
+Tauri production build (`pnpm tauri build`, which runs
+`beforeBuildCommand`: release WASM + frontend build, and embeds
+`frontendDist` assets). Plain `cargo build --release` is **not**
+equivalent: it does not embed the frontend assets, so the WebView2
+page falls back to the dev URL and fails with
+`ERR_CONNECTION_REFUSED` (verified 2026-12-14 — this build-method
+error, not application or harness failure, caused two inconclusive
+probe boots). Before any qualification/probe run, verify the binary
+embeds the current frontend (e.g. current `dist/assets/index-*.js`
+chunk name present in the executable) and record its SHA-256 in the
+evidence (the harness already does).
+
 ## Prerequisites
 
 - Windows 10/11 with Microsoft Edge browser and the WebView2
