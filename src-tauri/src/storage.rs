@@ -14,8 +14,8 @@ use vekta_core::{
     AssetManifestEntry, CoreError, Document, DocumentId, EditorSession, MAX_ASSET_BYTES,
     MAX_RECOVERY_BUNDLE_BYTES, MAX_RECOVERY_JOURNAL_BYTES, MAX_RECOVERY_SNAPSHOT_BYTES,
     MAX_TOTAL_ARCHIVE_BYTES, RecoveryRecord, RecoverySnapshot, RecoveryWorkMeter, TransactionId,
-    VektaPackage, parse_recovery_journal_bytes_checked, read_vekta_archive, sha256_hex,
-    validate_recovery_records, write_vekta_archive,
+    VektaPackage, parse_recovery_journal_bytes_checked, parse_recovery_snapshot_bytes,
+    read_vekta_archive, sha256_hex, validate_recovery_records, write_vekta_archive,
 };
 
 /// Bound for the staged-asset index file itself. At ~150 bytes per entry
@@ -556,7 +556,7 @@ impl RecoveryStore {
             return Ok(None);
         }
         let bytes = read_bounded(&path, MAX_RECOVERY_SNAPSHOT_BYTES, "recovery snapshot")?;
-        let snapshot: RecoverySnapshot = serde_json::from_slice(&bytes)?;
+        let snapshot: RecoverySnapshot = parse_recovery_snapshot_bytes(&bytes)?;
         snapshot.validate()?;
         Ok(Some(snapshot))
     }
@@ -1217,7 +1217,7 @@ impl RecoveryStore {
         }
         let snapshot_bytes =
             read_bounded(&snap_path, MAX_RECOVERY_SNAPSHOT_BYTES, "recovery snapshot")?;
-        let snapshot: RecoverySnapshot = serde_json::from_slice(&snapshot_bytes)?;
+        let snapshot: RecoverySnapshot = parse_recovery_snapshot_bytes(&snapshot_bytes)?;
         if snapshot.document_id != doc_id {
             return Err(StorageError::Core(CoreError::RecoveryError(
                 "recovery snapshot document_id does not match its directory".to_string(),

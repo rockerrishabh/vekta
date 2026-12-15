@@ -297,7 +297,7 @@ fn switch_page_resolves_pending_preview() {
     assert!(rev_before_switch > base_rev); // create_page committed once
     let doc: Document = serde_json::from_str(&engine.export_document_json().unwrap()).unwrap();
     match doc.nodes.get(&rect_id) {
-        Some(Node::Rect(rect)) => assert_eq!(rect.fill, fill),
+        Some(Node::Rect(rect)) => assert_eq!(rect.fill, Some(fill)),
         other => panic!("expected rect, got {other:?}"),
     }
     let _ = page2;

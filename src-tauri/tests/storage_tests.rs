@@ -1079,7 +1079,10 @@ fn v1_file_open_leaves_source_untouched_and_save_upgrades_to_v2_preserving_asset
 
     let reopened = read_vekta_archive(File::open(&upgraded_path).unwrap()).unwrap();
     assert_eq!(reopened.manifest.format_version, 2);
-    assert_eq!(reopened.document.schema_version, 3);
+    assert_eq!(
+        reopened.document.schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     assert_eq!(reopened.assets.get(&digest), Some(&png_payload));
     // Source v1 file STILL untouched on disk
     assert_eq!(sha256_hex(&fs::read(&src_v1_path).unwrap()), orig_sha);
@@ -1547,7 +1550,10 @@ fn over_budget_recovery_yields_degraded_bundle_and_preserves_evidence() {
                 width: 10.0,
                 height: 10.0,
                 rotation_deg: 0.0,
-                fill: RgbaColor::DEFAULT_RECT_FILL,
+                fill: Some(RgbaColor::DEFAULT_RECT_FILL),
+                stroke: None,
+                opacity: 1.0,
+                corner_radii: [0.0; 4],
                 visible: true,
                 locked: false,
             }),
@@ -2064,7 +2070,10 @@ fn s14_plant_over_budget(store: &RecoveryStore, root: &std::path::Path) -> S14Pl
                 width: 10.0,
                 height: 10.0,
                 rotation_deg: 0.0,
-                fill: RgbaColor::DEFAULT_RECT_FILL,
+                fill: Some(RgbaColor::DEFAULT_RECT_FILL),
+                stroke: None,
+                opacity: 1.0,
+                corner_radii: [0.0; 4],
                 visible: true,
                 locked: false,
             }),
@@ -2511,7 +2520,10 @@ fn pr4d1_checkpoint_before_crossing_append_recovers_latest_state() {
                 width: 10.0,
                 height: 10.0,
                 rotation_deg: 0.0,
-                fill: RgbaColor::DEFAULT_RECT_FILL,
+                fill: Some(RgbaColor::DEFAULT_RECT_FILL),
+                stroke: None,
+                opacity: 1.0,
+                corner_radii: [0.0; 4],
                 visible: true,
                 locked: false,
             }),

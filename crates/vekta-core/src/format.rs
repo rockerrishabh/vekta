@@ -365,6 +365,59 @@ pub fn read_vekta_archive<R: Read + Seek>(reader: R) -> Result<VektaPackage, Cor
     })
 }
 
+/// Rejects v4 shape nodes missing required appearance/parameter keys.
+/// Older scenes (schema ≤ 3) legitimately omit them and gain defaults
+/// via serde; a payload claiming v4 must carry them explicitly —
+/// malformed v4 data is never silently repaired with defaults.
+pub fn validate_v4_appearance_keys(raw_scene: &serde_json::Value) -> Result<(), CoreError> {
+    let schema = raw_scene
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if schema < u64::from(CURRENT_DOCUMENT_SCHEMA_VERSION) {
+        return Ok(());
+    }
+    let Some(nodes) = raw_scene.get("nodes").and_then(|n| n.as_object()) else {
+        return Ok(());
+    };
+    for (id, node) in nodes {
+        let kind = node.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        let required: &[&str] = match kind {
+            "rect" => &["stroke", "opacity", "corner_radii"],
+            "ellipse" => &["stroke", "opacity"],
+            "polygon" => &["stroke", "opacity", "corner_radius", "sides"],
+            "star" => &[
+                "stroke",
+                "opacity",
+                "corner_radius",
+                "points",
+                "inner_ratio",
+            ],
+            _ => continue,
+        };
+        for key in required {
+            let present = node.as_object().is_some_and(|o| o.contains_key(*key));
+            if !present {
+                return Err(CoreError::InvalidArchive(format!(
+                    "v4 {kind} node {id} is missing required '{key}' field"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses recovery-snapshot bytes, rejecting malformed v4 scenes
+/// (missing required appearance/parameter keys) before deserialization
+/// can silently default them (M03a schema v4 rule).
+pub fn parse_recovery_snapshot_bytes(bytes: &[u8]) -> Result<RecoverySnapshot, CoreError> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(document) = raw.get("document") {
+        validate_v4_appearance_keys(document)?;
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
 /// Applies explicit format migrations before deserializing into the current `Document`.
 pub fn migrate_scene_value(
     format_version: u32,
@@ -389,6 +442,7 @@ pub fn migrate_scene_value(
             Ok(doc)
         }
         2 => {
+            validate_v4_appearance_keys(&raw_scene)?;
             let mut doc: Document = serde_json::from_value(raw_scene)?;
             if doc.schema_version > CURRENT_DOCUMENT_SCHEMA_VERSION {
                 return Err(CoreError::UnsupportedNewerFormat {
@@ -401,8 +455,9 @@ pub fn migrate_scene_value(
                     "v2 scene contains no pages".to_string(),
                 ));
             }
-            // v2 -> v3 is additive only: pages gain the serde-defaulted
-            // LegacyBounded surface; geometry and identity unchanged.
+            // v2 -> v3 -> v4 is additive only: pages gain the serde-defaulted
+            // LegacyBounded surface (v3), shape nodes gain defaulted
+            // stroke/opacity/corner fields (v4); geometry and identity unchanged.
             doc.schema_version = CURRENT_DOCUMENT_SCHEMA_VERSION;
             doc.validate()?;
             Ok(doc)

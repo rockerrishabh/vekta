@@ -3394,12 +3394,7 @@ fn resize_cursor_for_handle(frac: (f64, f64), world_rot_deg: f64) -> &'static st
 }
 
 fn node_local_origin(doc: &Document, node_id: NodeId) -> Option<(f64, f64)> {
-    match doc.nodes.get(&node_id)? {
-        Node::Rect(r) => Some((r.x, r.y)),
-        Node::Frame(f) => Some((f.x, f.y)),
-        Node::Group(g) => Some((g.x, g.y)),
-        Node::Page(_) => None,
-    }
+    doc.node_pose(node_id).map(|pose| (pose.x, pose.y))
 }
 
 fn set_node_local_origin(doc: &mut Document, node_id: NodeId, x: f64, y: f64) {

@@ -123,6 +123,21 @@ pub fn remap_subtree_fresh_ids(item: &ClipboardItem) -> Option<(NodeId, Vec<Node
                 copy.id = new_id;
                 Node::Rect(copy)
             }
+            Node::Ellipse(e) => {
+                let mut copy = e.clone();
+                copy.id = new_id;
+                Node::Ellipse(copy)
+            }
+            Node::Polygon(p) => {
+                let mut copy = p.clone();
+                copy.id = new_id;
+                Node::Polygon(copy)
+            }
+            Node::Star(s) => {
+                let mut copy = s.clone();
+                copy.id = new_id;
+                Node::Star(copy)
+            }
             Node::Frame(f) => {
                 let mut copy = f.clone();
                 copy.id = new_id;
@@ -406,6 +421,39 @@ fn pose_values_valid(node: &Node) -> bool {
                 && g.width >= crate::command::MIN_RECT_SIZE
                 && g.height >= crate::command::MIN_RECT_SIZE
         }
+        Node::Ellipse(e) => {
+            e.x.is_finite()
+                && e.y.is_finite()
+                && e.width.is_finite()
+                && e.height.is_finite()
+                && e.rotation_deg.is_finite()
+                && e.width >= crate::command::MIN_RECT_SIZE
+                && e.height >= crate::command::MIN_RECT_SIZE
+                && crate::shape::validate_shape_appearance(&e.stroke, e.opacity).is_ok()
+        }
+        Node::Polygon(p) => {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.width.is_finite()
+                && p.height.is_finite()
+                && p.rotation_deg.is_finite()
+                && p.width >= crate::command::MIN_RECT_SIZE
+                && p.height >= crate::command::MIN_RECT_SIZE
+                && crate::shape::validate_polygon_params(p.sides, p.corner_radius).is_ok()
+                && crate::shape::validate_shape_appearance(&p.stroke, p.opacity).is_ok()
+        }
+        Node::Star(s) => {
+            s.x.is_finite()
+                && s.y.is_finite()
+                && s.width.is_finite()
+                && s.height.is_finite()
+                && s.rotation_deg.is_finite()
+                && s.width >= crate::command::MIN_RECT_SIZE
+                && s.height >= crate::command::MIN_RECT_SIZE
+                && crate::shape::validate_star_params(s.points, s.inner_ratio, s.corner_radius)
+                    .is_ok()
+                && crate::shape::validate_shape_appearance(&s.stroke, s.opacity).is_ok()
+        }
         Node::Page(_) => false,
     }
 }
@@ -427,6 +475,21 @@ fn set_node_pose(node: &mut Node, x: f64, y: f64, rotation_deg: f64) {
             g.y = y;
             g.rotation_deg = rotation_deg;
         }
+        Node::Ellipse(e) => {
+            e.x = x;
+            e.y = y;
+            e.rotation_deg = rotation_deg;
+        }
+        Node::Polygon(p) => {
+            p.x = x;
+            p.y = y;
+            p.rotation_deg = rotation_deg;
+        }
+        Node::Star(s) => {
+            s.x = x;
+            s.y = y;
+            s.rotation_deg = rotation_deg;
+        }
         Node::Page(_) => {}
     }
 }
@@ -444,6 +507,18 @@ fn offset_node_xy(node: &mut Node, dx: f64, dy: f64) {
         Node::Group(g) => {
             g.x += dx;
             g.y += dy;
+        }
+        Node::Ellipse(e) => {
+            e.x += dx;
+            e.y += dy;
+        }
+        Node::Polygon(p) => {
+            p.x += dx;
+            p.y += dy;
+        }
+        Node::Star(s) => {
+            s.x += dx;
+            s.y += dy;
         }
         Node::Page(_) => {}
     }

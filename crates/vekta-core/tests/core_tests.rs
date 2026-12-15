@@ -69,7 +69,7 @@ fn rectangle_create_move_fill_undo_redo_cycle() {
         Some(Node::Rect(r)) => {
             assert_eq!(r.x, 145.0);
             assert_eq!(r.y, 100.0);
-            assert_eq!(r.fill, coral);
+            assert_eq!(r.fill, Some(coral));
         }
         other => panic!("expected rect, got {other:?}"),
     }
@@ -81,7 +81,7 @@ fn rectangle_create_move_fill_undo_redo_cycle() {
         Some(Node::Rect(r)) => {
             assert_eq!(r.x, 100.0);
             assert_eq!(r.y, 120.0);
-            assert_eq!(r.fill, RgbaColor::DEFAULT_RECT_FILL);
+            assert_eq!(r.fill, Some(RgbaColor::DEFAULT_RECT_FILL));
         }
         other => panic!("expected rect, got {other:?}"),
     }
@@ -92,7 +92,7 @@ fn rectangle_create_move_fill_undo_redo_cycle() {
         Some(Node::Rect(r)) => {
             assert_eq!(r.x, 145.0);
             assert_eq!(r.y, 100.0);
-            assert_eq!(r.fill, coral);
+            assert_eq!(r.fill, Some(coral));
         }
         other => panic!("expected rect, got {other:?}"),
     }
@@ -845,7 +845,10 @@ fn v1_fixture_migration_and_alpha3_forward_rejection_gate() {
     // M02 opens v1 cleanly: defaults applied, active_page seeded, assets preserved
     let pkg_loaded = read_vekta_archive(v1_buf).expect("M02 must open v1 fixture");
     assert_eq!(pkg_loaded.manifest.format_version, 1);
-    assert_eq!(pkg_loaded.document.schema_version, 3);
+    assert_eq!(
+        pkg_loaded.document.schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     let session = EditorSession::from_document(pkg_loaded.document.clone(), true);
     assert_eq!(session.active_page(), page2_id);
     assert_eq!(pkg_loaded.assets.get(&asset_sha), Some(&asset_bytes));
@@ -2338,7 +2341,10 @@ fn s02_doc_at_revision(revision: u64) -> (Document, NodeId, NodeId) {
             width: 100.0,
             height: 100.0,
             rotation_deg: 0.0,
-            fill: RgbaColor::DEFAULT_RECT_FILL,
+            fill: Some(RgbaColor::DEFAULT_RECT_FILL),
+            stroke: None,
+            opacity: 1.0,
+            corner_radii: [0.0; 4],
             visible: true,
             locked: false,
         }),
@@ -2607,7 +2613,10 @@ fn pr3a_rect(id: NodeId, name: &str) -> Node {
         width: 10.0,
         height: 10.0,
         rotation_deg: 0.0,
-        fill: RgbaColor::DEFAULT_RECT_FILL,
+        fill: Some(RgbaColor::DEFAULT_RECT_FILL),
+        stroke: None,
+        opacity: 1.0,
+        corner_radii: [0.0; 4],
         visible: true,
         locked: false,
     })
@@ -4977,7 +4986,10 @@ fn schema_v3_surface_migration_defaults_and_journal_compat() {
         node.as_object_mut().unwrap().remove("surface");
     }
     let migrated = vekta_core::format::migrate_scene_value(2, value).expect("v2 -> v3 migration");
-    assert_eq!(migrated.schema_version, 3);
+    assert_eq!(
+        migrated.schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     match migrated.nodes.get(&page_id) {
         Some(Node::Page(p)) => {
             assert_eq!(p.surface, PageSurface::LegacyBounded);
@@ -5107,7 +5119,10 @@ fn recovery_v2_snapshot_normalizes_replays_and_upgrades_lineage() {
     // before the from_recovery normalization fix: schema stayed 2).
     let recovered =
         EditorSession::from_recovery(v2_snapshot.clone(), &records).expect("v2 recovery");
-    assert_eq!(recovered.document().schema_version, 3);
+    assert_eq!(
+        recovered.document().schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     assert_eq!(recovered.document().nodes, live.document().nodes);
     assert_eq!(recovered.document().revision, live.document().revision);
     match recovered.document().nodes.get(&page_id) {
@@ -5123,10 +5138,13 @@ fn recovery_v2_snapshot_normalizes_replays_and_upgrades_lineage() {
     // inputs is idempotent and yields the same normalized document.
     let recovered_again =
         EditorSession::from_recovery(v2_snapshot.clone(), &records).expect("v2 re-recovery");
-    assert_eq!(recovered_again.document().schema_version, 3);
+    assert_eq!(
+        recovered_again.document().schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     assert_eq!(recovered_again.document().nodes, recovered.document().nodes);
 
-    // The recovered lineage can author v3 content; schema stays v3.
+    // The recovered lineage can author current-schema content; schema stays current.
     let mut recovered = recovered;
     let infinite_id = NodeId::new();
     recovered
@@ -5143,17 +5161,26 @@ fn recovery_v2_snapshot_normalizes_replays_and_upgrades_lineage() {
             }],
         ))
         .expect("infinite page on recovered lineage");
-    assert_eq!(recovered.document().schema_version, 3);
+    assert_eq!(
+        recovered.document().schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     recovered.undo().expect("undo infinite page");
     assert!(!recovered.document().pages.contains(&infinite_id));
     recovered.redo().expect("redo infinite page");
     assert!(recovered.document().pages.contains(&infinite_id));
 
-    // Checkpoint export is authored as v3 (old readers reject explicitly).
+    // Checkpoint export is authored as current schema (old readers reject explicitly).
     let checkpoint = recovered.to_recovery_snapshot(None, None);
-    assert_eq!(checkpoint.document.schema_version, 3);
+    assert_eq!(
+        checkpoint.document.schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     let checkpoint_json = serde_json::to_string(&checkpoint).unwrap();
-    assert!(checkpoint_json.contains("\"schema_version\":3"));
+    assert!(checkpoint_json.contains(&format!(
+        "\"schema_version\":{}",
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    )));
 
     // Save + reopen preserves legacy geometry and the infinite page.
     let pkg = VektaPackage::from_document(
@@ -5167,7 +5194,10 @@ fn recovery_v2_snapshot_normalizes_replays_and_upgrades_lineage() {
     write_vekta_archive(&mut buf, &pkg).unwrap();
     buf.set_position(0);
     let reopened = read_vekta_archive(buf).unwrap();
-    assert_eq!(reopened.document.schema_version, 3);
+    assert_eq!(
+        reopened.document.schema_version,
+        vekta_core::CURRENT_DOCUMENT_SCHEMA_VERSION
+    );
     assert_eq!(reopened.document.nodes, recovered.document().nodes);
 
     // Recovering again from the v3 checkpoint reproduces the document.
@@ -5260,4 +5290,347 @@ fn appearance_contract_defaults_are_the_single_source() {
     assert_eq!(DEFAULT_OPACITY_ALPHA, 255);
     assert_eq!(DEFAULT_STROKE, None);
     assert_eq!(DEFAULT_CORNER_RADIUS, 0.0);
+}
+
+// ---------------------------------------------------------- M03a PR1: schema v4 + shapes
+
+fn m03a_doc_with_node(node: Node) -> (Document, NodeId) {
+    let mut doc = Document::new_default("m03a-fixture");
+    let page_id = doc.pages[0];
+    let id = node.id();
+    doc.nodes.insert(id, node);
+    if let Some(Node::Page(page)) = doc.nodes.get_mut(&page_id) {
+        page.children.push(id);
+    }
+    (doc, id)
+}
+
+fn m03a_rect(id: NodeId) -> Node {
+    Node::Rect(vekta_core::RectNode {
+        id,
+        name: "r".to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 80.0,
+        rotation_deg: 0.0,
+        fill: Some(RgbaColor::DEFAULT_RECT_FILL),
+        stroke: None,
+        opacity: 1.0,
+        corner_radii: [0.0; 4],
+        visible: true,
+        locked: false,
+    })
+}
+
+#[test]
+fn m03a_v3_scene_migrates_to_v4_with_appearance_defaults() {
+    let rect_id = NodeId::new();
+    let (doc, _) = m03a_doc_with_node(m03a_rect(rect_id));
+    let mut raw = serde_json::to_value(&doc).unwrap();
+    raw["schema_version"] = serde_json::json!(3);
+    let nodes = raw["nodes"].as_object_mut().unwrap();
+    let rect = nodes.get_mut(&rect_id.to_string()).unwrap();
+    for key in ["stroke", "opacity", "corner_radii"] {
+        rect.as_object_mut().unwrap().remove(key);
+    }
+    let migrated = vekta_core::migrate_scene_value(2, raw).expect("v3 scene migrates");
+    assert_eq!(migrated.schema_version, 4);
+    match migrated.nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => {
+            assert_eq!(r.fill, Some(RgbaColor::DEFAULT_RECT_FILL));
+            assert_eq!(r.stroke, None);
+            assert_eq!(r.opacity, 1.0);
+            assert_eq!(r.corner_radii, [0.0; 4]);
+        }
+        other => panic!("expected rect, got {other:?}"),
+    }
+}
+
+#[test]
+fn m03a_v4_scene_missing_appearance_keys_is_rejected_not_repaired() {
+    let rect_id = NodeId::new();
+    let (doc, _) = m03a_doc_with_node(m03a_rect(rect_id));
+    let mut raw = serde_json::to_value(&doc).unwrap();
+    assert_eq!(raw["schema_version"], serde_json::json!(4));
+    let nodes = raw["nodes"].as_object_mut().unwrap();
+    nodes
+        .get_mut(&rect_id.to_string())
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("stroke");
+    let err = vekta_core::migrate_scene_value(2, raw).expect_err("malformed v4 must reject");
+    assert!(
+        format!("{err}").contains("missing required 'stroke'"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn m03a_future_schema_version_is_rejected_by_validation() {
+    let (mut doc, _) = m03a_doc_with_node(m03a_rect(NodeId::new()));
+    doc.schema_version = 5;
+    assert!(matches!(
+        doc.validate(),
+        Err(CoreError::UnsupportedNewerFormat { found: 5, .. })
+    ));
+}
+
+#[test]
+fn m03a_shape_parameter_validation_bounds() {
+    use vekta_core::shape::{
+        StrokeSpec, validate_opacity, validate_polygon_params, validate_star_params,
+        validate_stroke_spec,
+    };
+    assert!(validate_polygon_params(3, 0.0).is_ok());
+    assert!(validate_polygon_params(64, 10.0).is_ok());
+    assert!(validate_polygon_params(2, 0.0).is_err());
+    assert!(validate_polygon_params(65, 0.0).is_err());
+    assert!(validate_polygon_params(6, -1.0).is_err());
+    assert!(validate_star_params(2, 0.5, 0.0).is_ok());
+    assert!(validate_star_params(64, 0.99, 0.0).is_ok());
+    assert!(validate_star_params(1, 0.5, 0.0).is_err());
+    assert!(validate_star_params(65, 0.5, 0.0).is_err());
+    assert!(validate_star_params(5, 0.0, 0.0).is_err());
+    assert!(validate_star_params(5, 1.0, 0.0).is_err());
+    assert!(validate_star_params(5, f64::NAN, 0.0).is_err());
+    assert!(validate_opacity(0.0).is_ok());
+    assert!(validate_opacity(1.0).is_ok());
+    assert!(validate_opacity(1.5).is_err());
+    assert!(validate_opacity(-0.1).is_err());
+    assert!(validate_opacity(f64::NAN).is_err());
+
+    let spec = |width: f64, dashes: Vec<f64>| StrokeSpec {
+        color: RgbaColor::BLACK,
+        width,
+        cap: Default::default(),
+        join: Default::default(),
+        dashes,
+    };
+    assert!(validate_stroke_spec(&spec(2.0, vec![])).is_ok());
+    assert!(validate_stroke_spec(&spec(2.0, vec![4.0, 2.0])).is_ok());
+    assert!(validate_stroke_spec(&spec(0.0, vec![])).is_err());
+    assert!(validate_stroke_spec(&spec(-1.0, vec![])).is_err());
+    assert!(validate_stroke_spec(&spec(f64::INFINITY, vec![])).is_err());
+    assert!(validate_stroke_spec(&spec(2.0, vec![4.0])).is_err());
+    assert!(validate_stroke_spec(&spec(2.0, vec![0.0, 2.0])).is_err());
+    assert!(validate_stroke_spec(&spec(2.0, vec![4.0, -2.0])).is_err());
+    assert!(validate_stroke_spec(&spec(2.0, vec![1.0; 65])).is_err());
+}
+
+#[test]
+fn m03a_document_validation_rejects_invalid_shape_params() {
+    let bad_star = Node::Star(vekta_core::StarNode {
+        id: NodeId::new(),
+        name: "s".to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        rotation_deg: 0.0,
+        points: 5,
+        inner_ratio: 1.5,
+        corner_radius: 0.0,
+        fill: Some(RgbaColor::BLACK),
+        stroke: None,
+        opacity: 1.0,
+        visible: true,
+        locked: false,
+    });
+    let (doc, _) = m03a_doc_with_node(bad_star);
+    assert!(doc.validate().is_err());
+}
+
+#[test]
+fn m03a_outline_and_hit_testing_semantics() {
+    use kurbo::Point;
+    use vekta_core::shape::{
+        EllipseNode, PolygonNode, StarNode, StrokeSpec, effective_alpha, ellipse_outline,
+        polygon_outline, rect_outline, shape_hit_test, star_outline,
+    };
+    assert_eq!(effective_alpha(255, 1.0), 255);
+    assert_eq!(effective_alpha(128, 0.5), 64);
+    assert_eq!(effective_alpha(255, 0.0), 0);
+
+    let mut rect = match m03a_rect(NodeId::new()) {
+        Node::Rect(r) => r,
+        _ => unreachable!(),
+    };
+    rect.corner_radii = [20.0; 4];
+    let outline = rect_outline(&rect);
+    // Center hits; the cut-off corner misses; near-corner inside the arc hits.
+    assert!(shape_hit_test(
+        &outline,
+        true,
+        None,
+        1.0,
+        Point::new(50.0, 40.0)
+    ));
+    assert!(!shape_hit_test(
+        &outline,
+        true,
+        None,
+        1.0,
+        Point::new(1.0, 1.0)
+    ));
+    assert!(shape_hit_test(
+        &outline,
+        true,
+        None,
+        1.0,
+        Point::new(10.0, 10.0)
+    ));
+    // Zero opacity never hits.
+    assert!(!shape_hit_test(
+        &outline,
+        true,
+        None,
+        0.0,
+        Point::new(50.0, 40.0)
+    ));
+
+    let ellipse = EllipseNode {
+        id: NodeId::new(),
+        name: "e".to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        rotation_deg: 0.0,
+        fill: Some(RgbaColor::BLACK),
+        stroke: None,
+        opacity: 1.0,
+        visible: true,
+        locked: false,
+    };
+    let eo = ellipse_outline(&ellipse);
+    assert!(shape_hit_test(&eo, true, None, 1.0, Point::new(50.0, 50.0)));
+    assert!(!shape_hit_test(&eo, true, None, 1.0, Point::new(2.0, 2.0)));
+
+    let star = StarNode {
+        id: NodeId::new(),
+        name: "s".to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        rotation_deg: 0.0,
+        points: 5,
+        inner_ratio: 0.5,
+        corner_radius: 0.0,
+        fill: Some(RgbaColor::BLACK),
+        stroke: None,
+        opacity: 1.0,
+        visible: true,
+        locked: false,
+    };
+    let so = star_outline(&star);
+    assert!(shape_hit_test(&so, true, None, 1.0, Point::new(50.0, 50.0)));
+    // Top outer vertex hits; a point in the notch beside it misses.
+    assert!(shape_hit_test(&so, true, None, 1.0, Point::new(50.0, 2.0)));
+    assert!(!shape_hit_test(
+        &so,
+        true,
+        None,
+        1.0,
+        Point::new(38.0, 14.0)
+    ));
+
+    let polygon = PolygonNode {
+        id: NodeId::new(),
+        name: "p".to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        rotation_deg: 0.0,
+        sides: 6,
+        corner_radius: 0.0,
+        fill: Some(RgbaColor::BLACK),
+        stroke: None,
+        opacity: 1.0,
+        visible: true,
+        locked: false,
+    };
+    let po = polygon_outline(&polygon);
+    assert!(shape_hit_test(&po, true, None, 1.0, Point::new(50.0, 50.0)));
+    assert!(!shape_hit_test(&po, true, None, 1.0, Point::new(2.0, 2.0)));
+
+    // Stroke-only: edge midpoint hits, center misses.
+    let stroke = StrokeSpec {
+        color: RgbaColor::BLACK,
+        width: 4.0,
+        cap: Default::default(),
+        join: Default::default(),
+        dashes: vec![],
+    };
+    let mut stroke_rect = match m03a_rect(NodeId::new()) {
+        Node::Rect(r) => r,
+        _ => unreachable!(),
+    };
+    stroke_rect.fill = None;
+    stroke_rect.corner_radii = [0.0; 4];
+    let ro = rect_outline(&stroke_rect);
+    assert!(shape_hit_test(
+        &ro,
+        false,
+        Some(&stroke),
+        1.0,
+        Point::new(50.0, 0.5)
+    ));
+    assert!(!shape_hit_test(
+        &ro,
+        false,
+        Some(&stroke),
+        1.0,
+        Point::new(50.0, 40.0)
+    ));
+}
+
+#[test]
+fn m03a_v4_archive_round_trips_new_node_kinds() {
+    let ellipse = Node::Ellipse(vekta_core::EllipseNode {
+        id: NodeId::new(),
+        name: "e".to_string(),
+        x: 10.0,
+        y: 20.0,
+        width: 120.0,
+        height: 120.0,
+        rotation_deg: 15.0,
+        fill: Some(RgbaColor::rgba(10, 20, 30, 200)),
+        stroke: Some(vekta_core::StrokeSpec {
+            color: RgbaColor::BLACK,
+            width: 3.0,
+            cap: Default::default(),
+            join: Default::default(),
+            dashes: vec![6.0, 3.0],
+        }),
+        opacity: 0.75,
+        visible: true,
+        locked: false,
+    });
+    let (doc, ellipse_id) = m03a_doc_with_node(ellipse);
+    doc.validate().expect("v4 doc with ellipse validates");
+    let pkg = VektaPackage::from_document(
+        doc,
+        "0.3.0-alpha.1",
+        1_700_000_000_000,
+        1_700_000_001_000,
+        BTreeMap::new(),
+    );
+    let mut buf = Cursor::new(Vec::new());
+    vekta_core::write_vekta_archive(&mut buf, &pkg).expect("write v4 archive");
+    buf.set_position(0);
+    let loaded = vekta_core::read_vekta_archive(buf).expect("read v4 archive");
+    assert_eq!(loaded.document.schema_version, 4);
+    match loaded.document.nodes.get(&ellipse_id) {
+        Some(Node::Ellipse(e)) => {
+            assert_eq!(e.width, 120.0);
+            assert_eq!(e.opacity, 0.75);
+            assert_eq!(e.stroke.as_ref().unwrap().dashes, vec![6.0, 3.0]);
+            assert_eq!(e.rotation_deg, 15.0);
+        }
+        other => panic!("expected ellipse, got {other:?}"),
+    }
 }

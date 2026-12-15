@@ -12,7 +12,7 @@ use crate::math::{
 };
 
 /// Current schema version for serialized `Document` payloads.
-pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_DOCUMENT_SCHEMA_VERSION: u32 = 4;
 pub const MAX_DOCUMENT_NODES: usize = 100_000;
 pub const MAX_HIERARCHY_DEPTH: usize = 256;
 pub const MAX_DOCUMENT_GUIDES: usize = 100_000;
@@ -370,46 +370,7 @@ impl GroupNode {
     }
 }
 
-/// A rectangle shape node transformed relative to its parent container.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RectNode {
-    pub id: NodeId,
-    pub name: String,
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-    #[serde(default)]
-    pub rotation_deg: f64,
-    pub fill: RgbaColor,
-    #[serde(default = "default_true")]
-    pub visible: bool,
-    #[serde(default)]
-    pub locked: bool,
-}
-
-impl RectNode {
-    #[must_use]
-    pub fn to_kurbo_rect(&self) -> Rect {
-        Rect::new(self.x, self.y, self.x + self.width, self.y + self.height)
-    }
-
-    #[must_use]
-    pub fn local_rect(&self) -> Rect {
-        Rect::new(0.0, 0.0, self.width, self.height)
-    }
-
-    #[must_use]
-    pub fn local_affine(&self) -> Affine {
-        local_affine(self.x, self.y, self.width, self.height, self.rotation_deg)
-    }
-
-    #[must_use]
-    pub fn contains_point(&self, parent_x: f64, parent_y: f64) -> bool {
-        let local_pt = self.local_affine().inverse() * Point::new(parent_x, parent_y);
-        self.local_rect().contains(local_pt)
-    }
-}
+pub use crate::shape::RectNode;
 
 /// Scene graph node variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -419,6 +380,9 @@ pub enum Node {
     Frame(FrameNode),
     Group(GroupNode),
     Rect(RectNode),
+    Ellipse(crate::shape::EllipseNode),
+    Polygon(crate::shape::PolygonNode),
+    Star(crate::shape::StarNode),
 }
 
 impl Node {
@@ -429,6 +393,9 @@ impl Node {
             Self::Frame(f) => f.id,
             Self::Group(g) => g.id,
             Self::Rect(r) => r.id,
+            Self::Ellipse(e) => e.id,
+            Self::Polygon(p) => p.id,
+            Self::Star(s) => s.id,
         }
     }
 
@@ -439,6 +406,9 @@ impl Node {
             Self::Frame(f) => &f.name,
             Self::Group(g) => &g.name,
             Self::Rect(r) => &r.name,
+            Self::Ellipse(e) => &e.name,
+            Self::Polygon(p) => &p.name,
+            Self::Star(s) => &s.name,
         }
     }
 
@@ -449,6 +419,9 @@ impl Node {
             Self::Frame(f) => Some(&f.children),
             Self::Group(g) => Some(&g.children),
             Self::Rect(_) => None,
+            Self::Ellipse(_) => None,
+            Self::Polygon(_) => None,
+            Self::Star(_) => None,
         }
     }
 
@@ -458,6 +431,9 @@ impl Node {
             Self::Frame(f) => Some(&mut f.children),
             Self::Group(g) => Some(&mut g.children),
             Self::Rect(_) => None,
+            Self::Ellipse(_) => None,
+            Self::Polygon(_) => None,
+            Self::Star(_) => None,
         }
     }
 
@@ -468,6 +444,9 @@ impl Node {
             Self::Frame(f) => f.visible,
             Self::Group(g) => g.visible,
             Self::Rect(r) => r.visible,
+            Self::Ellipse(e) => e.visible,
+            Self::Polygon(p) => p.visible,
+            Self::Star(s) => s.visible,
         }
     }
 
@@ -478,6 +457,9 @@ impl Node {
             Self::Frame(f) => f.locked,
             Self::Group(g) => g.locked,
             Self::Rect(r) => r.locked,
+            Self::Ellipse(e) => e.locked,
+            Self::Polygon(p) => p.locked,
+            Self::Star(s) => s.locked,
         }
     }
 
@@ -488,6 +470,9 @@ impl Node {
             Self::Frame(f) => (f.width, f.height),
             Self::Group(g) => (g.width, g.height),
             Self::Rect(r) => (r.width, r.height),
+            Self::Ellipse(e) => (e.width, e.height),
+            Self::Polygon(p) => (p.width, p.height),
+            Self::Star(s) => (s.width, s.height),
         }
     }
 
@@ -498,6 +483,9 @@ impl Node {
             Self::Frame(f) => f.local_affine(),
             Self::Group(g) => g.local_affine(),
             Self::Rect(r) => r.local_affine(),
+            Self::Ellipse(e) => e.local_affine(),
+            Self::Polygon(p) => p.local_affine(),
+            Self::Star(s) => s.local_affine(),
         }
     }
 }
@@ -664,6 +652,49 @@ impl Document {
                         rect.height,
                         rect.rotation_deg,
                     )?;
+                    crate::shape::validate_shape_appearance(&rect.stroke, rect.opacity)?;
+                    for radius in rect.corner_radii {
+                        crate::shape::validate_corner_radius(radius)?;
+                    }
+                }
+                Node::Ellipse(ellipse) => {
+                    validate_geometry(
+                        ellipse.id,
+                        ellipse.x,
+                        ellipse.y,
+                        ellipse.width,
+                        ellipse.height,
+                        ellipse.rotation_deg,
+                    )?;
+                    crate::shape::validate_shape_appearance(&ellipse.stroke, ellipse.opacity)?;
+                }
+                Node::Polygon(polygon) => {
+                    validate_geometry(
+                        polygon.id,
+                        polygon.x,
+                        polygon.y,
+                        polygon.width,
+                        polygon.height,
+                        polygon.rotation_deg,
+                    )?;
+                    crate::shape::validate_polygon_params(polygon.sides, polygon.corner_radius)?;
+                    crate::shape::validate_shape_appearance(&polygon.stroke, polygon.opacity)?;
+                }
+                Node::Star(star) => {
+                    validate_geometry(
+                        star.id,
+                        star.x,
+                        star.y,
+                        star.width,
+                        star.height,
+                        star.rotation_deg,
+                    )?;
+                    crate::shape::validate_star_params(
+                        star.points,
+                        star.inner_ratio,
+                        star.corner_radius,
+                    )?;
+                    crate::shape::validate_shape_appearance(&star.stroke, star.opacity)?;
                 }
             }
 
@@ -983,100 +1014,6 @@ impl Document {
         Ok(corners_of_box(world, w, h))
     }
 
-    fn point_in_node_box(&self, node_id: NodeId, parent_world: Affine, doc_pt: Point) -> bool {
-        let Some(node) = self.nodes.get(&node_id) else {
-            return false;
-        };
-        let (w, h) = node.size();
-        let world = parent_world * node.local_affine();
-        let local_pt = world.inverse() * doc_pt;
-        Rect::new(0.0, 0.0, w, h).contains(local_pt)
-    }
-
-    fn subtree_contains_visible_hit(
-        &self,
-        node_id: NodeId,
-        parent_world: Affine,
-        doc_pt: Point,
-    ) -> bool {
-        let Some(node) = self.nodes.get(&node_id) else {
-            return false;
-        };
-        if !node.is_visible() {
-            return false;
-        }
-        let world = parent_world * node.local_affine();
-        match node {
-            Node::Rect(r) => {
-                let local_pt = world.inverse() * doc_pt;
-                r.local_rect().contains(local_pt)
-            }
-            Node::Frame(f) => {
-                let local_pt = world.inverse() * doc_pt;
-                let in_frame = f.local_rect().contains(local_pt);
-                if f.clip_content && !in_frame {
-                    return false;
-                }
-                if f.fill.is_some() && in_frame {
-                    return true;
-                }
-                f.children
-                    .iter()
-                    .rev()
-                    .any(|&child_id| self.subtree_contains_visible_hit(child_id, world, doc_pt))
-            }
-            Node::Group(g) => g
-                .children
-                .iter()
-                .rev()
-                .any(|&child_id| self.subtree_contains_visible_hit(child_id, world, doc_pt)),
-            Node::Page(_) => false,
-        }
-    }
-
-    /// Top-to-bottom hit test returning the outermost eligible (`visible && !locked`) child in
-    /// `scope_id` (`Page`, `Frame`, or `Group`).
-    #[must_use]
-    pub fn hit_test_scope(&self, scope_id: NodeId, doc_x: f64, doc_y: f64) -> Option<NodeId> {
-        let scope_node = self.nodes.get(&scope_id)?;
-        let scope_world = self.world_transform(scope_id).ok()?;
-        let children = scope_node.children()?;
-        let doc_pt = Point::new(doc_x, doc_y);
-
-        if let Node::Frame(frame) = scope_node
-            && frame.clip_content
-            && !frame.local_rect().contains(scope_world.inverse() * doc_pt)
-        {
-            return None;
-        }
-
-        for &child_id in children.iter().rev() {
-            let Some(child) = self.nodes.get(&child_id) else {
-                continue;
-            };
-            if !child.is_visible() || child.is_locked() {
-                continue;
-            }
-            let hit = match child {
-                Node::Rect(_) => self.point_in_node_box(child_id, scope_world, doc_pt),
-                Node::Frame(_) | Node::Group(_) => {
-                    self.subtree_contains_visible_hit(child_id, scope_world, doc_pt)
-                }
-                Node::Page(_) => false,
-            };
-            if hit {
-                return Some(child_id);
-            }
-        }
-        None
-    }
-
-    /// Performs top-to-bottom hit testing on the specified `page_id` in page coordinates.
-    #[must_use]
-    pub fn hit_test_page(&self, page_id: NodeId, doc_x: f64, doc_y: f64) -> Option<NodeId> {
-        self.hit_test_scope(page_id, doc_x, doc_y)
-    }
-
     /// Deepest-first hit test (`Ctrl/Cmd+Click`) returning the deepest eligible (`visible && !locked`)
     /// node under `(doc_x, doc_y)` inside `scope_id`.
     #[must_use]
@@ -1165,6 +1102,27 @@ impl Document {
                 height: g.height,
                 rotation_deg: g.rotation_deg,
             }),
+            Node::Ellipse(e) => Some(NodePose {
+                x: e.x,
+                y: e.y,
+                width: e.width,
+                height: e.height,
+                rotation_deg: e.rotation_deg,
+            }),
+            Node::Polygon(p) => Some(NodePose {
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+                rotation_deg: p.rotation_deg,
+            }),
+            Node::Star(s) => Some(NodePose {
+                x: s.x,
+                y: s.y,
+                width: s.width,
+                height: s.height,
+                rotation_deg: s.rotation_deg,
+            }),
             Node::Page(_) => None,
         }
     }
@@ -1214,6 +1172,9 @@ impl Document {
                 Node::Rect(r) => r.rotation_deg,
                 Node::Frame(f) => f.rotation_deg,
                 Node::Group(g) => g.rotation_deg,
+                Node::Ellipse(e) => e.rotation_deg,
+                Node::Polygon(p) => p.rotation_deg,
+                Node::Star(s) => s.rotation_deg,
                 Node::Page(_) => 0.0,
             };
             if !is_orthogonal_angle_deg(rot) {
@@ -1281,6 +1242,9 @@ impl Document {
         let world = parent_world * node.local_affine();
         match node {
             Node::Rect(r) => box_intersects_aabb(world, r.width, r.height, marquee),
+            Node::Ellipse(e) => box_intersects_aabb(world, e.width, e.height, marquee),
+            Node::Polygon(p) => box_intersects_aabb(world, p.width, p.height, marquee),
+            Node::Star(s) => box_intersects_aabb(world, s.width, s.height, marquee),
             Node::Frame(f) => {
                 if f.fill.is_some() || f.clip_content || f.children.is_empty() {
                     if f.clip_content && !box_intersects_aabb(world, f.width, f.height, marquee) {
@@ -1328,7 +1292,46 @@ impl Document {
             let child_world = scope_world * child.local_affine();
             match child {
                 Node::Rect(r) => {
-                    if r.local_rect().contains(child_world.inverse() * doc_pt) {
+                    if crate::shape::shape_hit_test(
+                        &crate::shape::rect_outline(r),
+                        r.fill.is_some(),
+                        r.stroke.as_ref(),
+                        r.opacity,
+                        child_world.inverse() * doc_pt,
+                    ) {
+                        return Some(child_id);
+                    }
+                }
+                Node::Ellipse(e) => {
+                    if crate::shape::shape_hit_test(
+                        &crate::shape::ellipse_outline(e),
+                        e.fill.is_some(),
+                        e.stroke.as_ref(),
+                        e.opacity,
+                        child_world.inverse() * doc_pt,
+                    ) {
+                        return Some(child_id);
+                    }
+                }
+                Node::Polygon(p) => {
+                    if crate::shape::shape_hit_test(
+                        &crate::shape::polygon_outline(p),
+                        p.fill.is_some(),
+                        p.stroke.as_ref(),
+                        p.opacity,
+                        child_world.inverse() * doc_pt,
+                    ) {
+                        return Some(child_id);
+                    }
+                }
+                Node::Star(s) => {
+                    if crate::shape::shape_hit_test(
+                        &crate::shape::star_outline(s),
+                        s.fill.is_some(),
+                        s.stroke.as_ref(),
+                        s.opacity,
+                        child_world.inverse() * doc_pt,
+                    ) {
                         return Some(child_id);
                     }
                 }
@@ -1362,71 +1365,6 @@ impl Document {
             return false;
         };
         self.subtree_contains_visible_hit(node_id, parent_world, Point::new(doc_x, doc_y))
-    }
-
-    /// Samples the visible rendered surface color beneath `(doc_x, doc_y)` on `page_id`
-    /// using local scene geometry and fills (pasteboard `#18181B`, page background, and visible
-    /// clipped shapes/frames bottom-to-top).
-    #[must_use]
-    pub fn sample_surface_color_at(&self, page_id: NodeId, doc_x: f64, doc_y: f64) -> RgbaColor {
-        const PASTEBOARD: RgbaColor = RgbaColor::rgb(24, 24, 27);
-        let Ok(page) = self.page_node(page_id) else {
-            return PASTEBOARD;
-        };
-        let doc_pt = Point::new(doc_x, doc_y);
-        let mut color =
-            if page.surface == PageSurface::Infinite || page.to_kurbo_rect().contains(doc_pt) {
-                page.background.composite_over(PASTEBOARD)
-            } else {
-                PASTEBOARD
-            };
-        for &child_id in &page.children {
-            self.composite_surface_color_at(child_id, Affine::IDENTITY, doc_pt, &mut color);
-        }
-        color
-    }
-
-    fn composite_surface_color_at(
-        &self,
-        node_id: NodeId,
-        parent_world: Affine,
-        doc_pt: Point,
-        color: &mut RgbaColor,
-    ) {
-        let Some(node) = self.nodes.get(&node_id) else {
-            return;
-        };
-        if !node.is_visible() {
-            return;
-        }
-        let world = parent_world * node.local_affine();
-        match node {
-            Node::Rect(r) => {
-                let local_pt = world.inverse() * doc_pt;
-                if r.local_rect().contains(local_pt) {
-                    *color = r.fill.composite_over(*color);
-                }
-            }
-            Node::Frame(f) => {
-                let local_pt = world.inverse() * doc_pt;
-                let in_frame = f.local_rect().contains(local_pt);
-                if f.clip_content && !in_frame {
-                    return;
-                }
-                if in_frame && let Some(fill) = f.fill {
-                    *color = fill.composite_over(*color);
-                }
-                for &child_id in &f.children {
-                    self.composite_surface_color_at(child_id, world, doc_pt, color);
-                }
-            }
-            Node::Group(g) => {
-                for &child_id in &g.children {
-                    self.composite_surface_color_at(child_id, world, doc_pt, color);
-                }
-            }
-            Node::Page(_) => {}
-        }
     }
 
     /// Returns the next default rectangle name (e.g. `Rectangle 1`, `Rectangle 2`).

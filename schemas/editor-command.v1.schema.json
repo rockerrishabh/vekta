@@ -790,6 +790,82 @@
         }
       ]
     },
+    "EllipseNode": {
+      "description": "Ellipse (circle when `width == height`).",
+      "type": "object",
+      "properties": {
+        "fill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "opacity": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StrokeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height"
+      ]
+    },
     "FrameNode": {
       "description": "A rectangular container artboard/frame with explicit dimensions and optional clipping.",
       "type": "object",
@@ -1002,6 +1078,45 @@
           "required": [
             "kind"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "ellipse"
+            }
+          },
+          "$ref": "#/$defs/EllipseNode",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "polygon"
+            }
+          },
+          "$ref": "#/$defs/PolygonNode",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "star"
+            }
+          },
+          "$ref": "#/$defs/StarNode",
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
@@ -1075,12 +1190,25 @@
         }
       ]
     },
-    "RectNode": {
-      "description": "A rectangle shape node transformed relative to its parent container.",
+    "PolygonNode": {
+      "description": "Regular polygon inscribed in the pose box.",
       "type": "object",
       "properties": {
+        "corner_radius": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
         "fill": {
-          "$ref": "#/$defs/RgbaColor"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "height": {
           "type": "number",
@@ -1096,10 +1224,32 @@
         "name": {
           "type": "string"
         },
+        "opacity": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
         "rotation_deg": {
           "type": "number",
           "format": "double",
           "default": 0.0
+        },
+        "sides": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 6,
+          "minimum": 0
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StrokeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "visible": {
           "type": "boolean",
@@ -1124,8 +1274,100 @@
         "x",
         "y",
         "width",
-        "height",
-        "fill"
+        "height"
+      ]
+    },
+    "RectNode": {
+      "description": "Axis-aligned rectangle with optional rounded corners, fill, stroke,\nand per-node opacity.",
+      "type": "object",
+      "properties": {
+        "corner_radii": {
+          "description": "Corner radii in TL, TR, BR, BL order.",
+          "type": "array",
+          "default": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "maxItems": 4,
+          "minItems": 4
+        },
+        "fill": {
+          "description": "`None` = fill disabled. Pre-v4 scenes deserialize to `Some`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "opacity": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StrokeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height"
       ]
     },
     "RgbaColor": {
@@ -1162,6 +1404,149 @@
         "g",
         "b",
         "a"
+      ]
+    },
+    "StarNode": {
+      "description": "Star polygon alternating outer/inner vertices inscribed in the pose box.",
+      "type": "object",
+      "properties": {
+        "corner_radius": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "fill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RgbaColor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "inner_ratio": {
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "opacity": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "points": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 5,
+          "minimum": 0
+        },
+        "rotation_deg": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StrokeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "x",
+        "y",
+        "width",
+        "height"
+      ]
+    },
+    "StrokeCap": {
+      "description": "Stroke line-cap style.",
+      "type": "string",
+      "enum": [
+        "butt",
+        "round",
+        "square"
+      ]
+    },
+    "StrokeJoin": {
+      "description": "Stroke line-join style.",
+      "type": "string",
+      "enum": [
+        "miter",
+        "round",
+        "bevel"
+      ]
+    },
+    "StrokeSpec": {
+      "description": "Stroke paint for a shape node. `None` on the node means no stroke.",
+      "type": "object",
+      "properties": {
+        "cap": {
+          "$ref": "#/$defs/StrokeCap",
+          "default": "butt"
+        },
+        "color": {
+          "$ref": "#/$defs/RgbaColor"
+        },
+        "dashes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "join": {
+          "$ref": "#/$defs/StrokeJoin",
+          "default": "round"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "color",
+        "width"
       ]
     },
     "TransactionId": {
