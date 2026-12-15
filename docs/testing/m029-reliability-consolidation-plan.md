@@ -1051,5 +1051,29 @@ records are preserved; N14 is **not** classified PASS. The P8
 extraction tranche is closed on this basis. This exception applies
 only at the tranche boundary: N14 remains in the full alpha.8
 native qualification scope and is **not** carried forward to the
-release qualification gate. Full native qualification is
+release qualification gate.
+
+**Alpha.8 RC qualification attempt (2026-12-15, candidate
+`c6ee4f5`): NOT QUALIFIED — 27/27 not met.** Canonical
+`pnpm tauri build` binary SHA-256
+`c3620e82ffde87813e83a843f6dae4aa09cafac1e3dab3fcc883de5e083a95cc`
+recorded in evidence; installer SHA-256
+`fc14729f0a31164456c9d35f0ac7da16a3fff09ded754a9045f779032e7fe81d`.
+Full native run `20261215T080953Z-c6ee4f51265c-pid24892` (evidence
+preserved): **22 PASS / 2 FAIL / 2 BLOCKED / 1 NOTRUN / 0 INFRA**.
+All recovery/journal scenarios pass (N1–N6, N8–N13 incl. sustained
+1400 edits snapshot==live==1400, N4 pending=0 journal=0); installed
+smoke passes (silent NSIS install of 0.2.0-alpha.8, launch to editor,
+recovery activation + graceful retire, clean uninstall). The
+non-passes are again dialog-automation class: A5 BLOCKED
+(filename readback mismatch), A6 NOTRUN (consequential), A7 BLOCKED
+(consequential close guard), A8 FAIL, N14 FAIL (reopened-dialog
+typing; retry dialog appearance and sentinel integrity as before).
+Because the tranche exception explicitly does not carry to the
+release gate, alpha.8 is **not tagged** on this evidence. Closing
+the release gate requires either a clean 27/27 run in a demonstrably
+reliable dialog-automation environment (quiesced desktop, app
+window foregrounded throughout) or a fresh explicit maintainer
+decision at the release gate. Historical attempt 3 remains
+UNRESOLVED and is unrelated to these dialog-automation results. Full native qualification is
 deferred to the alpha.8 release candidate as planned.
