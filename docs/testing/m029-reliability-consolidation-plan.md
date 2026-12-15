@@ -1096,5 +1096,25 @@ here: 27/27 is **not** met, alpha.8 is **not tagged**, and the
 release gate returns to the maintainer for an explicit
 qualification-exception decision covering N14 only (the tranche
 exception does not itself carry forward). All runs' records are
-preserved. Full native qualification is
+preserved.
+
+**Release-gate exception (2026-12-15, maintainer):** an explicit
+exception is granted for N14 at the alpha.8 release gate. N14
+remains **FAIL** in both RC runs (22/27 and 26/27 records preserved
+verbatim); this exception does not reclassify it. Basis: the
+failure is localized to typing into a reopened native save dialog
+after cancellation (readback mismatch across all attempts in this
+environment), while the application behaviours N14 exists to prove
+are positively demonstrated — dlg1 readback and access-denied
+trigger ✓, bounded in-task retry dialog appears ✓, retry cancel
+returns without deadlock ✓, fresh Ctrl+S accepted ✓, sentinel file
+unchanged ✓ — and are deterministically locked by
+`save-pipeline.spec.ts` S13/serialization tests plus native N9 PASS.
+The annotated tag `v0.2.0-alpha.8` is placed on qualified candidate
+`c6ee4f5` (binary `c3620e82…95cc`); the release workflow's draft is
+verified (installer, checksums, notes) before any publication by
+the maintainer. N14 coverage is retained in the suite and this
+exception must be revisited before any stable release. M02.9
+formally closes upon maintainer publication of alpha.8; M03a
+development is authorized thereafter. Full native qualification is
 deferred to the alpha.8 release candidate as planned.
