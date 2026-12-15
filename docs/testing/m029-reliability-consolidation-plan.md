@@ -1116,5 +1116,17 @@ verified (installer, checksums, notes) before any publication by
 the maintainer. N14 coverage is retained in the suite and this
 exception must be revisited before any stable release. M02.9
 formally closes upon maintainer publication of alpha.8; M03a
-development is authorized thereafter. Full native qualification is
+development is authorized thereafter.
+
+**Draft verification (2026-12-15):** annotated tag
+`v0.2.0-alpha.8` pushed on `c6ee4f5`; release workflow run
+`49507982576` succeeded and produced a **draft prerelease**.
+Verified: installer `Vekta_0.2.0-alpha.8_x64-setup.exe` SHA-256
+`e1b8e0d9335266bd0d9e277aafb900ec6b59d7cfb1a22284b2b9c31215339356`
+matches downloaded-file hash and `SHA256SUMS.txt`; SPDX SBOM and
+SBOM/provenance attestations present; notes are the workflow's
+auto-generated PR list (maintainer to review/edit before
+publishing). The draft is **not published** by this record —
+publication is the maintainer's deliberate step per the release
+runbook, after which M02.9 formally closes. Full native qualification is
 deferred to the alpha.8 release candidate as planned.
