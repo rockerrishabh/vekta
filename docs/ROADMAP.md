@@ -41,6 +41,16 @@ revisit before stable) are in
 Historical attempt-3 attribution remains UNRESOLVED there. M03a
 development is authorized from this closure.
 
+## M03a — Shape primitives & appearance (authorized 2026-12-15, target v0.3.0-alpha.1)
+
+Ellipse/circle, polygon, and star primitives with parameterized
+geometry; stroke, opacity, and corner-radius controls; creation
+tools, inspector/layer integration, and full command/inverse/
+recovery compatibility on scene schema v4 (container format v2).
+Line/Arrow, Frame stroke/radii, pen, and text are deferred beyond
+alpha.1. Detailed plan, inventory, and acceptance criteria:
+[`docs/testing/m03a-implementation-plan.md`](testing/m03a-implementation-plan.md).
+
 ## Deferred until after M02.5
 
 - New shape primitives, pen and Bézier tools, and text rendering
