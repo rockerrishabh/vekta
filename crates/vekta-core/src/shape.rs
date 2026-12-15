@@ -52,19 +52,21 @@ pub fn default_star_inner_ratio() -> f64 {
 }
 
 /// Stroke line-cap style.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeCap {
+    #[default]
     Butt,
     Round,
     Square,
 }
 
 /// Stroke line-join style.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeJoin {
     Miter,
+    #[default]
     Round,
     Bevel,
 }
@@ -80,18 +82,6 @@ pub struct StrokeSpec {
     pub join: StrokeJoin,
     #[serde(default)]
     pub dashes: Vec<f64>,
-}
-
-impl Default for StrokeCap {
-    fn default() -> Self {
-        Self::Butt
-    }
-}
-
-impl Default for StrokeJoin {
-    fn default() -> Self {
-        Self::Round
-    }
 }
 
 fn invalid(message: String) -> CoreError {
@@ -114,7 +104,7 @@ pub fn validate_stroke_spec(spec: &StrokeSpec) -> Result<(), CoreError> {
             spec.dashes.len()
         )));
     }
-    if spec.dashes.len() % 2 != 0 {
+    if !spec.dashes.len().is_multiple_of(2) {
         return Err(invalid(
             "stroke dash pattern must have an even number of entries".to_string(),
         ));
@@ -429,11 +419,8 @@ fn rounded_polygon_path(vertices: &[Point], radius: f64) -> BezPath {
     }
     path.move_to(starts[0]);
     for i in 0..n {
-        let next_i = (i + 1) % n;
-        path.line_to(starts[i].clone());
-        path.quad_to(vertices[i], ends[i].clone());
-        // ends[i] connects straight to starts[next] along the edge:
-        let _ = next_i;
+        path.line_to(starts[i]);
+        path.quad_to(vertices[i], ends[i]);
     }
     path.close_path();
     path
