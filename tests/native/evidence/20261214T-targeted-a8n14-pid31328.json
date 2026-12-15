@@ -1,0 +1,68 @@
+{
+  "run_id": "20261214T-targeted-a8n14-pid31328",
+  "git_commit": "dc5a052+extraction",
+  "binary": "E:\\vekta\\target\\release\\vekta-desktop.exe",
+  "binary_sha256": "0aae987dd78b04c1d801bac8217b1a02e3376729009608459959aafd2978df37",
+  "results": [
+    {
+      "id": "A8T",
+      "status": "PASS",
+      "evidence": {
+        "boot": "editor;session_attempts=1;claimed_pids=[26280]",
+        "dlg_save_readback": true,
+        "exists_a": true,
+        "dlg_open": {
+          "dismissed_at": "2026-12-15T12:59:01.4415992+05:30",
+          "set": "clipboard",
+          "found_at": "2026-12-15T12:58:18.7392926+05:30",
+          "title": "Open Vekta File",
+          "readback": "C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\20261214T-targeted-a8n14-pid31328\\docs\\targeted-save.vekta",
+          "dismissed": true,
+          "dialog_pid": 26280,
+          "found": true,
+          "set_at": "2026-12-15T12:58:57.0178389+05:30",
+          "clicked": "ENTER-fallback",
+          "initial_name": "",
+          "mode": "type",
+          "title_matched": true,
+          "readback_ok": true,
+          "attempts": 4,
+          "focus_via": "mouse-click"
+        },
+        "hash_match": true
+      }
+    },
+    {
+      "id": "N14T",
+      "status": "FAIL",
+      "evidence": {
+        "boot": "dialog;session_attempts=1;claimed_pids=[27948]",
+        "dlg1_readback": true,
+        "retry_seen": true,
+        "dlg3_readback": false,
+        "denial_status_seen": false,
+        "exists_c": false,
+        "sentinel_unchanged": true,
+        "unwedged": false,
+        "dlg3": {
+          "dismissed_at": "2026-12-15T13:01:32.1799418+05:30",
+          "error": "filename_readback_mismatch",
+          "found_at": "2026-12-15T13:00:35.2445441+05:30",
+          "title": "Save Vekta File",
+          "readback": null,
+          "dismissed": false,
+          "dialog_pid": 27948,
+          "found": true,
+          "set_at": "2026-12-15T13:01:22.1670516+05:30",
+          "dismiss_method": "ESC-fallback",
+          "initial_name": "C:\\Users\\rockerrishabh\\AppData\\Local\\Temp\\opencode\\vekta-native-iso\\runs\\20261214T-targeted-a8n14-pid31328\\docs\\sentinel-retry.vekta",
+          "mode": "type",
+          "title_matched": true,
+          "readback_ok": false,
+          "attempts": 5,
+          "focus_via": "mouse-click"
+        }
+      }
+    }
+  ]
+}

@@ -1014,5 +1014,28 @@ environment. Tranche completion therefore remains for maintainer
 decision: accept the deterministic + first-dialog evidence, or extend
 the tranche for re-verification in a quiesced desktop session. The
 ten-day clock outcomes and any extension decision are recorded by
-that decision, not by this extraction. Full native qualification is
+that decision, not by this extraction.
+
+**Extension outcome (2026-12-15):** the maintainer approved one
+bounded extension re-verifying only A8/N14 (original BLOCKED/FAIL
+records preserved above). Canonical binary SHA-256
+`0aae987dd78b04c1d801bac8217b1a02e3376729009608459959aafd2978df37`
+(embedded assets verified). With the app window foregrounded and a
+settled session before dialog interaction: **A8 PASS** (save and open
+dialogs read back, reopened hash matches). **N14 still FAIL at the
+third dialog only**: first-dialog readback ✓, bounded-retry dialog
+appeared ✓, sentinel unchanged ✓, queue accepted the fresh Ctrl+S
+(dlg3 opened) ✓ — but typing into the reopened dialog failed
+readback after the harness's bounded attempts, so the final
+file-write/mtime proof could not complete in this environment
+(evidence `20261214T-targeted-a8n14-pid31328.json`). Per the
+extension terms, native attempts stop here: no further retries. N14
+remains automation-blocked (not an application defect on present
+evidence — picker invocation, in-task retry, and queue responsiveness
+are all positively demonstrated); closing the tranche requires an
+explicit maintainer qualification exception for N14, or a future
+re-verification in a demonstrably reliable dialog-automation
+environment. Deterministic S13/retry/serialization coverage
+(`save-pipeline.spec.ts`) and native N9 PASS remain the standing
+regression evidence for the underlying behaviour. Full native qualification is
 deferred to the alpha.8 release candidate as planned.
