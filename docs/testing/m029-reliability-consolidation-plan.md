@@ -1,16 +1,14 @@
 # M02.9 — Reliability and Architecture Consolidation (target: v0.2.0-alpha.8)
 
-Status: P0–P5 implemented and merged (PRs #53–#56); `v0.2.0-alpha.7`
-tagged at `ea532f4` (Merge PR #56). Post-tag RC qualification attempts
-1–3 are unresolved INFRA (sustained phase; see Appendix B). P6–P8 are
-the remaining alpha.8 work; execution authorised 2026-12-14 per the
-grill-me decision record in Appendix A. First execution batch completed
-2026-12-14: P6 remediation, P7 coverage, P8 read-only inventory, and
-ratchet enforcement (Appendices B–F). Sustained-phase attribution is
-**UNRESOLVED** (Appendix B, including the inconclusive instrumented
-probe) and the appearance contract is implemented (Appendix F);
-production extractions remain blocked until the Appendix A
-prerequisites are satisfied. Phase 4 remains blocked.
+Status: **CLOSED 2026-12-15** upon publication of
+`v0.2.0-alpha.8` (annotated tag on qualified candidate `c6ee4f5`;
+see Appendix H closure record). All P0-P8 work landed (PRs
+#52-#71); exit criteria met subject to the explicit maintainer N14
+release-gate exception recorded in Appendix H (N14 remains FAIL of
+record, coverage retained, revisit before stable). Historical RC
+attempt 3 attribution remains UNRESOLVED (Appendix B) and is
+preserved as such. **Phase 4 / M03a development is authorized**
+from 2026-12-15.
 Plan first, per maintainer direction. No new features, no schema changes,
 no dependency upgrades in this milestone. All document/command/inverse/
 journal/recovery invariants preserved.
@@ -1117,6 +1115,22 @@ the maintainer. N14 coverage is retained in the suite and this
 exception must be revisited before any stable release. M02.9
 formally closes upon maintainer publication of alpha.8; M03a
 development is authorized thereafter.
+
+**Closure record (2026-12-15):** `v0.2.0-alpha.8` was published by
+the maintainer (draft verified in the previous paragraph; release
+notes finalized by the maintainer). M02.9 is formally closed.
+Exit-criteria disposition: Findings 1-10 resolved (P0-P8, PRs
+#52-#65); browser storage/save semantics, fingerprint boundary,
+appearance contract, file-size ratchet, immutable evidence, and
+honest harness exits all landed; full RC qualification ran twice
+(22/27, then 26/27 final) with installed-app smoke PASS — the sole
+non-pass is N14 under the explicit release-gate exception above
+(dialog-automation limitation; application behaviours positively
+demonstrated). No schema, command, journal, or recovery-format
+changes were made in this milestone. M03a (Phase 4) development is
+authorized from this closure; the N14 exception and the historical
+attempt-3 UNRESOLVED verdict carry forward as recorded risks,
+with the exception to be revisited before any stable release.
 
 **Draft verification (2026-12-15):** annotated tag
 `v0.2.0-alpha.8` pushed on `c6ee4f5`; release workflow run

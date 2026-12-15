@@ -23,6 +23,24 @@ Automated native qualification evidence now exists for layer dragging (sibling/g
 
 Alpha.5 and alpha.6 are publicly released with installer/checksum/SBOM/provenance verification recorded. Two gates were waived on 2026-12-11 rather than evidenced by a human pass: physical-human mouse dragging (gate 3 — drag paths are qualified via OS-simulated native input, real-Chrome CDP input, and Chromium automation) and the external tester report (gate 12 — no external tester was available this cycle; the qualification template remains for future reports and must be revisited before any stable release). The human Narrator speech pass is likewise waived; the UIA tree itself was audited deeply. Full rationale is recorded on issue #27.
 
+## M02.9 — Reliability and Architecture Consolidation (closed 2026-12-15)
+
+**Status: complete; alpha.8 published (`v0.2.0-alpha.8`).**
+M02.9 hardened save/recovery correctness (native save-queue
+deadlock and picker error boundary, browser File System Access
+save semantics, autosave fencing and storage-health demotion,
+archive ingress bounds), recovery retirement ordering, the
+recovery flush queue (bounded retries, fencing, ack-after-durable),
+the shared appearance contract, and CI file-size ratchet, and
+extracted the save pipeline (P8 tranche 1) — with no document,
+archive, or recovery format changes. Full record, evidence, and
+the explicit maintainer N14 release-gate exception (N14 remains
+FAIL of record for a reopened-dialog automation limitation;
+revisit before stable) are in
+[`docs/testing/m029-reliability-consolidation-plan.md`](testing/m029-reliability-consolidation-plan.md).
+Historical attempt-3 attribution remains UNRESOLVED there. M03a
+development is authorized from this closure.
+
 ## Deferred until after M02.5
 
 - New shape primitives, pen and Bézier tools, and text rendering
