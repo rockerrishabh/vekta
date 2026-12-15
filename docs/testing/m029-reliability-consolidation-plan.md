@@ -1037,5 +1037,19 @@ explicit maintainer qualification exception for N14, or a future
 re-verification in a demonstrably reliable dialog-automation
 environment. Deterministic S13/retry/serialization coverage
 (`save-pipeline.spec.ts`) and native N9 PASS remain the standing
-regression evidence for the underlying behaviour. Full native qualification is
+regression evidence for the underlying behaviour.
+
+**Maintainer qualification exception (2026-12-15):** the maintainer
+grants an explicit exception for N14 at the P8 tranche boundary,
+based on: deterministic S13/retry/serialization coverage
+(`save-pipeline.spec.ts`, PR #63 queue tests), native N9 PASS, the
+full-run evidence that the bounded-retry dialog appears and the
+queue remains responsive (fresh Ctrl+S accepted), sentinel
+integrity, and repeated reopened-dialog readback failures localized
+to this environment's dialog automation. All original FAIL/BLOCKED
+records are preserved; N14 is **not** classified PASS. The P8
+extraction tranche is closed on this basis. This exception applies
+only at the tranche boundary: N14 remains in the full alpha.8
+native qualification scope and is **not** carried forward to the
+release qualification gate. Full native qualification is
 deferred to the alpha.8 release candidate as planned.

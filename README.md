@@ -17,29 +17,29 @@ Browser autosave (OPFS/IndexedDB) is experimental and is **not** the
 qualified native recovery journal; downloads are the durable save
 in the browser. See `docs/testing/phase3w-web-support.md`.
 
-## What's new in 0.2.0-alpha.7
+## What's new in 0.2.0-alpha.8
 
-The UI and canvas overhaul release (see [CHANGELOG.md](CHANGELOG.md)
-for the full list):
+The M02.9 reliability-consolidation release (see
+[CHANGELOG.md](CHANGELOG.md) for the full list):
 
-- Redesigned workspace: light/dark/system themes, floating tool
-  dock, persistent Hand tool, keyboard-navigable Pages/Layers,
-  header title editing, zoom menu and diagnostics, hide-UI mode.
-- Continuous canvas: new pages are infinite; legacy bounded pages
-  keep their exact appearance. Documents move to schema v3.
-- Frame presets: versioned catalog (phone/tablet/desktop/laptop/
-  watch/presentation/paper/social) with one-click creation,
-  canvas frame labels, and identity-preserving resize.
-- Renderer lifecycle hardening: deterministic GPU teardown,
-  event-driven device-loss detection, bounded recovery.
-- Experimental web playground (above).
+- Save/recovery correctness: native save-queue deadlock fixed,
+  browser saves only claim "saved" after confirmed persistence
+  (File System Access), autosave generation fencing and storage
+  health demotion, bounded archive ingress.
+- Recovery queue hardening: bounded retries with backoff, fencing
+  at every async boundary, acknowledgement only after durable
+  persistence, and a pending indicator that always reflects engine
+  state.
+- Recovery-safe document switching, documented fingerprint
+  guarantee boundary (detection, not atomic CAS), shared appearance
+  defaults contract, and a 1,000-line file-size ratchet in CI.
 
-> **Compatibility warning:** alpha.7 saves documents in file
-> format schema v3. Documents saved by alpha.7 **may not open in
-> alpha.6 or earlier**. Documents saved by older versions open in
-> alpha.7 and are upgraded in place (legacy page appearance is
-> preserved exactly). Keep a backup before relying on alpha.7 for
-> important files.
+> **Compatibility:** alpha.8 makes **no file-format changes** —
+> documents use the same schema v3 as alpha.7 and are interchangeable
+> between alpha.7 and alpha.8. The alpha.7 warning still applies
+> versus alpha.6 or earlier: schema v3 documents may not open there,
+> while older documents open in alpha.7/alpha.8 and are upgraded in
+> place (legacy page appearance preserved exactly).
 
 ## Sample project
 

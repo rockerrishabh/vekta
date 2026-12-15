@@ -7,6 +7,61 @@ for channel entry criteria).
 
 ## [Unreleased]
 
+## [0.2.0-alpha.8] - 2026-12-15
+
+The M02.9 reliability-consolidation release: save/recovery
+correctness hardening on top of alpha.7, with **no document,
+archive, or recovery format changes** (file format schema v3 is
+unchanged from alpha.7; alpha.8 and alpha.7 documents are
+interchangeable, subject to the alpha.7 schema-v3 compatibility
+warning below).
+
+### Fixed
+
+- Native save pipeline: recursive save-queue admission deadlock on
+  the recovered-path access-denied retry fixed (bounded in-task
+  retry through the save dialog, never re-enqueued); save-picker
+  errors now surface through the status-error boundary instead of
+  unhandled rejections.
+- Browser saving: File System Access save semantics (retained
+  handle, Save As rebind only after successful close, external-change
+  fingerprint detection, permission handling); documents are no
+  longer marked saved on a merely initiated download; the
+  unsupported-browser path is an explicitly labeled Download Copy.
+  Browser autosave is generation-fenced and serialized, storage
+  health is probed with OPFS → IndexedDB → memory-only demotion and
+  honest status reporting, and cancelling the file picker no longer
+  hangs the lifecycle queue.
+- Browser archive import is size-bounded before reading into memory.
+- Recovery document switches retire the previous document's recovery
+  only after the new document has loaded and activated, so a failed
+  load can no longer destroy previous recovery evidence;
+  fingerprint fencing guarantees are documented at their true
+  strength (detection, not atomic compare-and-swap).
+- Recovery flush queue: bounded exponential-backoff retries for
+  transient IPC/compaction failures (no dependence on further edits
+  to resume), lost-wakeup fixes, generation/document fencing at
+  every await, acknowledged-only-after-durable semantics, and a
+  pending indicator synchronized with engine state on every exit.
+  Native append reconciles records already covered by a checkpoint
+  snapshot, making lost-response retries safe.
+- Inspector fill/opacity reselect residuals locked by regression
+  tests (picker-input reselect, programmatic cross-field focus).
+
+### Added
+
+- Shared appearance contract: default fill, stroke (none), opacity,
+  and corner radius have a single authoritative definition in the
+  Rust core, mirrored by the frontend with consistency tests.
+- Native qualification harness hardening: honest exit codes, dialog
+  ownership tied to the app under test, immutable uniquely
+  identified per-run evidence.
+- 1,000-line production file-size ratchet enforced in CI with
+  recorded baselines.
+- Save pipeline extracted into a coherent module
+  (`src/lib/save-pipeline.ts`) behind explicit dependencies;
+  behaviour preserved (P8 tranche 1).
+
 ## [0.2.0-alpha.7] - 2026-12-12
 
 The UI and canvas overhaul release: redesigned workspace,
