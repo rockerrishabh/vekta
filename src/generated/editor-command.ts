@@ -18,6 +18,53 @@ export type EditorCommand =
       [k: string]: unknown;
     }
   | {
+      fill?: RgbaColor | null;
+      height: number;
+      id: NodeId;
+      name?: string | null;
+      opacity: number;
+      parent_id: NodeId;
+      stroke?: StrokeSpec | null;
+      type: "create_ellipse";
+      width: number;
+      x: number;
+      y: number;
+      [k: string]: unknown;
+    }
+  | {
+      corner_radius: number;
+      fill?: RgbaColor | null;
+      height: number;
+      id: NodeId;
+      name?: string | null;
+      opacity: number;
+      parent_id: NodeId;
+      sides: number;
+      stroke?: StrokeSpec | null;
+      type: "create_polygon";
+      width: number;
+      x: number;
+      y: number;
+      [k: string]: unknown;
+    }
+  | {
+      corner_radius: number;
+      fill?: RgbaColor | null;
+      height: number;
+      id: NodeId;
+      inner_ratio: number;
+      name?: string | null;
+      opacity: number;
+      parent_id: NodeId;
+      points: number;
+      stroke?: StrokeSpec | null;
+      type: "create_star";
+      width: number;
+      x: number;
+      y: number;
+      [k: string]: unknown;
+    }
+  | {
       clip_content?: boolean;
       fill?: RgbaColor | null;
       height: number;
@@ -86,6 +133,46 @@ export type EditorCommand =
   | {
       node_ids: NodeId[];
       type: "clear_fill";
+      [k: string]: unknown;
+    }
+  | {
+      node_ids: NodeId[];
+      stroke?: StrokeSpec | null;
+      type: "set_stroke";
+      [k: string]: unknown;
+    }
+  | {
+      node_ids: NodeId[];
+      opacity: number;
+      type: "set_opacity";
+      [k: string]: unknown;
+    }
+  | {
+      /**
+       * @minItems 4
+       * @maxItems 4
+       */
+      corner_radii: [number, number, number, number];
+      node_ids: NodeId[];
+      type: "set_corner_radii";
+      [k: string]: unknown;
+    }
+  | {
+      node_ids: NodeId[];
+      sides: number;
+      type: "set_polygon_sides";
+      [k: string]: unknown;
+    }
+  | {
+      node_ids: NodeId[];
+      points: number;
+      type: "set_star_points";
+      [k: string]: unknown;
+    }
+  | {
+      inner_ratio: number;
+      node_ids: NodeId[];
+      type: "set_star_inner_ratio";
       [k: string]: unknown;
     }
   | {
@@ -226,6 +313,23 @@ export interface RgbaColor {
   b: number;
   g: number;
   r: number;
+  [k: string]: unknown;
+}
+/**
+ * Stroke paint for a shape node. `None` on the node means no stroke.
+ */
+export interface StrokeSpec {
+  /**
+   * Stroke line-cap style.
+   */
+  cap?: "butt" | "round" | "square";
+  color: RgbaColor;
+  dashes?: number[];
+  /**
+   * Stroke line-join style.
+   */
+  join?: "miter" | "round" | "bevel";
+  width: number;
   [k: string]: unknown;
 }
 /**

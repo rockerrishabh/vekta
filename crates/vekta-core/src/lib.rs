@@ -7,6 +7,7 @@ pub mod model;
 pub mod ops;
 pub mod session;
 pub mod shape;
+pub(crate) mod shape_ops;
 
 pub use clipboard::{
     CLIPBOARD_FORMAT, ClipboardItem, DUPLICATE_OFFSET_PAGE_UNITS, VektaClipboardPayload,

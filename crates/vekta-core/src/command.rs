@@ -7,9 +7,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::math::{local_affine, normalize_angle_deg, recover_local_pose, transformed_aabb};
 use crate::model::{
-    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_GUIDES, MAX_DOCUMENT_NODES,
-    MAX_GEOMETRY_MAGNITUDE, MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, PageSurface, RectNode,
-    RgbaColor, TransactionId,
+    Document, FrameNode, GroupNode, Guide, GuideAxis, MAX_DOCUMENT_GUIDES, MAX_GEOMETRY_MAGNITUDE,
+    MAX_HIERARCHY_DEPTH, Node, NodeId, PageNode, PageSurface, RectNode, RgbaColor, TransactionId,
+};
+use crate::shape::StrokeSpec;
+use crate::shape_ops::{
+    append_child_to_container, depth_limit_error, ensure_child_depth, ensure_container_unlocked,
+    ensure_node_capacity, hierarchy_depth_of, set_node_local_pose, subtree_height,
+    translate_node_local_origin, validate_rect_geometry,
 };
 
 /// Current version of the `EditorCommand` mutation schema.
@@ -55,6 +60,50 @@ pub enum EditorCommand {
         width: f64,
         height: f64,
         fill: RgbaColor,
+    },
+    /// Creates a new ellipse (circle when `width == height`) inside a container.
+    CreateEllipse {
+        id: NodeId,
+        parent_id: NodeId,
+        name: Option<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        fill: Option<RgbaColor>,
+        stroke: Option<StrokeSpec>,
+        opacity: f64,
+    },
+    /// Creates a new regular polygon inside a container.
+    CreatePolygon {
+        id: NodeId,
+        parent_id: NodeId,
+        name: Option<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        sides: u32,
+        corner_radius: f64,
+        fill: Option<RgbaColor>,
+        stroke: Option<StrokeSpec>,
+        opacity: f64,
+    },
+    /// Creates a new star inside a container.
+    CreateStar {
+        id: NodeId,
+        parent_id: NodeId,
+        name: Option<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        points: u32,
+        inner_ratio: f64,
+        corner_radius: f64,
+        fill: Option<RgbaColor>,
+        stroke: Option<StrokeSpec>,
+        opacity: f64,
     },
     /// Creates a new frame container inside the specified container (`Page`, `Frame`, or `Group`).
     CreateFrame {
@@ -116,8 +165,30 @@ pub enum EditorCommand {
         node_ids: Vec<NodeId>,
         fill: RgbaColor,
     },
-    /// Clears the optional background fill of one or more `Frame` nodes to transparent (`None`).
+    /// Clears the fill (`None`) of shape/frame nodes that have one.
     ClearFill { node_ids: Vec<NodeId> },
+    /// Sets (`Some`) or removes (`None`) the stroke of shape nodes.
+    SetStroke {
+        node_ids: Vec<NodeId>,
+        stroke: Option<StrokeSpec>,
+    },
+    /// Sets normalized per-node opacity (`[0, 1]`) on shape nodes.
+    SetOpacity { node_ids: Vec<NodeId>, opacity: f64 },
+    /// Sets corner radii (TL, TR, BR, BL) on rects; polygon/star use
+    /// the first component as their scalar corner radius.
+    SetCornerRadii {
+        node_ids: Vec<NodeId>,
+        corner_radii: [f64; 4],
+    },
+    /// Sets polygon side count (`3..=64`) on polygon nodes.
+    SetPolygonSides { node_ids: Vec<NodeId>, sides: u32 },
+    /// Sets star point count (`2..=64`) on star nodes.
+    SetStarPoints { node_ids: Vec<NodeId>, points: u32 },
+    /// Sets star inner radius ratio (`(0, 1)`) on star nodes.
+    SetStarInnerRatio {
+        node_ids: Vec<NodeId>,
+        inner_ratio: f64,
+    },
     /// Sets page artboard dimensions (`width`, `height`) cleanly in one undo step.
     ResizePage {
         page_id: NodeId,
@@ -239,103 +310,6 @@ pub(crate) enum InverseAction {
     },
 }
 
-fn depth_limit_error(node_id: NodeId) -> CoreError {
-    CoreError::InvalidGeometry {
-        node_id,
-        reason: format!("scene hierarchy exceeds the maximum depth of {MAX_HIERARCHY_DEPTH}"),
-    }
-}
-
-/// Rejects when adding `additional` nodes would exceed the documented
-/// total-node bound (pages included), evaluated against the candidate.
-fn ensure_node_capacity(doc: &Document, additional: usize) -> Result<(), CoreError> {
-    let total = doc.nodes.len().checked_add(additional).ok_or_else(|| {
-        CoreError::InvalidDocument(format!(
-            "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
-        ))
-    })?;
-    if total > MAX_DOCUMENT_NODES {
-        return Err(CoreError::InvalidDocument(format!(
-            "document exceeds the maximum of {MAX_DOCUMENT_NODES} nodes"
-        )));
-    }
-    Ok(())
-}
-
-/// Ancestor count of `node_id` under the page-root convention (page = 0).
-/// Bounded: bails as soon as the limit is exceeded and is cycle-safe, so
-/// it is safe to run against temporarily invalid candidate states.
-fn hierarchy_depth_of(doc: &Document, node_id: NodeId) -> Result<usize, CoreError> {
-    let mut visited = HashSet::new();
-    let mut depth = 0usize;
-    let mut cur = node_id;
-    loop {
-        if !visited.insert(cur) {
-            return Err(CoreError::InvalidGeometry {
-                node_id: cur,
-                reason: "scene hierarchy contains a cycle".to_string(),
-            });
-        }
-        match doc.parent_of(cur) {
-            Some(parent) => {
-                depth = depth
-                    .checked_add(1)
-                    .ok_or_else(|| depth_limit_error(node_id))?;
-                if depth > MAX_HIERARCHY_DEPTH {
-                    return Err(depth_limit_error(node_id));
-                }
-                cur = parent;
-            }
-            None => break,
-        }
-    }
-    Ok(depth)
-}
-
-/// Height (longest edge count) of the subtree rooted at `root` in the
-/// candidate. Iterative and cycle/ownership-checked; bails once the
-/// depth limit is provably exceeded so work stays bounded.
-fn subtree_height(doc: &Document, root: NodeId) -> Result<usize, CoreError> {
-    let mut visited = HashSet::new();
-    let mut stack = vec![(root, 0usize)];
-    let mut height = 0usize;
-    while let Some((cur, rel)) = stack.pop() {
-        if !visited.insert(cur) {
-            return Err(CoreError::InvalidGeometry {
-                node_id: cur,
-                reason: "subtree contains a cycle or repeated ownership".to_string(),
-            });
-        }
-        if rel > height {
-            height = rel;
-        }
-        if rel >= MAX_HIERARCHY_DEPTH {
-            return Err(depth_limit_error(root));
-        }
-        let node = doc.nodes.get(&cur).ok_or(CoreError::NodeNotFound(cur))?;
-        if let Some(children) = node.children() {
-            for &cid in children {
-                let next_rel = rel.checked_add(1).ok_or_else(|| depth_limit_error(root))?;
-                stack.push((cid, next_rel));
-            }
-        }
-    }
-    Ok(height)
-}
-
-/// Ensures a new child under `parent_id` would land within the depth limit.
-fn ensure_child_depth(
-    doc: &Document,
-    parent_id: NodeId,
-    child_id: NodeId,
-) -> Result<(), CoreError> {
-    let parent_depth = hierarchy_depth_of(doc, parent_id)?;
-    match parent_depth.checked_add(1) {
-        Some(depth) if depth <= MAX_HIERARCHY_DEPTH => Ok(()),
-        _ => Err(depth_limit_error(child_id)),
-    }
-}
-
 /// Validates and applies `tx` atomically to a cloned copy of `doc`, returning
 /// `(next_doc, inverse_actions, summary)` without mutating `doc` on error.
 pub(crate) fn apply_transaction_atomic(
@@ -442,6 +416,103 @@ pub(crate) fn apply_transaction_atomic(
                 if !deferred_refits.contains(parent_id) {
                     deferred_refits.push(*parent_id);
                 }
+                created_nodes.push(*id);
+            }
+            EditorCommand::CreateEllipse {
+                id,
+                parent_id,
+                name,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                stroke,
+                opacity,
+            } => {
+                crate::shape_ops::create_ellipse(
+                    &mut next,
+                    *id,
+                    *parent_id,
+                    name,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    fill,
+                    stroke,
+                    *opacity,
+                    &mut inverse,
+                    &mut deferred_refits,
+                )?;
+                created_nodes.push(*id);
+            }
+            EditorCommand::CreatePolygon {
+                id,
+                parent_id,
+                name,
+                x,
+                y,
+                width,
+                height,
+                sides,
+                corner_radius,
+                fill,
+                stroke,
+                opacity,
+            } => {
+                crate::shape_ops::create_polygon(
+                    &mut next,
+                    *id,
+                    *parent_id,
+                    name,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    *sides,
+                    *corner_radius,
+                    fill,
+                    stroke,
+                    *opacity,
+                    &mut inverse,
+                    &mut deferred_refits,
+                )?;
+                created_nodes.push(*id);
+            }
+            EditorCommand::CreateStar {
+                id,
+                parent_id,
+                name,
+                x,
+                y,
+                width,
+                height,
+                points,
+                inner_ratio,
+                corner_radius,
+                fill,
+                stroke,
+                opacity,
+            } => {
+                crate::shape_ops::create_star(
+                    &mut next,
+                    *id,
+                    *parent_id,
+                    name,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    *points,
+                    *inner_ratio,
+                    *corner_radius,
+                    fill,
+                    stroke,
+                    *opacity,
+                    &mut inverse,
+                    &mut deferred_refits,
+                )?;
                 created_nodes.push(*id);
             }
             EditorCommand::CreateFrame {
@@ -991,32 +1062,83 @@ pub(crate) fn apply_transaction_atomic(
                 }
             }
             EditorCommand::ClearFill { node_ids } => {
-                let mut first_locked: Option<NodeId> = None;
-                for &node_id in node_ids {
-                    let prev = next
-                        .nodes
-                        .get(&node_id)
-                        .cloned()
-                        .ok_or(CoreError::NodeNotFound(node_id))?;
-                    if next.is_effectively_locked(node_id) {
-                        first_locked.get_or_insert(node_id);
-                        continue;
-                    }
-                    if let Some(Node::Frame(frame)) = next.nodes.get_mut(&node_id)
-                        && frame.fill.is_some()
-                    {
-                        frame.fill = None;
-                        inverse.push(InverseAction::ReplaceNode { node: prev });
-                        if !modified_nodes.contains(&node_id) {
-                            modified_nodes.push(node_id);
-                        }
-                    }
-                }
-                if modified_nodes.is_empty()
-                    && let Some(locked_id) = first_locked
-                {
-                    return Err(CoreError::NodeLocked(locked_id));
-                }
+                crate::shape_ops::mutate_appearance(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    |node| {
+                        let had_fill = match node {
+                            Node::Rect(r) => r.fill.take().is_some(),
+                            Node::Ellipse(e) => e.fill.take().is_some(),
+                            Node::Polygon(p) => p.fill.take().is_some(),
+                            Node::Star(s) => s.fill.take().is_some(),
+                            Node::Frame(f) => f.fill.take().is_some(),
+                            Node::Page(_) | Node::Group(_) => false,
+                        };
+                        Ok(had_fill)
+                    },
+                )?;
+            }
+            EditorCommand::SetStroke { node_ids, stroke } => {
+                crate::shape_ops::set_stroke(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    stroke,
+                )?;
+            }
+            EditorCommand::SetOpacity { node_ids, opacity } => {
+                crate::shape_ops::set_opacity(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    *opacity,
+                )?;
+            }
+            EditorCommand::SetCornerRadii {
+                node_ids,
+                corner_radii,
+            } => {
+                crate::shape_ops::set_corner_radii(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    *corner_radii,
+                )?;
+            }
+            EditorCommand::SetPolygonSides { node_ids, sides } => {
+                crate::shape_ops::set_polygon_sides(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    *sides,
+                )?;
+            }
+            EditorCommand::SetStarPoints { node_ids, points } => {
+                crate::shape_ops::set_star_points(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    *points,
+                )?;
+            }
+            EditorCommand::SetStarInnerRatio {
+                node_ids,
+                inner_ratio,
+            } => {
+                crate::shape_ops::set_star_inner_ratio(
+                    &mut next,
+                    node_ids,
+                    &mut inverse,
+                    &mut modified_nodes,
+                    *inner_ratio,
+                )?;
             }
             EditorCommand::ResizePage {
                 page_id,
@@ -1702,44 +1824,6 @@ pub(crate) fn apply_inverse_actions(
     Ok(next)
 }
 
-fn ensure_container_unlocked(doc: &Document, container_id: NodeId) -> Result<(), CoreError> {
-    match doc.nodes.get(&container_id) {
-        Some(Node::Page(_) | Node::Frame(_) | Node::Group(_)) => {
-            if doc.is_effectively_locked(container_id) {
-                Err(CoreError::NodeLocked(container_id))
-            } else {
-                Ok(())
-            }
-        }
-        Some(Node::Rect(_))
-        | Some(Node::Ellipse(_))
-        | Some(Node::Polygon(_))
-        | Some(Node::Star(_)) => Err(CoreError::NotAPage(container_id)),
-        None => Err(CoreError::NodeNotFound(container_id)),
-    }
-}
-
-fn append_child_to_container(
-    doc: &mut Document,
-    container_id: NodeId,
-    child_id: NodeId,
-) -> Result<(), CoreError> {
-    match doc
-        .nodes
-        .get_mut(&container_id)
-        .and_then(Node::children_mut)
-    {
-        Some(children) => {
-            children.push(child_id);
-            Ok(())
-        }
-        None => match doc.nodes.get(&container_id) {
-            Some(_) => Err(CoreError::NotAPage(container_id)),
-            None => Err(CoreError::NodeNotFound(container_id)),
-        },
-    }
-}
-
 fn delete_subtree_entries(
     doc: &mut Document,
     node_id: NodeId,
@@ -1776,91 +1860,6 @@ fn delete_subtree_entries(
 
 fn dedup_selected_roots(doc: &Document, node_ids: &[NodeId]) -> Vec<NodeId> {
     doc.dedup_selected_roots(node_ids)
-}
-
-fn translate_node_local_origin(node: &mut Node, dx: f64, dy: f64) {
-    match node {
-        Node::Rect(r) => {
-            r.x += dx;
-            r.y += dy;
-        }
-        Node::Frame(f) => {
-            f.x += dx;
-            f.y += dy;
-        }
-        Node::Group(g) => {
-            g.x += dx;
-            g.y += dy;
-        }
-        Node::Ellipse(e) => {
-            e.x += dx;
-            e.y += dy;
-        }
-        Node::Polygon(p) => {
-            p.x += dx;
-            p.y += dy;
-        }
-        Node::Star(s) => {
-            s.x += dx;
-            s.y += dy;
-        }
-        Node::Page(_) => {}
-    }
-}
-
-fn set_node_local_pose(
-    node: &mut Node,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    rotation_deg: f64,
-) {
-    match node {
-        Node::Rect(r) => {
-            r.x = x;
-            r.y = y;
-            r.width = width;
-            r.height = height;
-            r.rotation_deg = rotation_deg;
-        }
-        Node::Frame(f) => {
-            f.x = x;
-            f.y = y;
-            f.width = width;
-            f.height = height;
-            f.rotation_deg = rotation_deg;
-        }
-        Node::Group(g) => {
-            g.x = x;
-            g.y = y;
-            g.width = width;
-            g.height = height;
-            g.rotation_deg = rotation_deg;
-        }
-        Node::Ellipse(e) => {
-            e.x = x;
-            e.y = y;
-            e.width = width;
-            e.height = height;
-            e.rotation_deg = rotation_deg;
-        }
-        Node::Polygon(p) => {
-            p.x = x;
-            p.y = y;
-            p.width = width;
-            p.height = height;
-            p.rotation_deg = rotation_deg;
-        }
-        Node::Star(s) => {
-            s.x = x;
-            s.y = y;
-            s.width = width;
-            s.height = height;
-            s.rotation_deg = rotation_deg;
-        }
-        Node::Page(_) => {}
-    }
 }
 
 /// Refits ancestor `GroupNode`s from the inside out so each group tightly encloses its children
@@ -1939,49 +1938,4 @@ fn refit_ancestor_groups(
         }
         current_id = doc.parent_of(gid);
     }
-}
-
-fn validate_rect_geometry(
-    node_id: NodeId,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    rotation_deg: f64,
-) -> Result<(), CoreError> {
-    if !x.is_finite()
-        || !y.is_finite()
-        || !width.is_finite()
-        || !height.is_finite()
-        || !rotation_deg.is_finite()
-    {
-        return Err(CoreError::InvalidGeometry {
-            node_id,
-            reason: "coordinates, dimensions, and rotation must be finite".to_string(),
-        });
-    }
-    if width < MIN_RECT_SIZE || height < MIN_RECT_SIZE {
-        return Err(CoreError::InvalidGeometry {
-            node_id,
-            reason: format!(
-                "width ({width}) and height ({height}) must be at least {MIN_RECT_SIZE}"
-            ),
-        });
-    }
-    // Supported-range policy for newly authored geometry (see
-    // MAX_GEOMETRY_MAGNITUDE). Persisted-document validation remains
-    // finite-only; this check lives only on the command-input path
-    // (create/set/move-result/resize/page/insert-payload).
-    for value in [x, y, width, height] {
-        if value.abs() > MAX_GEOMETRY_MAGNITUDE {
-            return Err(CoreError::InvalidGeometry {
-                node_id,
-                reason: format!(
-                    "geometry value {value:e} exceeds the supported maximum magnitude of \
-                     {MAX_GEOMETRY_MAGNITUDE:e}"
-                ),
-            });
-        }
-    }
-    Ok(())
 }

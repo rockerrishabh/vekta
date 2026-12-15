@@ -5634,3 +5634,677 @@ fn m03a_v4_archive_round_trips_new_node_kinds() {
         other => panic!("expected ellipse, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------- M03a PR2: shape commands
+
+fn m03a_apply(
+    session: &mut EditorSession,
+    label: &str,
+    commands: Vec<EditorCommand>,
+) -> Result<vekta_core::CommittedMutation, CoreError> {
+    session.apply_transaction(Transaction::new(session.revision(), label, commands))
+}
+
+fn m03a_stroke(width: f64) -> vekta_core::StrokeSpec {
+    vekta_core::StrokeSpec {
+        color: RgbaColor::BLACK,
+        width,
+        cap: Default::default(),
+        join: Default::default(),
+        dashes: vec![6.0, 3.0],
+    }
+}
+
+fn m03a_create_ellipse(id: NodeId, page_id: NodeId) -> EditorCommand {
+    EditorCommand::CreateEllipse {
+        id,
+        parent_id: page_id,
+        name: None,
+        x: 10.0,
+        y: 20.0,
+        width: 120.0,
+        height: 90.0,
+        fill: Some(RgbaColor::rgba(10, 20, 30, 200)),
+        stroke: Some(m03a_stroke(3.0)),
+        opacity: 0.75,
+    }
+}
+
+#[test]
+fn m03a_create_kinds_undo_redo_snapshot_and_journal_replay() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let base_snapshot = session.to_recovery_snapshot(None, None);
+    let ellipse_id = NodeId::new();
+    let polygon_id = NodeId::new();
+    let star_id = NodeId::new();
+
+    let m1 = m03a_apply(
+        &mut session,
+        "ellipse",
+        vec![m03a_create_ellipse(ellipse_id, page_id)],
+    )
+    .expect("create ellipse");
+    let m2 = m03a_apply(
+        &mut session,
+        "polygon",
+        vec![EditorCommand::CreatePolygon {
+            id: polygon_id,
+            parent_id: page_id,
+            name: None,
+            x: 200.0,
+            y: 20.0,
+            width: 100.0,
+            height: 100.0,
+            sides: 6,
+            corner_radius: 5.0,
+            fill: Some(RgbaColor::BLACK),
+            stroke: None,
+            opacity: 1.0,
+        }],
+    )
+    .expect("create polygon");
+    let m3 = m03a_apply(
+        &mut session,
+        "star",
+        vec![EditorCommand::CreateStar {
+            id: star_id,
+            parent_id: page_id,
+            name: None,
+            x: 320.0,
+            y: 20.0,
+            width: 100.0,
+            height: 100.0,
+            points: 5,
+            inner_ratio: 0.5,
+            corner_radius: 3.0,
+            fill: None,
+            stroke: Some(m03a_stroke(2.0)),
+            opacity: 0.5,
+        }],
+    )
+    .expect("create star");
+
+    let live_nodes = session.document().nodes.clone();
+    match session.document().nodes.get(&ellipse_id) {
+        Some(Node::Ellipse(e)) => {
+            assert_eq!(e.name, "Ellipse 1");
+            assert_eq!(e.opacity, 0.75);
+            assert_eq!(e.stroke.as_ref().unwrap().dashes, vec![6.0, 3.0]);
+        }
+        other => panic!("expected ellipse, got {other:?}"),
+    }
+
+    // Snapshot reconstruction from final state.
+    let snap = session.to_recovery_snapshot(None, None);
+    let restored = EditorSession::from_recovery(snap, &[]).expect("snapshot restore");
+    assert_eq!(restored.document().nodes, live_nodes);
+
+    // Journal replay from the pre-creation snapshot reproduces live state.
+    let records = vec![
+        m1.recovery_record.clone(),
+        m2.recovery_record.clone(),
+        m3.recovery_record.clone(),
+    ];
+    let replayed =
+        EditorSession::from_recovery(base_snapshot.clone(), &records).expect("journal replay");
+    assert_eq!(replayed.document().nodes, live_nodes);
+    assert_eq!(replayed.revision(), session.revision());
+
+    // Exact undo/redo walk.
+    session.undo().expect("undo star");
+    session.undo().expect("undo polygon");
+    session.undo().expect("undo ellipse");
+    assert!(!session.document().nodes.contains_key(&ellipse_id));
+    assert!(!session.document().nodes.contains_key(&polygon_id));
+    assert!(!session.document().nodes.contains_key(&star_id));
+    session.redo().expect("redo ellipse");
+    session.redo().expect("redo polygon");
+    session.redo().expect("redo star");
+    assert_eq!(session.document().nodes, live_nodes);
+}
+
+#[test]
+fn m03a_create_invalid_params_reject_without_mutation() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let rev_before = session.revision();
+    let depth_before = session.undo_depth();
+
+    let bad_polygon = EditorCommand::CreatePolygon {
+        id: NodeId::new(),
+        parent_id: page_id,
+        name: None,
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        sides: 2,
+        corner_radius: 0.0,
+        fill: None,
+        stroke: None,
+        opacity: 1.0,
+    };
+    assert!(m03a_apply(&mut session, "bad polygon", vec![bad_polygon]).is_err());
+
+    let bad_star = EditorCommand::CreateStar {
+        id: NodeId::new(),
+        parent_id: page_id,
+        name: None,
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        points: 5,
+        inner_ratio: 1.0,
+        corner_radius: 0.0,
+        fill: None,
+        stroke: None,
+        opacity: 1.0,
+    };
+    assert!(m03a_apply(&mut session, "bad star", vec![bad_star]).is_err());
+
+    let mut bad_ellipse = m03a_create_ellipse(NodeId::new(), page_id);
+    if let EditorCommand::CreateEllipse { opacity, .. } = &mut bad_ellipse {
+        *opacity = 1.5;
+    }
+    assert!(m03a_apply(&mut session, "bad ellipse", vec![bad_ellipse]).is_err());
+
+    assert_eq!(session.revision(), rev_before);
+    assert_eq!(session.undo_depth(), depth_before);
+}
+
+#[test]
+fn m03a_set_stroke_set_remove_and_undo_restores_exactly() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let ellipse_id = NodeId::new();
+    m03a_apply(
+        &mut session,
+        "ellipse",
+        vec![EditorCommand::CreateEllipse {
+            id: ellipse_id,
+            parent_id: page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            fill: Some(RgbaColor::BLACK),
+            stroke: None,
+            opacity: 1.0,
+        }],
+    )
+    .expect("create ellipse");
+
+    let spec = m03a_stroke(4.0);
+    m03a_apply(
+        &mut session,
+        "set stroke",
+        vec![EditorCommand::SetStroke {
+            node_ids: vec![ellipse_id],
+            stroke: Some(spec.clone()),
+        }],
+    )
+    .expect("set stroke");
+    match session.document().nodes.get(&ellipse_id) {
+        Some(Node::Ellipse(e)) => assert_eq!(e.stroke, Some(spec.clone())),
+        other => panic!("expected ellipse, got {other:?}"),
+    }
+
+    // Removal, then exact restorations on undo x2 / redo x1.
+    m03a_apply(
+        &mut session,
+        "remove stroke",
+        vec![EditorCommand::SetStroke {
+            node_ids: vec![ellipse_id],
+            stroke: None,
+        }],
+    )
+    .expect("remove stroke");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.stroke.is_none()
+    ));
+    session.undo().expect("undo removal");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.stroke.as_ref() == Some(&spec)
+    ));
+    session.undo().expect("undo set");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.stroke.is_none()
+    ));
+    session.redo().expect("redo set");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.stroke.as_ref() == Some(&spec)
+    ));
+
+    // Invalid stroke rejects without advancing revision/history.
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    let bad = m03a_apply(
+        &mut session,
+        "bad stroke",
+        vec![EditorCommand::SetStroke {
+            node_ids: vec![ellipse_id],
+            stroke: Some(m03a_stroke(0.0)),
+        }],
+    );
+    assert!(bad.is_err());
+    assert_eq!(session.revision(), rev);
+    assert_eq!(session.undo_depth(), depth);
+}
+
+#[test]
+fn m03a_set_opacity_bounds_noop_and_incompatible_kind() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let ellipse_id = NodeId::new();
+    m03a_apply(
+        &mut session,
+        "ellipse",
+        vec![m03a_create_ellipse(ellipse_id, page_id)],
+    )
+    .expect("create ellipse");
+    assert_eq!(
+        session.document().nodes.get(&ellipse_id).unwrap().size(),
+        (120.0, 90.0)
+    );
+
+    m03a_apply(
+        &mut session,
+        "opacity",
+        vec![EditorCommand::SetOpacity {
+            node_ids: vec![ellipse_id],
+            opacity: 0.25,
+        }],
+    )
+    .expect("set opacity");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.opacity == 0.25
+    ));
+
+    // Same-value set is a no-op: revision and history do not advance.
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    m03a_apply(
+        &mut session,
+        "opacity noop",
+        vec![EditorCommand::SetOpacity {
+            node_ids: vec![ellipse_id],
+            opacity: 0.25,
+        }],
+    )
+    .expect("noop opacity");
+    assert_eq!(session.revision(), rev);
+    assert_eq!(session.undo_depth(), depth);
+
+    for bad in [-0.1, 1.5, f64::NAN] {
+        let err = m03a_apply(
+            &mut session,
+            "bad opacity",
+            vec![EditorCommand::SetOpacity {
+                node_ids: vec![ellipse_id],
+                opacity: bad,
+            }],
+        );
+        assert!(err.is_err(), "opacity {bad} must reject");
+        assert_eq!(session.revision(), rev);
+    }
+
+    // Page is not an opacity target.
+    assert!(
+        m03a_apply(
+            &mut session,
+            "opacity page",
+            vec![EditorCommand::SetOpacity {
+                node_ids: vec![page_id],
+                opacity: 0.5,
+            }],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn m03a_corner_radii_clamp_and_shape_params() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let rect_id = NodeId::new();
+    let polygon_id = NodeId::new();
+    let star_id = NodeId::new();
+    m03a_apply(
+        &mut session,
+        "rect",
+        vec![EditorCommand::CreateRectangle {
+            id: rect_id,
+            page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+            fill: RgbaColor::BLACK,
+        }],
+    )
+    .expect("create rect");
+    m03a_apply(
+        &mut session,
+        "polygon",
+        vec![EditorCommand::CreatePolygon {
+            id: polygon_id,
+            parent_id: page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            sides: 6,
+            corner_radius: 0.0,
+            fill: None,
+            stroke: None,
+            opacity: 1.0,
+        }],
+    )
+    .expect("create polygon");
+    m03a_apply(
+        &mut session,
+        "star",
+        vec![EditorCommand::CreateStar {
+            id: star_id,
+            parent_id: page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            points: 5,
+            inner_ratio: 0.5,
+            corner_radius: 0.0,
+            fill: None,
+            stroke: None,
+            opacity: 1.0,
+        }],
+    )
+    .expect("create star");
+
+    // Rect radii clamp to min(w,h)/2 = 40; polygon/star take component [0].
+    m03a_apply(
+        &mut session,
+        "radii",
+        vec![EditorCommand::SetCornerRadii {
+            node_ids: vec![rect_id, polygon_id],
+            corner_radii: [100.0, 10.0, 100.0, 5.0],
+        }],
+    )
+    .expect("set radii");
+    match session.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.corner_radii, [40.0, 10.0, 40.0, 5.0]),
+        other => panic!("expected rect, got {other:?}"),
+    }
+    match session.document().nodes.get(&polygon_id) {
+        Some(Node::Polygon(p)) => assert_eq!(p.corner_radius, 50.0),
+        other => panic!("expected polygon, got {other:?}"),
+    }
+    session.undo().expect("undo radii");
+    match session.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.corner_radii, [0.0; 4]),
+        other => panic!("expected rect, got {other:?}"),
+    }
+
+    // Negative radius rejects atomically.
+    let rev = session.revision();
+    assert!(
+        m03a_apply(
+            &mut session,
+            "bad radii",
+            vec![EditorCommand::SetCornerRadii {
+                node_ids: vec![rect_id],
+                corner_radii: [-1.0, 0.0, 0.0, 0.0],
+            }],
+        )
+        .is_err()
+    );
+    assert_eq!(session.revision(), rev);
+
+    // Shape-parameter commands + kind incompatibility.
+    m03a_apply(
+        &mut session,
+        "sides",
+        vec![EditorCommand::SetPolygonSides {
+            node_ids: vec![polygon_id],
+            sides: 8,
+        }],
+    )
+    .expect("set sides");
+    assert!(matches!(
+        session.document().nodes.get(&polygon_id),
+        Some(Node::Polygon(p)) if p.sides == 8
+    ));
+    assert!(
+        m03a_apply(
+            &mut session,
+            "sides on rect",
+            vec![EditorCommand::SetPolygonSides {
+                node_ids: vec![rect_id],
+                sides: 8,
+            }],
+        )
+        .is_err()
+    );
+    assert!(
+        m03a_apply(
+            &mut session,
+            "sides 65",
+            vec![EditorCommand::SetPolygonSides {
+                node_ids: vec![polygon_id],
+                sides: 65,
+            }],
+        )
+        .is_err()
+    );
+
+    m03a_apply(
+        &mut session,
+        "star params",
+        vec![
+            EditorCommand::SetStarPoints {
+                node_ids: vec![star_id],
+                points: 7,
+            },
+            EditorCommand::SetStarInnerRatio {
+                node_ids: vec![star_id],
+                inner_ratio: 0.25,
+            },
+        ],
+    )
+    .expect("set star params");
+    assert!(matches!(
+        session.document().nodes.get(&star_id),
+        Some(Node::Star(s)) if s.points == 7 && s.inner_ratio == 0.25
+    ));
+    session.undo().expect("undo star params");
+    assert!(matches!(
+        session.document().nodes.get(&star_id),
+        Some(Node::Star(s)) if s.points == 5 && s.inner_ratio == 0.5
+    ));
+    assert!(
+        m03a_apply(
+            &mut session,
+            "inner 1.0",
+            vec![EditorCommand::SetStarInnerRatio {
+                node_ids: vec![star_id],
+                inner_ratio: 1.0,
+            }],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn m03a_clear_fill_generalized_and_multi_selection_atomicity() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let ellipse_id = NodeId::new();
+    let rect_id = NodeId::new();
+    m03a_apply(
+        &mut session,
+        "ellipse",
+        vec![m03a_create_ellipse(ellipse_id, page_id)],
+    )
+    .expect("create ellipse");
+    m03a_apply(
+        &mut session,
+        "rect",
+        vec![EditorCommand::CreateRectangle {
+            id: rect_id,
+            page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 50.0,
+            height: 50.0,
+            fill: RgbaColor::BLACK,
+        }],
+    )
+    .expect("create rect");
+
+    m03a_apply(
+        &mut session,
+        "clear fills",
+        vec![EditorCommand::ClearFill {
+            node_ids: vec![ellipse_id, rect_id],
+        }],
+    )
+    .expect("clear fills");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.fill.is_none()
+    ));
+    assert!(matches!(
+        session.document().nodes.get(&rect_id),
+        Some(Node::Rect(r)) if r.fill.is_none()
+    ));
+    session.undo().expect("undo clear");
+    assert!(matches!(
+        session.document().nodes.get(&ellipse_id),
+        Some(Node::Ellipse(e)) if e.fill.is_some()
+    ));
+
+    // Multi-selection atomicity: one incompatible target rejects the
+    // whole transaction; the compatible node's stroke is unchanged.
+    let rev = session.revision();
+    let depth = session.undo_depth();
+    let err = m03a_apply(
+        &mut session,
+        "stroke mixed kinds",
+        vec![EditorCommand::SetStroke {
+            node_ids: vec![ellipse_id, page_id],
+            stroke: Some(m03a_stroke(2.0)),
+        }],
+    );
+    assert!(err.is_err());
+    assert_eq!(session.revision(), rev);
+    assert_eq!(session.undo_depth(), depth);
+    match session.document().nodes.get(&ellipse_id) {
+        Some(Node::Ellipse(e)) => assert_eq!(e.stroke.as_ref().unwrap().width, 3.0),
+        other => panic!("expected ellipse, got {other:?}"),
+    }
+
+    // Locked nodes are skipped, unlocked siblings still apply.
+    m03a_apply(
+        &mut session,
+        "lock ellipse",
+        vec![EditorCommand::SetLocked {
+            node_id: ellipse_id,
+            locked: true,
+        }],
+    )
+    .expect("lock ellipse");
+    m03a_apply(
+        &mut session,
+        "opacity locked+unlocked",
+        vec![EditorCommand::SetOpacity {
+            node_ids: vec![ellipse_id, rect_id],
+            opacity: 0.5,
+        }],
+    )
+    .expect("opacity with locked skip");
+    match session.document().nodes.get(&ellipse_id) {
+        Some(Node::Ellipse(e)) => assert_eq!(e.opacity, 0.75),
+        other => panic!("expected ellipse, got {other:?}"),
+    }
+    match session.document().nodes.get(&rect_id) {
+        Some(Node::Rect(r)) => assert_eq!(r.opacity, 0.5),
+        other => panic!("expected rect, got {other:?}"),
+    }
+}
+
+#[test]
+fn m03a_new_commands_are_metered_and_mixed_journal_replays() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = session.active_page();
+    let base_snapshot = session.to_recovery_snapshot(None, None);
+    let doc_id = session.document().id;
+    let ellipse_id = NodeId::new();
+    let rect_id = NodeId::new();
+
+    // Legacy command first, then new-kind commands: one mixed journal.
+    let m0 = m03a_apply(
+        &mut session,
+        "legacy rect",
+        vec![EditorCommand::CreateRectangle {
+            id: rect_id,
+            page_id,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 40.0,
+            fill: RgbaColor::BLACK,
+        }],
+    )
+    .expect("legacy create");
+    let m1 = m03a_apply(
+        &mut session,
+        "ellipse",
+        vec![m03a_create_ellipse(ellipse_id, page_id)],
+    )
+    .expect("create ellipse");
+    let m2 = m03a_apply(
+        &mut session,
+        "stroke+opacity",
+        vec![
+            EditorCommand::SetStroke {
+                node_ids: vec![ellipse_id],
+                stroke: Some(m03a_stroke(5.0)),
+            },
+            EditorCommand::SetOpacity {
+                node_ids: vec![ellipse_id],
+                opacity: 0.6,
+            },
+        ],
+    )
+    .expect("set stroke+opacity");
+
+    let records = vec![
+        m0.recovery_record.clone(),
+        m1.recovery_record.clone(),
+        m2.recovery_record.clone(),
+    ];
+    // Metering: a tiny budget rejects, the default budget accepts and charges.
+    let mut tiny = vekta_core::RecoveryWorkMeter::with_limit(1);
+    assert!(vekta_core::validate_recovery_records(&records, doc_id, 0, &mut tiny).is_err());
+    let mut meter = vekta_core::RecoveryWorkMeter::new();
+    vekta_core::validate_recovery_records(&records, doc_id, 0, &mut meter)
+        .expect("mixed journal validates");
+    assert!(meter.consumed() > 0);
+
+    let replayed = EditorSession::from_recovery(base_snapshot, &records).expect("mixed replay");
+    assert_eq!(replayed.document().nodes, session.document().nodes);
+    assert_eq!(replayed.revision(), session.revision());
+}
