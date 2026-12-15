@@ -244,6 +244,8 @@ impl Default for RenderOverlays {
 
 /// Backend-agnostic 2D drawing sink implemented by both `vello_gpu::Scene` and `vello_cpu::RenderContext`.
 pub trait SceneSink {
+    fn fill_path(&mut self, transform: Affine, color: Color, path: &BezPath);
+    fn stroke_path(&mut self, transform: Affine, color: Color, stroke: &Stroke, path: &BezPath);
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect);
     fn stroke_rect(&mut self, transform: Affine, color: Color, width: f64, rect: Rect);
     fn stroke_line(&mut self, transform: Affine, color: Color, width: f64, p0: Point, p1: Point);
@@ -252,6 +254,19 @@ pub trait SceneSink {
 }
 
 impl SceneSink for vello_gpu::Scene {
+    fn fill_path(&mut self, transform: Affine, color: Color, path: &BezPath) {
+        self.set_transform(transform);
+        self.set_paint(color);
+        vello_gpu::Scene::fill_path(self, path);
+    }
+
+    fn stroke_path(&mut self, transform: Affine, color: Color, stroke: &Stroke, path: &BezPath) {
+        self.set_transform(transform);
+        self.set_paint(color);
+        self.set_stroke(stroke.clone());
+        vello_gpu::Scene::stroke_path(self, path);
+    }
+
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect) {
         self.set_transform(transform);
         self.set_paint(color);
@@ -285,6 +300,19 @@ impl SceneSink for vello_gpu::Scene {
 }
 
 impl SceneSink for vello_cpu::RenderContext {
+    fn fill_path(&mut self, transform: Affine, color: Color, path: &BezPath) {
+        self.set_transform(transform);
+        self.set_paint(color);
+        vello_cpu::RenderContext::fill_path(self, path);
+    }
+
+    fn stroke_path(&mut self, transform: Affine, color: Color, stroke: &Stroke, path: &BezPath) {
+        self.set_transform(transform);
+        self.set_paint(color);
+        self.set_stroke(stroke.clone());
+        vello_cpu::RenderContext::stroke_path(self, path);
+    }
+
     fn fill_rect(&mut self, transform: Affine, color: Color, rect: Rect) {
         self.set_transform(transform);
         self.set_paint(color);
@@ -317,6 +345,44 @@ impl SceneSink for vello_cpu::RenderContext {
     }
 }
 
+fn effective_paint(color: RgbaColor, opacity: f64) -> Color {
+    RgbaColor::rgba(
+        color.r,
+        color.g,
+        color.b,
+        vekta_core::shape::effective_alpha(color.a, opacity),
+    )
+    .to_peniko()
+}
+
+/// Paints one shape node from its authoritative core outline: fill
+/// (when present) then stroke (when present), each with node opacity
+/// applied to its own alpha sequentially. Zero opacity paints nothing
+/// (selection remains available via Layers/keyboard).
+fn paint_shape<S: SceneSink>(
+    sink: &mut S,
+    xform: Affine,
+    outline: &BezPath,
+    fill: Option<RgbaColor>,
+    stroke: Option<&vekta_core::StrokeSpec>,
+    opacity: f64,
+) {
+    if opacity <= 0.0 {
+        return;
+    }
+    if let Some(fill) = fill {
+        sink.fill_path(xform, effective_paint(fill, opacity), outline);
+    }
+    if let Some(spec) = stroke {
+        sink.stroke_path(
+            xform,
+            effective_paint(spec.color, opacity),
+            &vekta_core::shape::kurbo_stroke(spec),
+            outline,
+        );
+    }
+}
+
 fn render_node_tree<S: SceneSink>(
     sink: &mut S,
     doc: &Document,
@@ -337,19 +403,45 @@ fn render_node_tree<S: SceneSink>(
 
     match node {
         Node::Rect(rect) => {
-            if let Some(fill) = rect.fill {
-                let effective = vekta_core::RgbaColor::rgba(
-                    fill.r,
-                    fill.g,
-                    fill.b,
-                    vekta_core::shape::effective_alpha(fill.a, rect.opacity),
-                );
-                sink.fill_rect(xform, effective.to_peniko(), rect.local_rect());
-            }
+            paint_shape(
+                sink,
+                xform,
+                &vekta_core::shape::rect_outline(rect),
+                rect.fill,
+                rect.stroke.as_ref(),
+                rect.opacity,
+            );
         }
-        // Ellipse/Polygon/Star painting lands with outline rendering
-        // (M03a PR3); no creation path exists yet in this slice.
-        Node::Ellipse(_) | Node::Polygon(_) | Node::Star(_) => {}
+        Node::Ellipse(e) => {
+            paint_shape(
+                sink,
+                xform,
+                &vekta_core::shape::ellipse_outline(e),
+                e.fill,
+                e.stroke.as_ref(),
+                e.opacity,
+            );
+        }
+        Node::Polygon(p) => {
+            paint_shape(
+                sink,
+                xform,
+                &vekta_core::shape::polygon_outline(p),
+                p.fill,
+                p.stroke.as_ref(),
+                p.opacity,
+            );
+        }
+        Node::Star(s) => {
+            paint_shape(
+                sink,
+                xform,
+                &vekta_core::shape::star_outline(s),
+                s.fill,
+                s.stroke.as_ref(),
+                s.opacity,
+            );
+        }
         Node::Frame(frame) => {
             let local_rect = frame.local_rect();
             if let Some(fill) = frame.fill {

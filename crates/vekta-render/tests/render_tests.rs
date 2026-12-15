@@ -137,6 +137,64 @@ fn gpu_and_cpu_renderers_match_within_tolerance_when_adapter_present() {
             }],
         ))
         .unwrap();
+    // Parity scene also covers the M03a outline painters: ellipse,
+    // star, rounded+stroked rect (semantic parity is compared below
+    // with the existing <1% rasterization tolerance).
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Parity Shapes",
+            vec![
+                EditorCommand::CreateEllipse {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 250.0,
+                    y: 40.0,
+                    width: 90.0,
+                    height: 70.0,
+                    fill: Some(RgbaColor::rgb(220, 38, 38)),
+                    stroke: Some(vekta_core::StrokeSpec {
+                        color: RgbaColor::BLACK,
+                        width: 4.0,
+                        cap: Default::default(),
+                        join: Default::default(),
+                        dashes: vec![],
+                    }),
+                    opacity: 1.0,
+                },
+                EditorCommand::CreateStar {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 240.0,
+                    y: 130.0,
+                    width: 100.0,
+                    height: 100.0,
+                    points: 5,
+                    inner_ratio: 0.5,
+                    corner_radius: 6.0,
+                    fill: Some(RgbaColor::rgb(16, 185, 129)),
+                    stroke: None,
+                    opacity: 0.85,
+                },
+                EditorCommand::SetCornerRadii {
+                    node_ids: vec![rect_id],
+                    corner_radii: [18.0, 18.0, 18.0, 18.0],
+                },
+                EditorCommand::SetStroke {
+                    node_ids: vec![rect_id],
+                    stroke: Some(vekta_core::StrokeSpec {
+                        color: RgbaColor::BLACK,
+                        width: 3.0,
+                        cap: Default::default(),
+                        join: Default::default(),
+                        dashes: vec![8.0, 4.0],
+                    }),
+                },
+            ],
+        ))
+        .unwrap();
 
     let viewport = Viewport {
         pan_x: 32.0,
@@ -409,4 +467,175 @@ fn overlays_render_guides_snap_lines_and_marquee_cleanly() {
     assert_ne!(sample_rgba(&pixels, w, 120, 200), [255, 255, 255, 255]);
     // Corner handle at (80, 80) has white fill inside selection accent stroke
     assert_eq!(sample_rgba(&pixels, w, 80, 80), [255, 255, 255, 255]);
+}
+
+fn legacy_page(session: &mut EditorSession) -> NodeId {
+    let page_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Legacy Page",
+            vec![EditorCommand::CreatePage {
+                id: page_id,
+                name: Some("Legacy".to_string()),
+                width: 1440.0,
+                height: 900.0,
+                background: RgbaColor::WHITE,
+                surface: PageSurface::LegacyBounded,
+            }],
+        ))
+        .unwrap();
+    session.switch_page(page_id).unwrap();
+    page_id
+}
+
+fn stroke_spec(width: f64, dashes: Vec<f64>) -> vekta_core::StrokeSpec {
+    vekta_core::StrokeSpec {
+        color: RgbaColor::BLACK,
+        width,
+        cap: Default::default(),
+        join: Default::default(),
+        dashes,
+    }
+}
+
+#[test]
+fn cpu_renders_m03a_shapes_appearance_and_opacity() {
+    let mut session = EditorSession::new_untitled();
+    let page_id = legacy_page(&mut session);
+
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Shapes",
+            vec![
+                EditorCommand::CreateEllipse {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 20.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 100.0,
+                    fill: Some(RgbaColor::rgb(220, 38, 38)),
+                    stroke: None,
+                    opacity: 1.0,
+                },
+                EditorCommand::CreatePolygon {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 150.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 100.0,
+                    sides: 6,
+                    corner_radius: 0.0,
+                    fill: Some(RgbaColor::rgb(16, 185, 129)),
+                    stroke: None,
+                    opacity: 1.0,
+                },
+                EditorCommand::CreateStar {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 280.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 100.0,
+                    points: 5,
+                    inner_ratio: 0.5,
+                    corner_radius: 0.0,
+                    fill: Some(RgbaColor::rgb(37, 99, 235)),
+                    stroke: None,
+                    opacity: 1.0,
+                },
+                EditorCommand::CreateEllipse {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 20.0,
+                    y: 150.0,
+                    width: 100.0,
+                    height: 100.0,
+                    fill: None,
+                    stroke: Some(stroke_spec(6.0, vec![])),
+                    opacity: 1.0,
+                },
+                EditorCommand::CreateEllipse {
+                    id: NodeId::new(),
+                    parent_id: page_id,
+                    name: None,
+                    x: 150.0,
+                    y: 150.0,
+                    width: 100.0,
+                    height: 100.0,
+                    fill: Some(RgbaColor::rgb(220, 38, 38)),
+                    stroke: None,
+                    opacity: 0.5,
+                },
+            ],
+        ))
+        .unwrap();
+
+    // Rounded rect created then radii applied via command.
+    let rounded_id = NodeId::new();
+    session
+        .apply_transaction(Transaction::new(
+            session.revision(),
+            "Rounded",
+            vec![
+                EditorCommand::CreateRectangle {
+                    id: rounded_id,
+                    page_id,
+                    name: None,
+                    x: 280.0,
+                    y: 150.0,
+                    width: 100.0,
+                    height: 100.0,
+                    fill: RgbaColor::rgb(234, 179, 8),
+                },
+                EditorCommand::SetCornerRadii {
+                    node_ids: vec![rounded_id],
+                    corner_radii: [30.0, 30.0, 30.0, 30.0],
+                },
+            ],
+        ))
+        .unwrap();
+
+    let viewport = Viewport {
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
+        dpr: 1.0,
+        width_px: 420,
+        height_px: 290,
+    };
+    let mut cpu = CpuRenderer::new(420, 290);
+    let (w, _, pixels) = cpu.render_rgba(session.document(), page_id, &[], None, &viewport);
+
+    // Ellipse center red; ellipse bbox corner is page white.
+    assert_eq!(sample_rgba(&pixels, w, 70, 70), [220, 38, 38, 255]);
+    assert_eq!(sample_rgba(&pixels, w, 22, 22), [255, 255, 255, 255]);
+    // Polygon center green.
+    assert_eq!(sample_rgba(&pixels, w, 200, 70), [16, 185, 129, 255]);
+    // Star top vertex blue; notch beside it white.
+    assert_eq!(sample_rgba(&pixels, w, 330, 22), [37, 99, 235, 255]);
+    assert_eq!(sample_rgba(&pixels, w, 309, 38), [255, 255, 255, 255]);
+    // Stroke-only ellipse: left edge midpoint is stroke-black-ish, center white.
+    let edge = sample_rgba(&pixels, w, 20, 200);
+    assert!(
+        edge[0] < 80 && edge[1] < 80 && edge[2] < 80,
+        "stroke edge {edge:?}"
+    );
+    assert_eq!(sample_rgba(&pixels, w, 70, 200), [255, 255, 255, 255]);
+    // Opacity 0.5 red over white blends to roughly (237, 146, 146).
+    let blended = sample_rgba(&pixels, w, 200, 200);
+    assert!(
+        blended[0] > 225 && blended[0] <= 245 && blended[1] > 130 && blended[1] < 165,
+        "opacity blend {blended:?}"
+    );
+    // Rounded rect: corner cut out (white), center yellow.
+    assert_eq!(sample_rgba(&pixels, w, 282, 152), [255, 255, 255, 255]);
+    assert_eq!(sample_rgba(&pixels, w, 330, 200), [234, 179, 8, 255]);
 }
