@@ -90,6 +90,249 @@
           ]
         },
         {
+          "description": "Creates a new ellipse (circle when `width == height`) inside a container.",
+          "type": "object",
+          "properties": {
+            "fill": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RgbaColor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "opacity": {
+              "type": "number",
+              "format": "double"
+            },
+            "parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "stroke": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StrokeSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "create_ellipse"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "parent_id",
+            "x",
+            "y",
+            "width",
+            "height",
+            "opacity"
+          ]
+        },
+        {
+          "description": "Creates a new regular polygon inside a container.",
+          "type": "object",
+          "properties": {
+            "corner_radius": {
+              "type": "number",
+              "format": "double"
+            },
+            "fill": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RgbaColor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "opacity": {
+              "type": "number",
+              "format": "double"
+            },
+            "parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "sides": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "stroke": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StrokeSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "create_polygon"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "parent_id",
+            "x",
+            "y",
+            "width",
+            "height",
+            "sides",
+            "corner_radius",
+            "opacity"
+          ]
+        },
+        {
+          "description": "Creates a new star inside a container.",
+          "type": "object",
+          "properties": {
+            "corner_radius": {
+              "type": "number",
+              "format": "double"
+            },
+            "fill": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RgbaColor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "inner_ratio": {
+              "type": "number",
+              "format": "double"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "opacity": {
+              "type": "number",
+              "format": "double"
+            },
+            "parent_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "points": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "stroke": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StrokeSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "create_star"
+            },
+            "width": {
+              "type": "number",
+              "format": "double"
+            },
+            "x": {
+              "type": "number",
+              "format": "double"
+            },
+            "y": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "parent_id",
+            "x",
+            "y",
+            "width",
+            "height",
+            "points",
+            "inner_ratio",
+            "corner_radius",
+            "opacity"
+          ]
+        },
+        {
           "description": "Creates a new frame container inside the specified container (`Page`, `Frame`, or `Group`).",
           "type": "object",
           "properties": {
@@ -374,7 +617,7 @@
           ]
         },
         {
-          "description": "Clears the optional background fill of one or more `Frame` nodes to transparent (`None`).",
+          "description": "Clears the fill (`None`) of shape/frame nodes that have one.",
           "type": "object",
           "properties": {
             "node_ids": {
@@ -391,6 +634,168 @@
           "required": [
             "type",
             "node_ids"
+          ]
+        },
+        {
+          "description": "Sets (`Some`) or removes (`None`) the stroke of shape nodes.",
+          "type": "object",
+          "properties": {
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "stroke": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StrokeSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "set_stroke"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids"
+          ]
+        },
+        {
+          "description": "Sets normalized per-node opacity (`[0, 1]`) on shape nodes.",
+          "type": "object",
+          "properties": {
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "opacity": {
+              "type": "number",
+              "format": "double"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_opacity"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "opacity"
+          ]
+        },
+        {
+          "description": "Sets corner radii (TL, TR, BR, BL) on rects; polygon/star use\nthe first component as their scalar corner radius.",
+          "type": "object",
+          "properties": {
+            "corner_radii": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "maxItems": 4,
+              "minItems": 4
+            },
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "set_corner_radii"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "corner_radii"
+          ]
+        },
+        {
+          "description": "Sets polygon side count (`3..=64`) on polygon nodes.",
+          "type": "object",
+          "properties": {
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "sides": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_polygon_sides"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "sides"
+          ]
+        },
+        {
+          "description": "Sets star point count (`2..=64`) on star nodes.",
+          "type": "object",
+          "properties": {
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "points": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_star_points"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "points"
+          ]
+        },
+        {
+          "description": "Sets star inner radius ratio (`(0, 1)`) on star nodes.",
+          "type": "object",
+          "properties": {
+            "inner_ratio": {
+              "type": "number",
+              "format": "double"
+            },
+            "node_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "set_star_inner_ratio"
+            }
+          },
+          "required": [
+            "type",
+            "node_ids",
+            "inner_ratio"
           ]
         },
         {

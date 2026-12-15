@@ -631,6 +631,12 @@ pub(crate) fn transaction_work_units(tx: &Transaction) -> u64 {
             }
             EditorCommand::SetFill { node_ids, .. }
             | EditorCommand::ClearFill { node_ids }
+            | EditorCommand::SetStroke { node_ids, .. }
+            | EditorCommand::SetOpacity { node_ids, .. }
+            | EditorCommand::SetCornerRadii { node_ids, .. }
+            | EditorCommand::SetPolygonSides { node_ids, .. }
+            | EditorCommand::SetStarPoints { node_ids, .. }
+            | EditorCommand::SetStarInnerRatio { node_ids, .. }
             | EditorCommand::MoveNodes { node_ids, .. }
             | EditorCommand::DeleteNodes { node_ids }
             | EditorCommand::ReparentNodes { node_ids, .. } => {
