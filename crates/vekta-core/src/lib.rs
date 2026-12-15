@@ -6,6 +6,7 @@ pub mod math;
 pub mod model;
 pub mod ops;
 pub mod session;
+pub mod shape;
 
 pub use clipboard::{
     CLIPBOARD_FORMAT, ClipboardItem, DUPLICATE_OFFSET_PAGE_UNITS, VektaClipboardPayload,
@@ -23,9 +24,10 @@ pub use format::{
     MAX_RECOVERY_RECORDS, MAX_RECOVERY_SNAPSHOT_BYTES, MAX_RECOVERY_WORK_UNITS, MAX_SCENE_BYTES,
     MAX_TOTAL_ARCHIVE_BYTES, MIN_SUPPORTED_VEKTA_FORMAT_VERSION, ParsedRecoveryJournal,
     RecoveryRecord, RecoveryRecordKind, RecoverySnapshot, RecoveryWorkMeter, VEKTA_FORMAT_VERSION,
-    VektaManifest, VektaPackage, parse_recovery_journal, parse_recovery_journal_bytes_checked,
-    parse_recovery_journal_checked, read_vekta_archive, sha256_hex, validate_recovery_records,
-    write_vekta_archive, write_vekta_archive_json,
+    VektaManifest, VektaPackage, migrate_scene_value, parse_recovery_journal,
+    parse_recovery_journal_bytes_checked, parse_recovery_journal_checked,
+    parse_recovery_snapshot_bytes, read_vekta_archive, sha256_hex, validate_recovery_records,
+    validate_v4_appearance_keys, write_vekta_archive, write_vekta_archive_json,
 };
 pub use model::{
     CURRENT_DOCUMENT_SCHEMA_VERSION, DEFAULT_CORNER_RADIUS, DEFAULT_OPACITY_ALPHA, DEFAULT_STROKE,
@@ -41,3 +43,4 @@ pub use session::{
     CommittedMutation, DegradedEligibility, DegradedRecoveryReason, EditorSession, EditorViewState,
     LayerItemView, PageSummaryView, SelectedNodeView, SelectedRectView,
 };
+pub use shape::{EllipseNode, PolygonNode, StarNode, StrokeCap, StrokeJoin, StrokeSpec};

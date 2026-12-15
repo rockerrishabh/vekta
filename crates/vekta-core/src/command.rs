@@ -427,7 +427,10 @@ pub(crate) fn apply_transaction_atomic(
                         width: *width,
                         height: *height,
                         rotation_deg: 0.0,
-                        fill: *fill,
+                        fill: Some(*fill),
+                        stroke: None,
+                        opacity: 1.0,
+                        corner_radii: [0.0; 4],
                         visible: true,
                         locked: false,
                     }),
@@ -864,49 +867,16 @@ pub(crate) fn apply_transaction_atomic(
                         .cloned()
                         .ok_or(CoreError::NodeNotFound(node_id))?;
                     match next.nodes.get_mut(&node_id) {
-                        Some(Node::Rect(rect)) => {
-                            let nx = rect.x + *dx;
-                            let ny = rect.y + *dy;
-                            validate_rect_geometry(
-                                node_id,
-                                nx,
-                                ny,
-                                rect.width,
-                                rect.height,
-                                rect.rotation_deg,
-                            )?;
-                            rect.x = nx;
-                            rect.y = ny;
+                        Some(node) => {
+                            let Some((x, y, w, h, rot)) = crate::shape::node_pose_values(node)
+                            else {
+                                return Err(CoreError::NotARectangle(node_id));
+                            };
+                            let nx = x + *dx;
+                            let ny = y + *dy;
+                            validate_rect_geometry(node_id, nx, ny, w, h, rot)?;
+                            set_node_local_pose(node, nx, ny, w, h, rot);
                         }
-                        Some(Node::Frame(frame)) => {
-                            let nx = frame.x + *dx;
-                            let ny = frame.y + *dy;
-                            validate_rect_geometry(
-                                node_id,
-                                nx,
-                                ny,
-                                frame.width,
-                                frame.height,
-                                frame.rotation_deg,
-                            )?;
-                            frame.x = nx;
-                            frame.y = ny;
-                        }
-                        Some(Node::Group(group)) => {
-                            let nx = group.x + *dx;
-                            let ny = group.y + *dy;
-                            validate_rect_geometry(
-                                node_id,
-                                nx,
-                                ny,
-                                group.width,
-                                group.height,
-                                group.rotation_deg,
-                            )?;
-                            group.x = nx;
-                            group.y = ny;
-                        }
-                        Some(Node::Page(_)) => return Err(CoreError::NotARectangle(node_id)),
                         None => return Err(CoreError::NodeNotFound(node_id)),
                     }
                     inverse.push(InverseAction::ReplaceNode { node: prev });
@@ -937,20 +907,12 @@ pub(crate) fn apply_transaction_atomic(
                     return Err(CoreError::NodeLocked(*node_id));
                 }
                 match next.nodes.get_mut(node_id) {
-                    Some(Node::Rect(rect)) => {
-                        rect.x = *x;
-                        rect.y = *y;
-                        rect.width = *width;
-                        rect.height = *height;
-                    }
-                    Some(Node::Frame(frame)) => {
-                        frame.x = *x;
-                        frame.y = *y;
-                        frame.width = *width;
-                        frame.height = *height;
-                    }
                     Some(Node::Page(_) | Node::Group(_)) => {
                         return Err(CoreError::NotARectangle(*node_id));
+                    }
+                    Some(node) => {
+                        let rot = crate::shape::node_pose_values(node).map_or(0.0, |p| p.4);
+                        set_node_local_pose(node, *x, *y, *width, *height, rot);
                     }
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
@@ -1011,16 +973,10 @@ pub(crate) fn apply_transaction_atomic(
                         continue;
                     }
                     match next.nodes.get_mut(&node_id) {
-                        Some(Node::Rect(rect)) => {
-                            rect.fill = *fill;
+                        Some(Node::Page(page)) => page.background = *fill,
+                        Some(node) => {
+                            node.set_fill_option(Some(*fill));
                         }
-                        Some(Node::Frame(frame)) => {
-                            frame.fill = Some(*fill);
-                        }
-                        Some(Node::Page(page)) => {
-                            page.background = *fill;
-                        }
-                        Some(Node::Group(_)) => {}
                         None => return Err(CoreError::NodeNotFound(node_id)),
                     }
                     inverse.push(InverseAction::ReplaceNode { node: prev });
@@ -1096,10 +1052,10 @@ pub(crate) fn apply_transaction_atomic(
                     .cloned()
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 match next.nodes.get_mut(node_id) {
-                    Some(Node::Rect(rect)) => rect.visible = *visible,
-                    Some(Node::Frame(frame)) => frame.visible = *visible,
-                    Some(Node::Group(group)) => group.visible = *visible,
                     Some(Node::Page(_)) => return Err(CoreError::NotARectangle(*node_id)),
+                    Some(node) => {
+                        node.set_visible(*visible);
+                    }
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
                 inverse.push(InverseAction::ReplaceNode { node: prev });
@@ -1114,10 +1070,10 @@ pub(crate) fn apply_transaction_atomic(
                     .cloned()
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 match next.nodes.get_mut(node_id) {
-                    Some(Node::Rect(rect)) => rect.locked = *locked,
-                    Some(Node::Frame(frame)) => frame.locked = *locked,
-                    Some(Node::Group(group)) => group.locked = *locked,
                     Some(Node::Page(_)) => return Err(CoreError::NotARectangle(*node_id)),
+                    Some(node) => {
+                        node.set_locked(*locked);
+                    }
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
                 inverse.push(InverseAction::ReplaceNode { node: prev });
@@ -1338,8 +1294,8 @@ pub(crate) fn apply_transaction_atomic(
                                 *child = remap[child];
                             }
                         }
-                        Node::Rect(r) => {
-                            r.id = new_id;
+                        _ => {
+                            node.set_id(new_id);
                         }
                     }
                     next.nodes.insert(new_id, node);
@@ -1443,10 +1399,11 @@ pub(crate) fn apply_transaction_atomic(
                     return Err(CoreError::NodeLocked(*node_id));
                 }
                 match next.nodes.get_mut(node_id) {
-                    Some(Node::Page(page)) => page.name = trimmed.to_string(),
-                    Some(Node::Frame(frame)) => frame.name = trimmed.to_string(),
-                    Some(Node::Group(group)) => group.name = trimmed.to_string(),
-                    Some(Node::Rect(rect)) => rect.name = trimmed.to_string(),
+                    Some(node) => {
+                        if let Some(name) = node.name_mut() {
+                            *name = trimmed.to_string();
+                        }
+                    }
                     None => return Err(CoreError::NodeNotFound(*node_id)),
                 }
                 inverse.push(InverseAction::ReplaceNode { node: prev });
@@ -1555,13 +1512,8 @@ pub(crate) fn apply_transaction_atomic(
                     if next.nodes.contains_key(&n.id()) {
                         return Err(CoreError::DuplicateNodeId(n.id()));
                     }
-                    if let Some(pose) = match n {
-                        Node::Rect(r) => Some((r.x, r.y, r.width, r.height, r.rotation_deg)),
-                        Node::Frame(f) => Some((f.x, f.y, f.width, f.height, f.rotation_deg)),
-                        Node::Group(g) => Some((g.x, g.y, g.width, g.height, g.rotation_deg)),
-                        Node::Page(_) => None,
-                    } {
-                        validate_rect_geometry(n.id(), pose.0, pose.1, pose.2, pose.3, pose.4)?;
+                    if let Some((px, py, pw, ph, prot)) = crate::shape::node_pose_values(n) {
+                        validate_rect_geometry(n.id(), px, py, pw, ph, prot)?;
                     }
                 }
                 if !map.contains(root_id) {
@@ -1722,6 +1674,9 @@ pub(crate) fn apply_inverse_actions(
                             Node::Frame(f) => stack.extend(f.children.iter().copied()),
                             Node::Group(g) => stack.extend(g.children.iter().copied()),
                             Node::Rect(_) => {}
+                            Node::Ellipse(_) => {}
+                            Node::Polygon(_) => {}
+                            Node::Star(_) => {}
                         }
                     }
                 }
@@ -1756,7 +1711,10 @@ fn ensure_container_unlocked(doc: &Document, container_id: NodeId) -> Result<(),
                 Ok(())
             }
         }
-        Some(Node::Rect(_)) => Err(CoreError::NotAPage(container_id)),
+        Some(Node::Rect(_))
+        | Some(Node::Ellipse(_))
+        | Some(Node::Polygon(_))
+        | Some(Node::Star(_)) => Err(CoreError::NotAPage(container_id)),
         None => Err(CoreError::NodeNotFound(container_id)),
     }
 }
@@ -1834,6 +1792,18 @@ fn translate_node_local_origin(node: &mut Node, dx: f64, dy: f64) {
             g.x += dx;
             g.y += dy;
         }
+        Node::Ellipse(e) => {
+            e.x += dx;
+            e.y += dy;
+        }
+        Node::Polygon(p) => {
+            p.x += dx;
+            p.y += dy;
+        }
+        Node::Star(s) => {
+            s.x += dx;
+            s.y += dy;
+        }
         Node::Page(_) => {}
     }
 }
@@ -1867,6 +1837,27 @@ fn set_node_local_pose(
             g.width = width;
             g.height = height;
             g.rotation_deg = rotation_deg;
+        }
+        Node::Ellipse(e) => {
+            e.x = x;
+            e.y = y;
+            e.width = width;
+            e.height = height;
+            e.rotation_deg = rotation_deg;
+        }
+        Node::Polygon(p) => {
+            p.x = x;
+            p.y = y;
+            p.width = width;
+            p.height = height;
+            p.rotation_deg = rotation_deg;
+        }
+        Node::Star(s) => {
+            s.x = x;
+            s.y = y;
+            s.width = width;
+            s.height = height;
+            s.rotation_deg = rotation_deg;
         }
         Node::Page(_) => {}
     }

@@ -337,8 +337,19 @@ fn render_node_tree<S: SceneSink>(
 
     match node {
         Node::Rect(rect) => {
-            sink.fill_rect(xform, rect.fill.to_peniko(), rect.local_rect());
+            if let Some(fill) = rect.fill {
+                let effective = vekta_core::RgbaColor::rgba(
+                    fill.r,
+                    fill.g,
+                    fill.b,
+                    vekta_core::shape::effective_alpha(fill.a, rect.opacity),
+                );
+                sink.fill_rect(xform, effective.to_peniko(), rect.local_rect());
+            }
         }
+        // Ellipse/Polygon/Star painting lands with outline rendering
+        // (M03a PR3); no creation path exists yet in this slice.
+        Node::Ellipse(_) | Node::Polygon(_) | Node::Star(_) => {}
         Node::Frame(frame) => {
             let local_rect = frame.local_rect();
             if let Some(fill) = frame.fill {

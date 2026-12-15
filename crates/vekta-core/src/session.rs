@@ -1061,7 +1061,7 @@ impl EditorSession {
                     width: rect.width,
                     height: rect.height,
                     rotation_deg: rect.rotation_deg,
-                    fill: rect.fill,
+                    fill: rect.fill.unwrap_or(RgbaColor::DEFAULT_RECT_FILL),
                 })
             } else {
                 None
@@ -1081,7 +1081,7 @@ impl EditorSession {
                         width: r.width,
                         height: r.height,
                         rotation_deg: r.rotation_deg,
-                        fill: Some(r.fill),
+                        fill: r.fill,
                         clip_content: None,
                         visible: r.visible,
                         locked: r.locked,
@@ -1137,7 +1137,7 @@ impl EditorSession {
             let node_fill = match self.document.nodes.get(&id) {
                 Some(Node::Rect(r)) => {
                     unlocked_rect_count += 1;
-                    Some(r.fill)
+                    r.fill
                 }
                 Some(Node::Frame(f)) => {
                     unlocked_frame_count += 1;
@@ -1235,27 +1235,19 @@ impl EditorSession {
             let eff_vis = parent_visible && node.is_visible();
             let eff_lock = parent_locked || node.is_locked();
             match node {
-                Node::Rect(r) => out.push(LayerItemView {
-                    id: r.id,
-                    parent_id,
-                    index_in_parent: idx,
-                    name: r.name.clone(),
-                    kind: "rectangle".to_string(),
-                    depth,
-                    has_children: false,
-                    child_count: 0,
-                    selected: self.selection.contains(&r.id),
-                    visible: r.visible,
-                    effectively_visible: eff_vis,
-                    locked: r.locked,
-                    effectively_locked: eff_lock,
-                    fill: Some(r.fill),
-                    x: r.x,
-                    y: r.y,
-                    width: r.width,
-                    height: r.height,
-                    rotation_deg: r.rotation_deg,
-                }),
+                Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Star(_) => {
+                    if let Some(view) = crate::shape::leaf_layer_item_view(
+                        node,
+                        parent_id,
+                        idx,
+                        depth,
+                        self.selection.contains(&node.id()),
+                        eff_vis,
+                        eff_lock,
+                    ) {
+                        out.push(view);
+                    }
+                }
                 Node::Frame(f) => {
                     out.push(LayerItemView {
                         id: f.id,

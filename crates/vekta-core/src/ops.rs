@@ -889,10 +889,9 @@ pub fn apply_preview_commands(doc: &mut Document, commands: &[EditorCommand]) {
                         continue;
                     }
                     match doc.nodes.get_mut(&node_id) {
-                        Some(Node::Rect(rect)) => rect.fill = *fill,
-                        Some(Node::Frame(frame)) => frame.fill = Some(*fill),
                         Some(Node::Page(page)) => page.background = *fill,
-                        Some(Node::Group(_)) | None => {}
+                        Some(node) => node.set_fill_option(Some(*fill)),
+                        None => {}
                     }
                 }
             }

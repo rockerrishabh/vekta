@@ -201,7 +201,7 @@ export type GuideAxis = "horizontal" | "vertical";
 /**
  * Scene graph node variants.
  */
-export type Node = PageNode | FrameNode | GroupNode | RectNode;
+export type Node = PageNode | FrameNode | GroupNode | RectNode | EllipseNode | PolygonNode | StarNode;
 /**
  * Unique identifier for a committed editor transaction.
  */
@@ -250,9 +250,31 @@ export interface GroupNode {
   [k: string]: unknown;
 }
 /**
- * A rectangle shape node transformed relative to its parent container.
+ * Axis-aligned rectangle with optional rounded corners, fill, stroke,
+ * and per-node opacity.
  */
 export interface RectNode {
   kind: "rect";
+  [k: string]: unknown;
+}
+/**
+ * Ellipse (circle when `width == height`).
+ */
+export interface EllipseNode {
+  kind: "ellipse";
+  [k: string]: unknown;
+}
+/**
+ * Regular polygon inscribed in the pose box.
+ */
+export interface PolygonNode {
+  kind: "polygon";
+  [k: string]: unknown;
+}
+/**
+ * Star polygon alternating outer/inner vertices inscribed in the pose box.
+ */
+export interface StarNode {
+  kind: "star";
   [k: string]: unknown;
 }
