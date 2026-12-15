@@ -1075,5 +1075,26 @@ the release gate requires either a clean 27/27 run in a demonstrably
 reliable dialog-automation environment (quiesced desktop, app
 window foregrounded throughout) or a fresh explicit maintainer
 decision at the release gate. Historical attempt 3 remains
-UNRESOLVED and is unrelated to these dialog-automation results. Full native qualification is
+UNRESOLVED and is unrelated to these dialog-automation results.
+
+**Final RC run (2026-12-15, quiesced desktop, unchanged binary
+`c3620e82…`): 26 PASS / 1 FAIL / 0 BLOCKED / 0 NOTRUN / 0 INFRA**
+(run `20261215T084320Z-004fff910127-pid28552`, source `004fff9` —
+docs-only delta from `c6ee4f5`, same binary). With unrelated
+foreground windows minimized: A5, A6, A7, A8 all PASS (dialog
+readback first attempt, reopened hash match). The sole failure is
+N14, again only at the third dialog: dlg1 readback ✓, bounded-retry
+dialog appeared ✓, retry cancelled ✓, fresh Ctrl+S accepted (dlg3
+opened, queue responsive) ✓, sentinel unchanged ✓ — but typing into
+the reopened dialog failed readback after 5 attempts
+(`initial_name` pre-filled with the sentinel path), so the harness
+file-write/mtime proof could not complete. No application-side
+regression is established by this evidence; picker invocation, the
+in-task S13 retry, and queue liveness are positively demonstrated
+in the same run. Per the final-run authorisation, attempts stop
+here: 27/27 is **not** met, alpha.8 is **not tagged**, and the
+release gate returns to the maintainer for an explicit
+qualification-exception decision covering N14 only (the tranche
+exception does not itself carry forward). All runs' records are
+preserved. Full native qualification is
 deferred to the alpha.8 release candidate as planned.
