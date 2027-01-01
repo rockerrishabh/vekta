@@ -18,7 +18,7 @@ jobs:
     name: Docs & Relative Link Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify relative Markdown links
         run: |
           python3 - <<'EOF'
@@ -46,7 +46,7 @@ jobs:
     name: Rust Checks (active once Cargo.toml exists)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Detect Cargo workspace
         id: cargo
         shell: pwsh
