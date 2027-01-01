@@ -1,0 +1,30 @@
+name: Renderer / Performance Issue
+description: Report FPS drops, rendering artifacts, or WebGPU/WebGL2 issues
+title: "perf: "
+labels: ["type:perf", "area:render"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the visual glitch, shader artifact, or frame-time regression.
+    validations:
+      required: true
+  - type: input
+    id: scene
+    attributes:
+      label: Scene / Node Count
+      placeholder: e.g. S1_ui_dense (10,000 nodes) or attached .vekta
+  - type: input
+    id: backend
+    attributes:
+      label: Backend & GPU
+      placeholder: e.g. wgpu + vello / WebGPU / WebGL2 / CPU fallback
+    validations:
+      required: true
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Measurements (FPS / frame time / WASM size)
+    validations:
+      required: false

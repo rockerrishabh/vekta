@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-links:
+    name: Docs & Relative Link Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify relative Markdown links
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          broken = []
+          for md in sorted(root.rglob("*.md")):
+              if any(part.startswith(".") and part != ".github" for part in md.parts):
+                  continue
+              text = md.read_text(encoding="utf-8")
+              for m in re.finditer(r"\[[^\]]+\]\((\.{1,2}/[^)#]+)(?:#[^)]*)?\)", text):
+                  rel = m.group(1)
+                  target = (md.parent / rel).resolve()
+                  if not target.exists():
+                      broken.append((str(md), rel))
+          if broken:
+              for src, rel in broken:
+                  print(f"BROKEN LINK: {src} -> {rel}")
+              sys.exit(1)
+          print("All relative Markdown links are valid.")
+          EOF
+
+  rust-checks:
+    name: Rust Checks (active once Cargo.toml exists)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detect Cargo workspace
+        id: cargo
+        shell: pwsh
+        run: |
+          $exists = Test-Path "Cargo.toml"
+          "exists=$exists" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if (-not $exists) {
+            Write-Host "Blueprint-only stage (no Cargo.toml yet) — skipping Rust checks."
+          }
+      - name: Install Rust toolchain
+        if: steps.cargo.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - name: Format check
+        if: steps.cargo.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: steps.cargo.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        if: steps.cargo.outputs.exists == 'true'
+        run: cargo test --workspace

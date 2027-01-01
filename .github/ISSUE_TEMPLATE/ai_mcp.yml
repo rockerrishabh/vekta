@@ -1,0 +1,27 @@
+name: AI Agent / MCP Issue
+description: Report issues with the BYOK AI agent, vision snapshots, or local MCP server
+title: "feat(ai): "
+labels: ["area:ai"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Built-in BYOK Agent
+        - Vision Feedback Loop (snapshots)
+        - Desktop MCP Server (vekta-mcp)
+        - API Key Storage / Privacy
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider / Model (do NOT paste API keys!)
+      placeholder: e.g. OpenAI, Anthropic, Gemini, OpenRouter, Ollama (local)
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+    validations:
+      required: true

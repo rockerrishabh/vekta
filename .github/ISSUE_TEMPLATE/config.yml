@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions, Ideas, RFCs)
+    url: https://github.com/rockerrishabh/vekta/discussions
+    about: Ask questions, share designs, or propose large features/RFCs before opening a PR.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/rockerrishabh/vekta/security/advisories/new
+    about: Please report security vulnerabilities privately — never in a public issue.

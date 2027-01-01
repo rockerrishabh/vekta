@@ -1,0 +1,8 @@
+# Default owners for Vekta
+* @rockerrishabh
+
+# High-impact governance, CI, and architecture paths
+/.github/ @rockerrishabh
+/docs/adr/ @rockerrishabh
+/LICENSE-MIT @rockerrishabh
+/LICENSE-APACHE @rockerrishabh

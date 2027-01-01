@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new feature or Figma parity item
+title: "feat: "
+labels: ["type:feat"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Feature / Problem Statement
+      description: What design workflow does this enable? Reference `docs/FEATURES.md` if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - core / document model
+        - vector / draw
+        - layout (constraints / flex / grid)
+        - typography / color / effects
+        - design systems (components / variables)
+        - prototyping / dev mode
+        - plugins (WASM)
+        - AI agent / MCP
+        - UI / accessibility / i18n
+        - I/O / exports (.vekta / SVG / PDF / raster)
+        - hosting / docs
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope Alignment
+      options:
+        - label: This feature works fully offline without auth, cloud collab, telemetry, or `.fig` import/export.
+          required: true

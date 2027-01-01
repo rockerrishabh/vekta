@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.d
+
+# WebAssembly / Trunk / Build outputs
+/dist/
+/.stage/
+/book/
+/docs/book/book/
+
+# Editors / IDEs
+.vscode/
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local env & secrets (never commit keys!)
+.env
+.env.*
+*.pem
+*.key
+
+# Temporary / benchmark artifacts
+/scratch/
+/tmp/
+*.vekta.autosave
+*.log

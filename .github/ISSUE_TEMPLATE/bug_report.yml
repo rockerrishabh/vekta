@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug or regression in Vekta (Windows or Web)
+title: "fix: "
+labels: ["type:bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: Clear summary of what happened vs. what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Vekta
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows 11 Desktop
+        - Windows 10 Desktop
+        - Web (Chrome / Edge)
+        - Web (Firefox)
+        - Web (Safari)
+        - Linux (future)
+        - macOS (future)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Vekta Version / Commit
+      placeholder: e.g. v0.1.0 or commit hash
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU / Graphics Backend
+      placeholder: e.g. RTX 4060 (WebGPU), Intel Iris Xe (WebGL2 / CPU fallback)
