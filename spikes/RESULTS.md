@@ -15,8 +15,45 @@
 | `S4_effects_parity` | 21 | 9.51 ms | 10.70 ms | 105.1 | 2.14 ms | 2.54 ms | 468.1 | 4.4x |
 | `S5_typography_color` | 30 | 2.41 ms | 3.66 ms | 414.4 | 1.57 ms | 2.02 ms | 637.9 | 1.5x |
 
-### Early Takeaways
-1. **`vello_cpu` is 2.2x–3.6x faster than `tiny-skia`** on pure geometry/fills (`S1`–`S3`), even single-threaded.
-2. **Caveat from `vello_cpu` v0.5.0 crate docs**: complex filter graphs are not yet supported (and can panic), and multi-threaded mode lacks simple filter support.
-3. **Why GPU matters**: Neither single-threaded CPU rasterizer hits 60 FPS (16.6 ms) on `S1_ui_dense` (10k nodes), confirming the need for a GPU primary backend (`wgpu` + `vello`/`vello_gpu` vs `wgpu` + `lyon`/custom shaders vs Skia).
-4. **Upstream discovery**: Linebender now publishes `vello_gpu` sharing `vello_cpu`'s architecture alongside the compute-centric `vello` crate — evaluate it in Track A (#4).
+**Provisional CPU Fallback**: **`vello_cpu`** (2.2x–3.6x faster than `tiny-skia` on `S1`–`S3`). Keep `tiny-skia` as reference diff rasterizer in `spike-cpu`.
+
+---
+
+## Track A — Headless GPU Benchmarks (`wgpu 30.0.2`, NVIDIA GeForce GTX 1650 Ti, Vulkan)
+
+- **Setup**: Windows 11, release profile, `1920x1080`, 1 warmup frame (excluded) + 15 measured retained-scene replay frames synced with `device.poll(Wait)`.
+- **One-time CPU encode / tessellation** reported separately to measure dynamic edit cost alongside steady-state pan/zoom replay.
+- **Note**: `wgpu-lyon` ran **without MSAA** (showing visible non-AA edges vs crisp analytic AA on `vello` / `vello_gpu`) and executed **3 real WGSL post-process passes** on `S4` (`ProgressiveBlur`, `GlassRefraction`, `NoiseTexture`).
+
+| Scene | Nodes | `wgpu-lyon` p50 (FPS) · tess | `vello_gpu` p50 (FPS) · encode | `wgpu-vello` p50 (FPS) · encode |
+| :--- | ---: | ---: | ---: | ---: |
+| `S1_ui_dense` | 10,000 | **0.52 ms** (1,422) · 98.7 ms | 3.60 ms (266) · 103.2 ms | 5.64 ms (168) · **28.5 ms** |
+| `S2_ui_stress` | 50,000 | **0.96 ms** (1,033) · 315.0 ms | 9.50 ms (101) · 283.8 ms | 9.49 ms (106) · **83.3 ms** |
+| `S3_vector_complex` | 400 | **0.45 ms** (1,963) · 19.0 ms | 4.79 ms (203) · 29.9 ms | 4.77 ms (204) · **0.9 ms** |
+| `S4_effects_parity` | 21 | **0.62 ms** (1,046) · 0.3 ms (3 WGSL fx) | 1.74 ms (540) · 0.8 ms | 3.94 ms (255) · 0.1 ms |
+| `S5_typography_color` | 30 | **0.24 ms** (3,400) · 0.2 ms | 1.45 ms (665) · 0.4 ms | 4.47 ms (225) · 0.1 ms |
+
+### Real Trade-offs Uncovered
+1. **`wgpu-lyon` + custom WGSL (`effects.wgsl`)**
+   - **Pros**: **7x–10x faster retained replay** (well under 1 ms even at 50k nodes), **WebGL2-safe** (zero compute shaders), proven working `ProgressiveBlur` / `GlassRefraction` / `NoiseTexture` WGSL passes at **0.62 ms total**.
+   - **Cons**: No built-in analytic AA (needs MSAA 4x/8x or SDF/analytic coverage), clipping/masks, gradients, blend modes, or glyphs — more renderer code to build & maintain.
+2. **`wgpu-vello` (`vello 0.12.1`, compute-centric)**
+   - **Pros**: **3.5x–33x faster full-scene re-encode** (`0.9 ms` on `S3` complex Béziers vs `19.0 ms` lyon / `29.9 ms` `vello_gpu`), razor-sharp analytic AA & vector fidelity out of the box, native gradients/clips/blends.
+   - **Cons**: **Requires compute shaders (WebGPU only — no WebGL2)**; custom WGSL passes still needed for `ProgressiveBlur` / `GlassRefraction` / `NoiseTexture`.
+3. **`vello_gpu` (`0.5.0`, Sparse Strips)**
+   - **Pros**: **Built-in `webgl` GLSL feature** for WebGL2, shares architecture & code with `vello_cpu` fallback, includes `blurred_rounded_rect`, `gradient_sweep`, `text`, and `full_image_support`.
+   - **Cons**: Slowest dynamic re-encode (`29.9 ms` on `S3`, `103.2 ms` on `S1`), and upstream explicitly marks **mask layers & complex filter graphs** unsupported (will panic) in `v0.5.0`.
+4. **Shared `wgpu` version finding**: Both `vello 0.12.1` and `vello_gpu 0.5.0` currently depend on **`wgpu 30.0.x`** (one major behind `wgpu 31.0.1`). Aligning the workspace on `wgpu 30` eliminates duplicate GPU stacks.
+
+---
+
+## Track A — Skia Viability Check (`skia-safe 0.159.0` + CanvasKit/WASM)
+
+- Default features: `[binary-cache, embed-icudtl, pdf, jpeg]` — downloads large prebuilt C++ Skia binary + embedded ICU table.
+- Web requires a separate JS/CanvasKit WASM runtime (**dual-backend drift**, extra JS interop, larger bundle).
+- **Verdict**: **Defer / Skip** unless pure-Rust `wgpu` finalists hit a hard blocker in Step 2 (interactive WebGPU/WebGL2) or text/effects parity.
+
+---
+
+## Recommended Next Step (Track A Step 2)
+Build the live **`winit` + `trunk` WebGPU/WebGL2** interactive pan/zoom demo for the **top 2 finalists** (`wgpu-vello` vs `wgpu-lyon` + MSAA / hybrid compositing with our WGSL effects passes, or `vello_gpu` for WebGL2!), and compare real WASM gzipped bundle sizes + Chrome WebGPU/WebGL2 frame pacing alongside the **text stack spike** (`parley 0.14.0` vs `cosmic-text 0.19.0`).

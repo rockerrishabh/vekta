@@ -1,0 +1,18 @@
+[package]
+name = "spike-wgpu-vello"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+png = "0.18.1"
+pollster = "1.0.3"
+serde_json = "1.0.158"
+spike-scenes = { version = "0.1.0", path = "../spike-scenes" }
+vello = "0.12.1"
+wgpu = "30"
+
+[lints]
+workspace = true
