@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["spikes/spike-scenes", "spikes/spike-cpu"]
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rockerrishabh/vekta"
+authors = ["Rishabh Kumar <admin@rockerrishabh.me>"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
