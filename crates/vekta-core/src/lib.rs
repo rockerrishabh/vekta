@@ -52,9 +52,48 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    /// Return a rectangle with non-negative width and height.
+    pub fn normalized(self) -> Self {
+        let x = if self.w < 0.0 {
+            self.x + self.w
+        } else {
+            self.x
+        };
+        let y = if self.h < 0.0 {
+            self.y + self.h
+        } else {
+            self.y
+        };
+        Self {
+            x,
+            y,
+            w: self.w.abs(),
+            h: self.h.abs(),
+        }
+    }
+
     /// Test whether point `(px, py)` lies inside the rectangle.
     pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        let r = self.normalized();
+        px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+    }
+
+    /// Test whether two rectangles overlap (inclusive of touching edges).
+    pub fn intersects(self, other: Self) -> bool {
+        let a = self.normalized();
+        let b = other.normalized();
+        a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y
+    }
+
+    /// Compute the smallest rectangle enclosing both `self` and `other`.
+    pub fn union(self, other: Self) -> Self {
+        let a = self.normalized();
+        let b = other.normalized();
+        let min_x = a.x.min(b.x);
+        let min_y = a.y.min(b.y);
+        let max_x = (a.x + a.w).max(b.x + b.w);
+        let max_y = (a.y + a.h).max(b.y + b.h);
+        Self::new(min_x, min_y, max_x - min_x, max_y - min_y)
     }
 }
 
@@ -264,6 +303,30 @@ impl Document {
         }
         None
     }
+
+    /// All visible, unlocked root nodes intersecting a marquee rectangle (back-to-front).
+    pub fn hit_test_rect(&self, marquee: Rect) -> Vec<NodeId> {
+        let target = marquee.normalized();
+        self.active_roots()
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.nodes
+                    .get(*id)
+                    .is_some_and(|n| n.visible && !n.locked && n.bounds.intersects(target))
+            })
+            .collect()
+    }
+
+    /// Union bounding rectangle enclosing all existing nodes in `selected`.
+    pub fn selection_bounds(&self, selected: &[NodeId]) -> Option<Rect> {
+        let mut iter = selected.iter().filter_map(|id| self.nodes.get(*id));
+        let mut acc = iter.next()?.bounds.normalized();
+        for node in iter {
+            acc = acc.union(node.bounds);
+        }
+        Some(acc)
+    }
 }
 
 /// High-level mutation commands routed through [`CommandBus`].
@@ -422,6 +485,37 @@ impl CommandBus {
         Ok(created)
     }
 
+    /// Execute multiple commands atomically inside a single undoable transaction.
+    pub fn execute_batch(
+        &mut self,
+        doc: &mut Document,
+        label: impl Into<String>,
+        commands: Vec<Command>,
+    ) -> Result<Vec<NodeId>, CoreError> {
+        let mut patches = Vec::new();
+        let mut created = Vec::new();
+        for cmd in commands {
+            match apply_command(doc, cmd, &mut patches) {
+                Ok(Some(id)) => created.push(id),
+                Ok(None) => {}
+                Err(err) => {
+                    for patch in patches.iter_mut().rev() {
+                        apply_inverse_patch(doc, patch);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if !patches.is_empty() {
+            self.undo_stack.push(Transaction {
+                label: label.into(),
+                patches,
+            });
+            self.redo_stack.clear();
+        }
+        Ok(created)
+    }
+
     /// Number of available undo steps.
     pub fn undo_len(&self) -> usize {
         self.undo_stack.len()
@@ -434,8 +528,8 @@ impl CommandBus {
 
     /// Revert the most recent transaction using exact inverse deltas.
     pub fn undo(&mut self, doc: &mut Document) -> Result<String, CoreError> {
-        let tx = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
-        for patch in tx.patches.iter().rev() {
+        let mut tx = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
+        for patch in tx.patches.iter_mut().rev() {
             apply_inverse_patch(doc, patch);
         }
         let label = tx.label.clone();
@@ -445,8 +539,8 @@ impl CommandBus {
 
     /// Re-apply the most recently undone transaction.
     pub fn redo(&mut self, doc: &mut Document) -> Result<String, CoreError> {
-        let tx = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
-        for patch in &tx.patches {
+        let mut tx = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
+        for patch in &mut tx.patches {
             apply_forward_patch(doc, patch);
         }
         let label = tx.label.clone();
@@ -585,7 +679,7 @@ fn apply_command(
     }
 }
 
-fn apply_forward_patch(doc: &mut Document, patch: &Patch) {
+fn apply_forward_patch(doc: &mut Document, patch: &mut Patch) {
     match patch {
         Patch::InsertRoot {
             page,
@@ -593,15 +687,11 @@ fn apply_forward_patch(doc: &mut Document, patch: &Patch) {
             id,
             node,
         } => {
-            doc.nodes.insert(node.clone());
-            // Re-insert keeping deterministic order if slot keys differ isn't needed for Remove/Insert
-            // unless we retain exact key; track via swap below.
-            let _ = id;
-            if let Some(p) = doc.pages.get_mut(*page)
-                && let Some((last_id, _)) = doc.nodes.iter().last()
-            {
+            let new_id = doc.nodes.insert(node.clone());
+            *id = new_id;
+            if let Some(p) = doc.pages.get_mut(*page) {
                 let pos = (*index).min(p.roots.len());
-                p.roots.insert(pos, last_id);
+                p.roots.insert(pos, new_id);
             }
         }
         Patch::RemoveRoot { page, id, .. } => {
@@ -650,7 +740,7 @@ fn apply_forward_patch(doc: &mut Document, patch: &Patch) {
     }
 }
 
-fn apply_inverse_patch(doc: &mut Document, patch: &Patch) {
+fn apply_inverse_patch(doc: &mut Document, patch: &mut Patch) {
     match patch {
         Patch::InsertRoot { page, id, .. } => {
             doc.nodes.remove(*id);
@@ -659,9 +749,13 @@ fn apply_inverse_patch(doc: &mut Document, patch: &Patch) {
             }
         }
         Patch::RemoveRoot {
-            page, index, node, ..
+            page,
+            index,
+            id,
+            node,
         } => {
             let new_id = doc.nodes.insert(node.clone());
+            *id = new_id;
             if let Some(p) = doc.pages.get_mut(*page) {
                 let pos = (*index).min(p.roots.len());
                 p.roots.insert(pos, new_id);
@@ -765,5 +859,72 @@ mod tests {
 
         bus.undo(&mut doc).expect("undo");
         assert!(doc.active_roots().is_empty());
+    }
+
+    #[test]
+    fn hit_test_rect_and_selection_bounds() {
+        let doc = Document::starter();
+        let roots = doc.active_roots();
+        // Starter has Hero Frame (140,90,720,440), Accent Card (190,145,260,180),
+        // Glow Orb (500,175,240,240), Pill Button (190,365,210,48).
+        let hits = doc.hit_test_rect(Rect::new(420.0, 220.0, -250.0, -100.0));
+        assert!(hits.contains(&roots[0]));
+        assert!(hits.contains(&roots[1]));
+        assert!(!hits.contains(&roots[2]));
+
+        let sel_bounds = doc
+            .selection_bounds(&[roots[1], roots[2]])
+            .expect("union bounds");
+        assert_eq!(sel_bounds, Rect::new(190.0, 145.0, 550.0, 270.0));
+    }
+
+    #[test]
+    fn command_bus_batch_undo_redo_move_and_delete() {
+        let mut doc = Document::starter();
+        let mut bus = CommandBus::new();
+        let a = doc.active_roots()[1];
+        let b = doc.active_roots()[2];
+        let orig_a = doc.nodes[a].bounds;
+        let orig_b = doc.nodes[b].bounds;
+        let moved_a = Rect::new(orig_a.x + 25.0, orig_a.y + 10.0, orig_a.w, orig_a.h);
+        let moved_b = Rect::new(orig_b.x + 25.0, orig_b.y + 10.0, orig_b.w, orig_b.h);
+
+        bus.execute_batch(
+            &mut doc,
+            "Move 2",
+            vec![
+                Command::SetBounds {
+                    id: a,
+                    bounds: moved_a,
+                },
+                Command::SetBounds {
+                    id: b,
+                    bounds: moved_b,
+                },
+            ],
+        )
+        .expect("batch move");
+        assert_eq!(bus.undo_len(), 1);
+        assert_eq!(doc.nodes[a].bounds, moved_a);
+        assert_eq!(doc.nodes[b].bounds, moved_b);
+
+        bus.undo(&mut doc).expect("undo move");
+        assert_eq!(doc.nodes[a].bounds, orig_a);
+        assert_eq!(doc.nodes[b].bounds, orig_b);
+
+        let before_del = doc.active_roots().len();
+        bus.execute_batch(
+            &mut doc,
+            "Delete 2",
+            vec![Command::DeleteNode { id: b }, Command::DeleteNode { id: a }],
+        )
+        .expect("batch delete");
+        assert_eq!(doc.active_roots().len(), before_del - 2);
+
+        bus.undo(&mut doc).expect("undo delete");
+        assert_eq!(doc.active_roots().len(), before_del);
+
+        bus.redo(&mut doc).expect("redo delete");
+        assert_eq!(doc.active_roots().len(), before_del - 2);
     }
 }

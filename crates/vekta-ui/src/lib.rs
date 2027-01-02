@@ -8,8 +8,8 @@
 use eframe::egui;
 use vekta_color::Color;
 use vekta_core::{Command, CommandBus, Document, NodeId, NodeKind, Rect};
-use vekta_render::{Camera, RenderOverlays, VelloCpuRenderer, VelloGpuRenderer, wgpu};
-use vekta_tools::{DragState, Tool};
+use vekta_render::{Camera, PenPreview, RenderOverlays, VelloCpuRenderer, VelloGpuRenderer, wgpu};
+use vekta_tools::{DragState, PenDraft, ResizeHandle, Tool, scale_rect_within};
 use web_time::Instant;
 
 /// Editor color theme (`ADR-0009`).
@@ -30,6 +30,7 @@ fn tr(key: &str) -> &'static str {
         "tool.frame" => "Frame (F)",
         "tool.rect" => "Rect (R)",
         "tool.ellipse" => "Ellipse (O)",
+        "tool.pen" => "Pen (P)",
         "tool.hand" => "Hand (H)",
         "action.undo" => "Undo",
         "action.redo" => "Redo",
@@ -63,7 +64,8 @@ pub struct VektaApp {
     camera: Camera,
     tool: Tool,
     drag: DragState,
-    selected: Option<NodeId>,
+    selected: Vec<NodeId>,
+    pen_draft: Option<PenDraft>,
     theme: EditorTheme,
     layer_filter: String,
     palette_open: bool,
@@ -90,7 +92,8 @@ impl VektaApp {
             camera: Camera::default(),
             tool: Tool::Select,
             drag: DragState::None,
-            selected: None,
+            selected: Vec::new(),
+            pen_draft: None,
             theme: EditorTheme::Dark,
             layer_filter: String::new(),
             palette_open: false,
@@ -127,6 +130,85 @@ impl VektaApp {
         }
     }
 
+    fn is_selected(&self, id: NodeId) -> bool {
+        self.selected.contains(&id)
+    }
+
+    fn select_only(&mut self, id: NodeId) {
+        self.selected.clear();
+        self.selected.push(id);
+    }
+
+    fn toggle_select(&mut self, id: NodeId) {
+        if let Some(pos) = self.selected.iter().position(|&s| s == id) {
+            self.selected.remove(pos);
+        } else {
+            self.selected.push(id);
+        }
+    }
+
+    fn prune_selection(&mut self) {
+        self.selected.retain(|id| self.doc.nodes.contains_key(*id));
+    }
+
+    fn set_tool(&mut self, tool: Tool) {
+        if self.tool == Tool::Pen && tool != Tool::Pen {
+            self.pen_draft = None;
+            if matches!(self.drag, DragState::PenHandle) {
+                self.drag = DragState::None;
+            }
+        }
+        self.tool = tool;
+    }
+
+    fn commit_pen_draft(&mut self) {
+        let Some(draft) = self.pen_draft.take() else {
+            return;
+        };
+        if let Some(node) = draft.build_node(self.doc.nodes.len()) {
+            let name = node.name.clone();
+            if let Ok(Some(id)) = self.bus.execute(
+                &mut self.doc,
+                format!("Create {name}"),
+                Command::CreateNode { node },
+            ) {
+                self.select_only(id);
+                self.tool = Tool::Select;
+                self.status = format!("Created {name}");
+            }
+        } else {
+            self.status = "Pen path cancelled (need 2+ points)".to_string();
+        }
+        if matches!(self.drag, DragState::PenHandle) {
+            self.drag = DragState::None;
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        self.prune_selection();
+        if self.selected.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.selected);
+        let count = ids.len();
+        let cmds = ids
+            .into_iter()
+            .map(|id| Command::DeleteNode { id })
+            .collect();
+        let label = if count == 1 {
+            "Delete".to_string()
+        } else {
+            format!("Delete {count} layers")
+        };
+        if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+            self.status = if count == 1 {
+                "Deleted layer".to_string()
+            } else {
+                format!("Deleted {count} layers")
+            };
+        }
+    }
+
     fn apply_theme(&self, ctx: &egui::Context) {
         let mut visuals = match self.theme {
             EditorTheme::Dark => egui::Visuals::dark(),
@@ -159,23 +241,44 @@ impl VektaApp {
                 }
             }
             if !ctx.egui_wants_keyboard_input() {
-                if i.key_pressed(egui::Key::V) {
-                    self.tool = Tool::Select;
+                if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                    self.selected = self
+                        .doc
+                        .active_roots()
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            self.doc
+                                .nodes
+                                .get(*id)
+                                .is_some_and(|n| n.visible && !n.locked)
+                        })
+                        .collect();
+                    self.status = format!("Selected {} layers", self.selected.len());
+                } else if i.key_pressed(egui::Key::V) {
+                    self.set_tool(Tool::Select);
                 } else if i.key_pressed(egui::Key::F) {
-                    self.tool = Tool::Frame;
+                    self.set_tool(Tool::Frame);
                 } else if i.key_pressed(egui::Key::R) {
-                    self.tool = Tool::Rect;
+                    self.set_tool(Tool::Rect);
                 } else if i.key_pressed(egui::Key::O) {
-                    self.tool = Tool::Ellipse;
+                    self.set_tool(Tool::Ellipse);
+                } else if i.key_pressed(egui::Key::P) {
+                    self.set_tool(Tool::Pen);
                 } else if i.key_pressed(egui::Key::H) {
-                    self.tool = Tool::Hand;
-                } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-                    && let Some(id) = self.selected.take()
-                {
-                    let _ = self
-                        .bus
-                        .execute(&mut self.doc, "Delete", Command::DeleteNode { id });
-                    self.status = "Deleted layer".to_string();
+                    self.set_tool(Tool::Hand);
+                } else if i.key_pressed(egui::Key::Enter) && self.pen_draft.is_some() {
+                    self.commit_pen_draft();
+                } else if i.key_pressed(egui::Key::Escape) {
+                    if self.pen_draft.take().is_some() {
+                        self.drag = DragState::None;
+                        self.tool = Tool::Select;
+                        self.status = "Cancelled Pen path".to_string();
+                    } else {
+                        self.selected.clear();
+                    }
+                } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+                    self.delete_selected();
                 }
             }
         });
@@ -183,23 +286,20 @@ impl VektaApp {
 
     fn do_undo(&mut self) {
         if let Ok(label) = self.bus.undo(&mut self.doc) {
-            if let Some(id) = self.selected
-                && !self.doc.nodes.contains_key(id)
-            {
-                self.selected = None;
-            }
+            self.prune_selection();
             self.status = format!("Undo: {label}");
         }
     }
 
     fn do_redo(&mut self) {
         if let Ok(label) = self.bus.redo(&mut self.doc) {
+            self.prune_selection();
             self.status = format!("Redo: {label}");
         }
     }
 
     fn draft_rect(&self) -> Option<Rect> {
-        match self.drag {
+        match &self.drag {
             DragState::Create {
                 start_wx,
                 start_wy,
@@ -207,13 +307,57 @@ impl VektaApp {
                 cur_wy,
                 ..
             } => {
-                let x = start_wx.min(cur_wx);
-                let y = start_wy.min(cur_wy);
-                let w = (cur_wx - start_wx).abs();
-                let h = (cur_wy - start_wy).abs();
+                let x = start_wx.min(*cur_wx);
+                let y = start_wy.min(*cur_wy);
+                let w = (*cur_wx - *start_wx).abs();
+                let h = (*cur_wy - *start_wy).abs();
                 Some(Rect::new(x, y, w, h))
             }
             _ => None,
+        }
+    }
+
+    fn marquee_rect(&self) -> Option<Rect> {
+        match &self.drag {
+            DragState::Marquee {
+                start_wx,
+                start_wy,
+                cur_wx,
+                cur_wy,
+                ..
+            } => Some(Rect::new(
+                *start_wx,
+                *start_wy,
+                *cur_wx - *start_wx,
+                *cur_wy - *start_wy,
+            )),
+            _ => None,
+        }
+    }
+
+    fn pen_preview(&self) -> Option<PenPreview> {
+        let draft = self.pen_draft.as_ref()?;
+        if draft.is_empty() {
+            return None;
+        }
+        let snap_radius = 10.0 / self.camera.zoom;
+        let snap_close = draft
+            .cursor
+            .is_some_and(|(cx, cy)| draft.can_close_at(cx, cy, snap_radius));
+        Some(PenPreview {
+            network: draft.network.clone(),
+            cursor: draft.cursor,
+            pending_out_tangent: draft.pending_out_tangent,
+            snap_close,
+        })
+    }
+
+    fn handle_cursor_icon(handle: ResizeHandle) -> egui::CursorIcon {
+        match handle {
+            ResizeHandle::NorthWest | ResizeHandle::SouthEast => egui::CursorIcon::ResizeNwSe,
+            ResizeHandle::NorthEast | ResizeHandle::SouthWest => egui::CursorIcon::ResizeNeSw,
+            ResizeHandle::North | ResizeHandle::South => egui::CursorIcon::ResizeVertical,
+            ResizeHandle::East | ResizeHandle::West => egui::CursorIcon::ResizeHorizontal,
         }
     }
 
@@ -223,15 +367,35 @@ impl VektaApp {
         let ppp = ui.ctx().pixels_per_point();
         let width_px = (rect.width() * ppp).round().max(1.0) as u32;
         let height_px = (rect.height() * ppp).round().max(1.0) as u32;
+        let handle_hit_world = 7.0 / self.camera.zoom;
+        let snap_radius_world = 10.0 / self.camera.zoom;
+        let shift = ui.ctx().input(|i| i.modifiers.shift);
 
-        // Pointer zoom
-        if resp.hovered() {
-            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1
-                && let Some(pos) = ui.ctx().pointer_hover_pos()
+        // Hover updates (cursor icon + Pen rubber-band preview)
+        if resp.hovered()
+            && let Some(pos) = ui.ctx().pointer_hover_pos()
+        {
+            let sx = (pos.x - rect.min.x) * ppp;
+            let sy = (pos.y - rect.min.y) * ppp;
+            let (wx, wy) = self.camera.screen_to_world(sx, sy);
+
+            if self.tool == Tool::Pen {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                if let Some(draft) = self.pen_draft.as_mut() {
+                    draft.cursor = Some((wx, wy));
+                }
+            } else if self.tool == Tool::Select
+                && matches!(self.drag, DragState::None)
+                && let Some(bounds) = self.doc.selection_bounds(&self.selected)
+                && let Some(handle) = ResizeHandle::hit_test(bounds, wx, wy, handle_hit_world)
             {
-                let sx = (pos.x - rect.min.x) * ppp;
-                let sy = (pos.y - rect.min.y) * ppp;
+                ui.ctx().set_cursor_icon(Self::handle_cursor_icon(handle));
+            } else if self.tool == Tool::Hand || matches!(self.drag, DragState::Pan { .. }) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+
+            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
                 self.camera.zoom_at(sx, sy, (1.003_f32).powf(scroll));
             }
         }
@@ -251,19 +415,59 @@ impl VektaApp {
                     last_x: sx,
                     last_y: sy,
                 };
+            } else if self.tool == Tool::Pen {
+                let draft = self.pen_draft.get_or_insert_with(PenDraft::new);
+                if draft.add_or_close_point(wx, wy, snap_radius_world) {
+                    self.commit_pen_draft();
+                } else {
+                    self.drag = DragState::PenHandle;
+                }
             } else if self.tool == Tool::Select {
-                if let Some(id) = self.doc.hit_test(wx, wy) {
-                    self.selected = Some(id);
-                    let orig = self.doc.nodes[id].bounds;
-                    self.drag = DragState::MoveNode {
-                        id,
-                        orig,
+                if let Some(orig_group) = self.doc.selection_bounds(&self.selected)
+                    && let Some(handle) =
+                        ResizeHandle::hit_test(orig_group, wx, wy, handle_hit_world)
+                {
+                    let items = self
+                        .selected
+                        .iter()
+                        .filter_map(|&id| self.doc.nodes.get(id).map(|n| (id, n.bounds)))
+                        .collect();
+                    self.drag = DragState::Resize {
+                        handle,
+                        orig_group,
+                        items,
+                        start_wx: wx,
+                        start_wy: wy,
+                    };
+                } else if let Some(id) = self.doc.hit_test(wx, wy) {
+                    if !self.is_selected(id) {
+                        if shift {
+                            self.toggle_select(id);
+                        } else {
+                            self.select_only(id);
+                        }
+                    }
+                    let items = self
+                        .selected
+                        .iter()
+                        .filter_map(|&sid| self.doc.nodes.get(sid).map(|n| (sid, n.bounds)))
+                        .collect();
+                    self.drag = DragState::MoveSelection {
+                        items,
                         start_wx: wx,
                         start_wy: wy,
                     };
                 } else {
-                    self.selected = None;
-                    self.drag = DragState::None;
+                    if !shift {
+                        self.selected.clear();
+                    }
+                    self.drag = DragState::Marquee {
+                        start_wx: wx,
+                        start_wy: wy,
+                        cur_wx: wx,
+                        cur_wy: wy,
+                        additive: shift,
+                    };
                 }
             } else {
                 self.drag = DragState::Create {
@@ -276,15 +480,40 @@ impl VektaApp {
             }
         }
 
-        // Single click selection
+        // Single click interaction (select / shift-select / Pen point placement)
         if resp.clicked()
-            && self.tool == Tool::Select
+            && !matches!(self.drag, DragState::PenHandle)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let (wx, wy) = self
                 .camera
                 .screen_to_world((pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp);
-            self.selected = self.doc.hit_test(wx, wy);
+            match self.tool {
+                Tool::Select => {
+                    if let Some(id) = self.doc.hit_test(wx, wy) {
+                        if shift {
+                            self.toggle_select(id);
+                        } else {
+                            self.select_only(id);
+                        }
+                    } else if !shift {
+                        self.selected.clear();
+                    }
+                }
+                Tool::Pen => {
+                    let draft = self.pen_draft.get_or_insert_with(PenDraft::new);
+                    if draft.add_or_close_point(wx, wy, snap_radius_world) {
+                        self.commit_pen_draft();
+                    } else {
+                        draft.finish_handle_drag();
+                        self.status = format!(
+                            "Pen: {} point(s) · click start to close · Enter commit · Esc cancel",
+                            draft.network.vertices.len()
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
 
         // Active drag update
@@ -301,21 +530,73 @@ impl VektaApp {
                     *last_x = sx;
                     *last_y = sy;
                 }
-                DragState::MoveNode {
-                    id,
-                    orig,
+                DragState::MoveSelection {
+                    items,
                     start_wx,
                     start_wy,
                 } => {
                     let dx = wx - *start_wx;
                     let dy = wy - *start_wy;
-                    if let Some(n) = self.doc.nodes.get_mut(*id) {
-                        n.bounds = Rect::new(orig.x + dx, orig.y + dy, orig.w, orig.h);
+                    for (id, orig) in items.iter() {
+                        if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            n.bounds = Rect::new(orig.x + dx, orig.y + dy, orig.w, orig.h);
+                        }
+                    }
+                }
+                DragState::Resize {
+                    handle,
+                    orig_group,
+                    items,
+                    start_wx,
+                    start_wy,
+                } => {
+                    ui.ctx().set_cursor_icon(Self::handle_cursor_icon(*handle));
+                    let new_group =
+                        handle.apply_delta(*orig_group, wx - *start_wx, wy - *start_wy, 4.0);
+                    for (id, orig) in items.iter() {
+                        if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            n.bounds = if items.len() == 1 {
+                                new_group
+                            } else {
+                                scale_rect_within(*orig, *orig_group, new_group)
+                            };
+                        }
+                    }
+                }
+                DragState::Marquee {
+                    start_wx,
+                    start_wy,
+                    cur_wx,
+                    cur_wy,
+                    additive,
+                } => {
+                    *cur_wx = wx;
+                    *cur_wy = wy;
+                    let hits = self.doc.hit_test_rect(Rect::new(
+                        *start_wx,
+                        *start_wy,
+                        *cur_wx - *start_wx,
+                        *cur_wy - *start_wy,
+                    ));
+                    if *additive {
+                        for id in hits {
+                            if !self.selected.contains(&id) {
+                                self.selected.push(id);
+                            }
+                        }
+                    } else {
+                        self.selected = hits;
                     }
                 }
                 DragState::Create { cur_wx, cur_wy, .. } => {
                     *cur_wx = wx;
                     *cur_wy = wy;
+                }
+                DragState::PenHandle => {
+                    if let Some(draft) = self.pen_draft.as_mut() {
+                        draft.set_drag_handle(wx, wy);
+                        draft.cursor = Some((wx, wy));
+                    }
                 }
                 DragState::None => {}
             }
@@ -325,21 +606,61 @@ impl VektaApp {
         if resp.drag_stopped() {
             let prev = std::mem::replace(&mut self.drag, DragState::None);
             match prev {
-                DragState::MoveNode { id, orig, .. } => {
-                    if let Some(n) = self.doc.nodes.get_mut(id) {
-                        let final_bounds = n.bounds;
-                        // Restore orig first so CommandBus records exact inverse delta
-                        n.bounds = orig;
-                        let _ = self.bus.execute(
-                            &mut self.doc,
-                            "Move",
-                            Command::SetBounds {
-                                id,
+                DragState::MoveSelection { items, .. } => {
+                    let mut cmds = Vec::with_capacity(items.len());
+                    for (id, orig) in &items {
+                        if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            let final_bounds = n.bounds;
+                            // Restore orig first so CommandBus records exact inverse delta
+                            n.bounds = *orig;
+                            cmds.push(Command::SetBounds {
+                                id: *id,
                                 bounds: final_bounds,
-                            },
-                        );
-                        self.status = format!("Moved {}", self.doc.nodes[id].name);
+                            });
+                        }
                     }
+                    let count = cmds.len();
+                    let label = if count == 1 {
+                        "Move".to_string()
+                    } else {
+                        format!("Move {count} layers")
+                    };
+                    if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+                        self.status = if count == 1 {
+                            format!("Moved {}", self.doc.nodes[items[0].0].name)
+                        } else {
+                            format!("Moved {count} layers")
+                        };
+                    }
+                }
+                DragState::Resize { items, .. } => {
+                    let mut cmds = Vec::with_capacity(items.len());
+                    for (id, orig) in &items {
+                        if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            let final_bounds = n.bounds;
+                            n.bounds = *orig;
+                            cmds.push(Command::SetBounds {
+                                id: *id,
+                                bounds: final_bounds,
+                            });
+                        }
+                    }
+                    let count = cmds.len();
+                    let label = if count == 1 {
+                        "Resize".to_string()
+                    } else {
+                        format!("Resize {count} layers")
+                    };
+                    if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+                        self.status = if count == 1 {
+                            format!("Resized {}", self.doc.nodes[items[0].0].name)
+                        } else {
+                            format!("Resized {count} layers")
+                        };
+                    }
+                }
+                DragState::Marquee { .. } => {
+                    self.status = format!("Selected {} layer(s)", self.selected.len());
                 }
                 DragState::Create {
                     tool,
@@ -360,10 +681,19 @@ impl VektaApp {
                             format!("Create {name}"),
                             Command::CreateNode { node },
                         ) {
-                            self.selected = Some(id);
+                            self.select_only(id);
                             self.tool = Tool::Select;
                             self.status = format!("Created {name}");
                         }
+                    }
+                }
+                DragState::PenHandle => {
+                    if let Some(draft) = self.pen_draft.as_mut() {
+                        draft.finish_handle_drag();
+                        self.status = format!(
+                            "Pen: {} point(s) · click start to close · Enter commit · Esc cancel",
+                            draft.network.vertices.len()
+                        );
                     }
                 }
                 _ => {}
@@ -371,8 +701,10 @@ impl VektaApp {
         }
 
         let overlays = RenderOverlays {
-            selected: self.selected,
+            selected: self.selected.clone(),
             draft_rect: self.draft_rect(),
+            marquee_rect: self.marquee_rect(),
+            pen_preview: self.pen_preview(),
         };
 
         let tex_id = match &mut self.backend {
@@ -469,10 +801,22 @@ impl eframe::App for VektaApp {
                     (Tool::Frame, "tool.frame"),
                     (Tool::Rect, "tool.rect"),
                     (Tool::Ellipse, "tool.ellipse"),
+                    (Tool::Pen, "tool.pen"),
                     (Tool::Hand, "tool.hand"),
                 ] {
                     if ui.selectable_label(self.tool == t, tr(key)).clicked() {
-                        self.tool = t;
+                        self.set_tool(t);
+                    }
+                }
+                if self.pen_draft.as_ref().is_some_and(|d| !d.is_empty()) {
+                    ui.separator();
+                    if ui.button("Commit Path (Enter)").clicked() {
+                        self.commit_pen_draft();
+                    }
+                    if ui.button("Cancel (Esc)").clicked() {
+                        self.pen_draft = None;
+                        self.drag = DragState::None;
+                        self.tool = Tool::Select;
                     }
                 }
                 ui.separator();
@@ -515,8 +859,9 @@ impl eframe::App for VektaApp {
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!(
-                        "{} nodes · undo:{} redo:{}",
+                        "{} nodes · {} sel · undo:{} redo:{}",
                         self.doc.nodes.len(),
+                        self.selected.len(),
                         self.bus.undo_len(),
                         self.bus.redo_len()
                     ));
@@ -544,6 +889,7 @@ impl eframe::App for VektaApp {
                         })
                     })
                     .collect();
+                let shift = ui.ctx().input(|i| i.modifiers.shift);
                 egui::ScrollArea::vertical().show_rows(ui, 22.0, ids.len(), |ui, range| {
                     for pos in range {
                         let id = ids[pos];
@@ -554,11 +900,12 @@ impl eframe::App for VektaApp {
                         let mut vis = node.visible;
                         let mut locked = node.locked;
                         ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(self.selected == Some(id), name)
-                                .clicked()
-                            {
-                                self.selected = Some(id);
+                            if ui.selectable_label(self.is_selected(id), name).clicked() {
+                                if shift {
+                                    self.toggle_select(id);
+                                } else {
+                                    self.select_only(id);
+                                }
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -590,7 +937,9 @@ impl eframe::App for VektaApp {
             .show(ui, |ui| {
                 ui.heading(tr("panel.design"));
                 ui.separator();
-                if let Some(id) = self.selected
+                self.prune_selection();
+                if self.selected.len() == 1
+                    && let Some(&id) = self.selected.first()
                     && let Some(node) = self.doc.nodes.get(id)
                 {
                     let mut name = node.name.clone();
@@ -693,15 +1042,105 @@ impl eframe::App for VektaApp {
                         });
                     ui.separator();
                     if ui.button(tr("action.delete")).clicked() {
-                        let _ = self
-                            .bus
-                            .execute(&mut self.doc, "Delete", Command::DeleteNode { id });
-                        self.selected = None;
+                        self.delete_selected();
+                    }
+                } else if self.selected.len() > 1 {
+                    let count = self.selected.len();
+                    ui.strong(format!("{count} layers selected"));
+                    ui.separator();
+                    if let Some(group) = self.doc.selection_bounds(&self.selected) {
+                        let mut b = group;
+                        let mut changed = false;
+                        egui::CollapsingHeader::new(tr("section.position"))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                egui::Grid::new("multi_bounds_grid")
+                                    .num_columns(4)
+                                    .show(ui, |ui| {
+                                        ui.label("X");
+                                        changed |= ui.add(egui::DragValue::new(&mut b.x)).changed();
+                                        ui.label("Y");
+                                        changed |= ui.add(egui::DragValue::new(&mut b.y)).changed();
+                                        ui.end_row();
+                                        ui.label("W");
+                                        changed |= ui
+                                            .add(egui::DragValue::new(&mut b.w).range(1.0..=8192.0))
+                                            .changed();
+                                        ui.label("H");
+                                        changed |= ui
+                                            .add(egui::DragValue::new(&mut b.h).range(1.0..=8192.0))
+                                            .changed();
+                                        ui.end_row();
+                                    });
+                            });
+                        if changed {
+                            let cmds = self
+                                .selected
+                                .iter()
+                                .filter_map(|&id| {
+                                    let orig = self.doc.nodes.get(id)?.bounds;
+                                    Some(Command::SetBounds {
+                                        id,
+                                        bounds: scale_rect_within(orig, group, b),
+                                    })
+                                })
+                                .collect();
+                            let _ =
+                                self.bus
+                                    .execute_batch(&mut self.doc, "Transform Selection", cmds);
+                        }
+                    }
+                    let first_fill = self
+                        .selected
+                        .first()
+                        .and_then(|id| self.doc.nodes.get(*id))
+                        .and_then(|n| n.fill)
+                        .unwrap_or(Color::WHITE)
+                        .to_srgb_u8();
+                    let mut rgba = [
+                        f32::from(first_fill[0]) / 255.0,
+                        f32::from(first_fill[1]) / 255.0,
+                        f32::from(first_fill[2]) / 255.0,
+                        f32::from(first_fill[3]) / 255.0,
+                    ];
+                    egui::CollapsingHeader::new(tr("section.appearance"))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Fill");
+                                if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                                    let c = Color::from_srgb_u8(
+                                        (rgba[0] * 255.0).round() as u8,
+                                        (rgba[1] * 255.0).round() as u8,
+                                        (rgba[2] * 255.0).round() as u8,
+                                        (rgba[3] * 255.0).round() as u8,
+                                    );
+                                    let cmds = self
+                                        .selected
+                                        .iter()
+                                        .map(|&id| Command::SetFill {
+                                            id,
+                                            fill: Some(c),
+                                        })
+                                        .collect();
+                                    let _ = self.bus.execute_batch(
+                                        &mut self.doc,
+                                        "Set Fill (Selection)",
+                                        cmds,
+                                    );
+                                }
+                            });
+                        });
+                    ui.separator();
+                    if ui.button(format!("Delete {count} layers")).clicked() {
+                        self.delete_selected();
                     }
                 } else {
                     ui.label("Select a layer on the canvas or in the Layers tree.");
                     ui.separator();
-                    ui.label("Shortcuts: V Select · F Frame · R Rect · O Ellipse · H Hand · Middle-drag Pan · Wheel Zoom · Ctrl+Z Undo");
+                    ui.label(
+                        "Shortcuts: V Select · F Frame · R Rect · O Ellipse · P Pen · H Hand · Shift+Click Multi-select · Drag empty canvas Marquee · Ctrl+A Select All · Ctrl+Z Undo",
+                    );
                 }
             });
 
@@ -727,8 +1166,10 @@ impl eframe::App for VektaApp {
                         ("Toggle Theme (Dark / Light)", 1),
                         ("New Rectangle", 2),
                         ("New Frame", 3),
-                        ("Undo", 4),
-                        ("Redo", 5),
+                        ("Pen Tool (P)", 4),
+                        ("Select All (Ctrl+A)", 5),
+                        ("Undo", 6),
+                        ("Redo", 7),
                     ];
                     let q = self.palette_query.to_lowercase();
                     for (label, id) in actions {
@@ -753,7 +1194,7 @@ impl eframe::App for VektaApp {
                                         "Create Rect",
                                         Command::CreateNode { node: n },
                                     ) {
-                                        self.selected = Some(nid);
+                                        self.select_only(nid);
                                     }
                                 }
                                 3 => {
@@ -765,11 +1206,26 @@ impl eframe::App for VektaApp {
                                         "Create Frame",
                                         Command::CreateNode { node: n },
                                     ) {
-                                        self.selected = Some(nid);
+                                        self.select_only(nid);
                                     }
                                 }
-                                4 => self.do_undo(),
-                                5 => self.do_redo(),
+                                4 => self.set_tool(Tool::Pen),
+                                5 => {
+                                    self.selected = self
+                                        .doc
+                                        .active_roots()
+                                        .iter()
+                                        .copied()
+                                        .filter(|nid| {
+                                            self.doc
+                                                .nodes
+                                                .get(*nid)
+                                                .is_some_and(|n| n.visible && !n.locked)
+                                        })
+                                        .collect();
+                                }
+                                6 => self.do_undo(),
+                                7 => self.do_redo(),
                                 _ => {}
                             }
                             self.palette_open = false;

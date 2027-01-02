@@ -3769,6 +3769,7 @@ version = "0.1.0"
 dependencies = [
  "vekta-color",
  "vekta-core",
+ "vekta-vector",
 ]
 
 [[package]]

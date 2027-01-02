@@ -7,6 +7,7 @@ pub use wgpu;
 
 use vekta_color::Color;
 use vekta_core::{Document, NodeId, NodeKind, Rect};
+use vekta_vector::{Vec2, VectorNetwork};
 
 /// Viewport pan/zoom camera mapping canvas world coordinates to screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,13 +52,46 @@ impl Camera {
     }
 }
 
+/// Live Pen tool preview overlay rendered in canvas world space.
+#[derive(Debug, Clone)]
+pub struct PenPreview {
+    /// In-progress vector network (vertices in world coordinates).
+    pub network: VectorNetwork,
+    /// Optional hovered cursor position in world coordinates for rubber-band preview.
+    pub cursor: Option<(f32, f32)>,
+    /// Outgoing tangent handle leaving the most recently placed vertex.
+    pub pending_out_tangent: Vec2,
+    /// Whether the cursor is snapped to vertex `0` to close the loop.
+    pub snap_close: bool,
+}
+
 /// Optional interactive overlays rendered on top of the document scene.
 #[derive(Debug, Clone, Default)]
 pub struct RenderOverlays {
-    /// Currently selected node ID.
-    pub selected: Option<NodeId>,
+    /// Currently selected node IDs.
+    pub selected: Vec<NodeId>,
     /// Live drag-creation preview rectangle in world coordinates.
     pub draft_rect: Option<Rect>,
+    /// Live marquee drag-selection rectangle in world coordinates.
+    pub marquee_rect: Option<Rect>,
+    /// Live Pen tool vector network preview in world coordinates.
+    pub pen_preview: Option<PenPreview>,
+}
+
+fn handle_positions(r: Rect) -> [(f32, f32); 8] {
+    let r = r.normalized();
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    [
+        (r.x, r.y),
+        (cx, r.y),
+        (r.x + r.w, r.y),
+        (r.x + r.w, cy),
+        (r.x + r.w, r.y + r.h),
+        (cx, r.y + r.h),
+        (r.x, r.y + r.h),
+        (r.x, cy),
+    ]
 }
 
 /// Platform-agnostic software fallback renderer (`vello_cpu 0.5.0`).
@@ -91,7 +125,10 @@ impl VelloCpuRenderer {
         width: u32,
         height: u32,
     ) -> Vec<u8> {
-        use vello_cpu::kurbo::{Affine, Ellipse, Rect as KRect, RoundedRect, Stroke};
+        use vello_cpu::color::AlphaColor;
+        use vello_cpu::kurbo::{
+            Affine, BezPath, Circle, Ellipse, Rect as KRect, RoundedRect, Stroke,
+        };
         use vello_cpu::{Pixmap, RenderContext};
 
         let w = width.clamp(1, u16::MAX as u32) as u16;
@@ -106,6 +143,7 @@ impl VelloCpuRenderer {
         ctx.set_paint(vc_color(bg, 1.0));
         ctx.fill_rect(&KRect::new(0.0, 0.0, f64::from(w), f64::from(h)));
 
+        let inv_zoom = 1.0 / f64::from(camera.zoom);
         ctx.set_transform(
             Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
                 * Affine::scale(f64::from(camera.zoom)),
@@ -176,11 +214,54 @@ impl VelloCpuRenderer {
                 }
             }
 
-            if overlays.selected == Some(id) {
-                ctx.set_paint(vello_cpu::color::AlphaColor::from_rgba8(99, 102, 241, 255));
-                ctx.set_stroke(Stroke::new(2.0 / f64::from(camera.zoom)));
+            if overlays.selected.contains(&id) {
+                ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 200));
+                ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
                 ctx.stroke_rect(&krect);
             }
+        }
+
+        // Unified selection box + 8 corner/edge resize handles
+        if let Some(sel_bounds) = doc.selection_bounds(&overlays.selected) {
+            let sr = KRect::new(
+                f64::from(sel_bounds.x),
+                f64::from(sel_bounds.y),
+                f64::from(sel_bounds.x + sel_bounds.w),
+                f64::from(sel_bounds.y + sel_bounds.h),
+            );
+            ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 255));
+            ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
+            ctx.stroke_rect(&sr);
+
+            let hs = 4.0 * inv_zoom;
+            for (hx, hy) in handle_positions(sel_bounds) {
+                let hr = KRect::new(
+                    f64::from(hx) - hs,
+                    f64::from(hy) - hs,
+                    f64::from(hx) + hs,
+                    f64::from(hy) + hs,
+                );
+                ctx.set_paint(AlphaColor::from_rgba8(255, 255, 255, 255));
+                ctx.fill_rect(&hr);
+                ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 255));
+                ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
+                ctx.stroke_rect(&hr);
+            }
+        }
+
+        if let Some(marquee) = overlays.marquee_rect {
+            let m = marquee.normalized();
+            let mr = KRect::new(
+                f64::from(m.x),
+                f64::from(m.y),
+                f64::from(m.x + m.w),
+                f64::from(m.y + m.h),
+            );
+            ctx.set_paint(AlphaColor::from_rgba8(59, 130, 246, 40));
+            ctx.fill_rect(&mr);
+            ctx.set_paint(AlphaColor::from_rgba8(96, 165, 250, 255));
+            ctx.set_stroke(Stroke::new(1.25 * inv_zoom));
+            ctx.stroke_rect(&mr);
         }
 
         if let Some(draft) = overlays.draft_rect {
@@ -190,11 +271,83 @@ impl VelloCpuRenderer {
                 f64::from(draft.x + draft.w),
                 f64::from(draft.y + draft.h),
             );
-            ctx.set_paint(vello_cpu::color::AlphaColor::from_rgba8(99, 102, 241, 48));
+            ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 48));
             ctx.fill_rect(&dr);
-            ctx.set_paint(vello_cpu::color::AlphaColor::from_rgba8(129, 140, 248, 255));
-            ctx.set_stroke(Stroke::new(1.5 / f64::from(camera.zoom)));
+            ctx.set_paint(AlphaColor::from_rgba8(129, 140, 248, 255));
+            ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
             ctx.stroke_rect(&dr);
+        }
+
+        if let Some(pen) = &overlays.pen_preview {
+            let path = pen.network.to_bez_path();
+            if !pen.network.segments.is_empty() {
+                ctx.set_paint(AlphaColor::from_rgba8(129, 140, 248, 255));
+                ctx.set_stroke(Stroke::new(2.0 * inv_zoom));
+                ctx.stroke_path(&path);
+            }
+            if let Some(last) = pen.network.vertices.last() {
+                let target = if pen.snap_close {
+                    pen.network.vertices.first().map(|v| (v.pos.x, v.pos.y))
+                } else {
+                    pen.cursor
+                };
+                if let Some((tx, ty)) = target {
+                    let mut preview = BezPath::new();
+                    preview.move_to(last.pos.to_kurbo());
+                    let t = pen.pending_out_tangent;
+                    if t.x.abs() > f32::EPSILON || t.y.abs() > f32::EPSILON {
+                        let c1 = (f64::from(last.pos.x + t.x), f64::from(last.pos.y + t.y));
+                        preview.curve_to(
+                            c1,
+                            (f64::from(tx), f64::from(ty)),
+                            (f64::from(tx), f64::from(ty)),
+                        );
+                    } else {
+                        preview.line_to((f64::from(tx), f64::from(ty)));
+                    }
+                    ctx.set_paint(AlphaColor::from_rgba8(165, 180, 252, 210));
+                    ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
+                    ctx.stroke_path(&preview);
+                }
+
+                let t = pen.pending_out_tangent;
+                if t.x.abs() > f32::EPSILON || t.y.abs() > f32::EPSILON {
+                    let out = (f64::from(last.pos.x + t.x), f64::from(last.pos.y + t.y));
+                    let opp = (f64::from(last.pos.x - t.x), f64::from(last.pos.y - t.y));
+                    let mut hline = BezPath::new();
+                    hline.move_to(opp);
+                    hline.line_to(out);
+                    ctx.set_paint(AlphaColor::from_rgba8(148, 163, 184, 220));
+                    ctx.set_stroke(Stroke::new(1.0 * inv_zoom));
+                    ctx.stroke_path(&hline);
+                    for pt in [out, opp] {
+                        let dot = circle_to_path(Circle::new(pt, 3.0 * inv_zoom));
+                        ctx.set_paint(AlphaColor::from_rgba8(129, 140, 248, 255));
+                        ctx.fill_path(&dot);
+                    }
+                }
+            }
+
+            let vs = 3.5 * inv_zoom;
+            for (idx, v) in pen.network.vertices.iter().enumerate() {
+                let vr = KRect::new(
+                    f64::from(v.pos.x) - vs,
+                    f64::from(v.pos.y) - vs,
+                    f64::from(v.pos.x) + vs,
+                    f64::from(v.pos.y) + vs,
+                );
+                if idx == 0 && pen.snap_close {
+                    let ring = circle_to_path(Circle::new(v.pos.to_kurbo(), 8.0 * inv_zoom));
+                    ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 255));
+                    ctx.set_stroke(Stroke::new(2.0 * inv_zoom));
+                    ctx.stroke_path(&ring);
+                }
+                ctx.set_paint(AlphaColor::from_rgba8(255, 255, 255, 255));
+                ctx.fill_rect(&vr);
+                ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 255));
+                ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
+                ctx.stroke_rect(&vr);
+            }
         }
 
         let mut target = Pixmap::new(w, h);
@@ -251,8 +404,8 @@ impl VelloGpuRenderer {
         overlays: &RenderOverlays,
         size: (u32, u32),
     ) -> Result<(&wgpu::TextureView, bool), String> {
-        use vello::kurbo::{Affine, Ellipse, Rect as KRect, RoundedRect, Stroke};
-        use vello::peniko::Fill as PFill;
+        use vello::kurbo::{Affine, BezPath, Circle, Ellipse, Rect as KRect, RoundedRect, Stroke};
+        use vello::peniko::{Color as PColor, Fill as PFill};
 
         let w = size.0.max(1);
         let h = size.1.max(1);
@@ -281,6 +434,7 @@ impl VelloGpuRenderer {
         }
 
         let mut scene = vello::Scene::new();
+        let inv_zoom = 1.0 / f64::from(camera.zoom);
         let xform = Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
             * Affine::scale(f64::from(camera.zoom));
 
@@ -385,15 +539,79 @@ impl VelloGpuRenderer {
                 }
             }
 
-            if overlays.selected == Some(id) {
+            if overlays.selected.contains(&id) {
                 scene.stroke(
-                    &Stroke::new(2.0 / f64::from(camera.zoom)),
+                    &Stroke::new(1.5 * inv_zoom),
                     xform,
-                    vello::peniko::Color::from_rgba8(99, 102, 241, 255),
+                    PColor::from_rgba8(99, 102, 241, 200),
                     None,
                     &krect,
                 );
             }
+        }
+
+        // Unified selection box + 8 corner/edge resize handles
+        if let Some(sel_bounds) = doc.selection_bounds(&overlays.selected) {
+            let sr = KRect::new(
+                f64::from(sel_bounds.x),
+                f64::from(sel_bounds.y),
+                f64::from(sel_bounds.x + sel_bounds.w),
+                f64::from(sel_bounds.y + sel_bounds.h),
+            );
+            scene.stroke(
+                &Stroke::new(1.5 * inv_zoom),
+                xform,
+                PColor::from_rgba8(99, 102, 241, 255),
+                None,
+                &sr,
+            );
+            let hs = 4.0 * inv_zoom;
+            for (hx, hy) in handle_positions(sel_bounds) {
+                let hr = KRect::new(
+                    f64::from(hx) - hs,
+                    f64::from(hy) - hs,
+                    f64::from(hx) + hs,
+                    f64::from(hy) + hs,
+                );
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    PColor::from_rgba8(255, 255, 255, 255),
+                    None,
+                    &hr,
+                );
+                scene.stroke(
+                    &Stroke::new(1.5 * inv_zoom),
+                    xform,
+                    PColor::from_rgba8(99, 102, 241, 255),
+                    None,
+                    &hr,
+                );
+            }
+        }
+
+        if let Some(marquee) = overlays.marquee_rect {
+            let m = marquee.normalized();
+            let mr = KRect::new(
+                f64::from(m.x),
+                f64::from(m.y),
+                f64::from(m.x + m.w),
+                f64::from(m.y + m.h),
+            );
+            scene.fill(
+                PFill::NonZero,
+                xform,
+                PColor::from_rgba8(59, 130, 246, 40),
+                None,
+                &mr,
+            );
+            scene.stroke(
+                &Stroke::new(1.25 * inv_zoom),
+                xform,
+                PColor::from_rgba8(96, 165, 250, 255),
+                None,
+                &mr,
+            );
         }
 
         if let Some(draft) = overlays.draft_rect {
@@ -406,17 +624,117 @@ impl VelloGpuRenderer {
             scene.fill(
                 PFill::NonZero,
                 xform,
-                vello::peniko::Color::from_rgba8(99, 102, 241, 48),
+                PColor::from_rgba8(99, 102, 241, 48),
                 None,
                 &dr,
             );
             scene.stroke(
-                &Stroke::new(1.5 / f64::from(camera.zoom)),
+                &Stroke::new(1.5 * inv_zoom),
                 xform,
-                vello::peniko::Color::from_rgba8(129, 140, 248, 255),
+                PColor::from_rgba8(129, 140, 248, 255),
                 None,
                 &dr,
             );
+        }
+
+        if let Some(pen) = &overlays.pen_preview {
+            let path = pen.network.to_bez_path();
+            if !pen.network.segments.is_empty() {
+                scene.stroke(
+                    &Stroke::new(2.0 * inv_zoom),
+                    xform,
+                    PColor::from_rgba8(129, 140, 248, 255),
+                    None,
+                    &path,
+                );
+            }
+            if let Some(last) = pen.network.vertices.last() {
+                let target = if pen.snap_close {
+                    pen.network.vertices.first().map(|v| (v.pos.x, v.pos.y))
+                } else {
+                    pen.cursor
+                };
+                if let Some((tx, ty)) = target {
+                    let mut preview = BezPath::new();
+                    preview.move_to(last.pos.to_kurbo());
+                    let t = pen.pending_out_tangent;
+                    if t.x.abs() > f32::EPSILON || t.y.abs() > f32::EPSILON {
+                        let c1 = (f64::from(last.pos.x + t.x), f64::from(last.pos.y + t.y));
+                        preview.curve_to(
+                            c1,
+                            (f64::from(tx), f64::from(ty)),
+                            (f64::from(tx), f64::from(ty)),
+                        );
+                    } else {
+                        preview.line_to((f64::from(tx), f64::from(ty)));
+                    }
+                    scene.stroke(
+                        &Stroke::new(1.5 * inv_zoom),
+                        xform,
+                        PColor::from_rgba8(165, 180, 252, 210),
+                        None,
+                        &preview,
+                    );
+                }
+                let t = pen.pending_out_tangent;
+                if t.x.abs() > f32::EPSILON || t.y.abs() > f32::EPSILON {
+                    let out = (f64::from(last.pos.x + t.x), f64::from(last.pos.y + t.y));
+                    let opp = (f64::from(last.pos.x - t.x), f64::from(last.pos.y - t.y));
+                    let mut hline = BezPath::new();
+                    hline.move_to(opp);
+                    hline.line_to(out);
+                    scene.stroke(
+                        &Stroke::new(1.0 * inv_zoom),
+                        xform,
+                        PColor::from_rgba8(148, 163, 184, 220),
+                        None,
+                        &hline,
+                    );
+                    for pt in [out, opp] {
+                        let dot = Circle::new(pt, 3.0 * inv_zoom);
+                        scene.fill(
+                            PFill::NonZero,
+                            xform,
+                            PColor::from_rgba8(129, 140, 248, 255),
+                            None,
+                            &dot,
+                        );
+                    }
+                }
+            }
+            let vs = 3.5 * inv_zoom;
+            for (idx, v) in pen.network.vertices.iter().enumerate() {
+                let vr = KRect::new(
+                    f64::from(v.pos.x) - vs,
+                    f64::from(v.pos.y) - vs,
+                    f64::from(v.pos.x) + vs,
+                    f64::from(v.pos.y) + vs,
+                );
+                if idx == 0 && pen.snap_close {
+                    let ring = Circle::new(v.pos.to_kurbo(), 8.0 * inv_zoom);
+                    scene.stroke(
+                        &Stroke::new(2.0 * inv_zoom),
+                        xform,
+                        PColor::from_rgba8(99, 102, 241, 255),
+                        None,
+                        &ring,
+                    );
+                }
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    PColor::from_rgba8(255, 255, 255, 255),
+                    None,
+                    &vr,
+                );
+                scene.stroke(
+                    &Stroke::new(1.5 * inv_zoom),
+                    xform,
+                    PColor::from_rgba8(99, 102, 241, 255),
+                    None,
+                    &vr,
+                );
+            }
         }
 
         let bg = doc
@@ -463,6 +781,11 @@ fn el_to_path(el: vello_cpu::kurbo::Ellipse) -> vello_cpu::kurbo::BezPath {
     el.to_path(0.25)
 }
 
+fn circle_to_path(c: vello_cpu::kurbo::Circle) -> vello_cpu::kurbo::BezPath {
+    use vello_cpu::kurbo::Shape;
+    c.to_path(0.25)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,5 +797,41 @@ mod tests {
         let rgba =
             renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 64, 64);
         assert_eq!(rgba.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn cpu_fallback_renders_selection_handles_marquee_and_pen_preview() {
+        let doc = Document::starter();
+        let mut renderer = VelloCpuRenderer::new();
+        let mut net = VectorNetwork::default();
+        net.vertices.push(vekta_vector::VectorVertex {
+            pos: Vec2::new(10.0, 10.0),
+            corner_radius: 0.0,
+            mirroring: vekta_vector::HandleMirroring::None,
+        });
+        net.vertices.push(vekta_vector::VectorVertex {
+            pos: Vec2::new(50.0, 40.0),
+            corner_radius: 0.0,
+            mirroring: vekta_vector::HandleMirroring::None,
+        });
+        net.segments.push(vekta_vector::VectorSegment {
+            start: 0,
+            end: 1,
+            tangent_start: Vec2::new(0.0, 0.0),
+            tangent_end: Vec2::new(0.0, 0.0),
+        });
+        let overlays = RenderOverlays {
+            selected: doc.active_roots()[1..3].to_vec(),
+            draft_rect: None,
+            marquee_rect: Some(Rect::new(20.0, 20.0, 80.0, 60.0)),
+            pen_preview: Some(PenPreview {
+                network: net,
+                cursor: Some((12.0, 12.0)),
+                pending_out_tangent: Vec2::new(10.0, -5.0),
+                snap_close: true,
+            }),
+        };
+        let rgba = renderer.render_rgba8(&doc, Camera::default(), &overlays, 128, 128);
+        assert_eq!(rgba.len(), 128 * 128 * 4);
     }
 }
