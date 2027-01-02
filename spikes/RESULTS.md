@@ -86,5 +86,24 @@ cd spikes/spike-interactive-vello; trunk serve --release
 
 ---
 
+## Track A — Text Stack Spike (`parley 0.14.0` vs `cosmic-text 0.19.0`)
+
+- **Setup**: Windows 11, release profile, 200 iterations, `S5_typography_color` (6 variable-weight/ligature/numeral/RTL Arabic/CJK lines) + `dense-wrap` (480px rich multi-script wrapped paragraph).
+- **WASM check**: `cargo check --target wasm32-unknown-unknown -p spike-text` **passed** (`exit 0`) for both.
+
+| Benchmark | Engine | Cold Init | avg | **p50** | p95 | Speedup (p50) | Glyphs / Lines |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
+| **`S5_typography_color`** | **`parley 0.14.0`** | **2.86 ms** | **0.173 ms** | **0.074 ms** | **0.122 ms** | **7.0×** | 231 / 6 |
+| `S5_typography_color` | `cosmic-text 0.19.0` | 1,403.08 ms | 1.316 ms | 0.521 ms | 0.948 ms | 1.0× | 231 / 6 |
+| **`dense-wrap`** (480px) | **`parley 0.14.0`** | **0.62 ms** | **0.179 ms** | **0.132 ms** | **0.206 ms** | **7.5×** | 464 / 8 |
+| `dense-wrap` (480px) | `cosmic-text 0.19.0` | 73.57 ms | 1.561 ms | 0.986 ms | 1.749 ms | 1.0× | 457 / 9 |
+
+### Text Stack Takeaways
+1. **Clear winner: `parley 0.14.0` (`fontique` + `harfrust 0.16.2` + `skrifa 0.50.0`)** — **7.0×–7.5× faster p50 layout**, ~**500× faster cold font context init** (DirectWrite lazy discovery vs `fontdb` eager scan), and optional `complex-scripts` feature for CJK/Thai/Khmer/Lao/Myanmar dictionary breaks.
+2. **Zero duplicate font crates with Vello**: `parley 0.14.0` shares **`peniko 0.6.1`, `font-types 0.12.7`, `read-fonts 0.47.0`, and `skrifa 0.50.0`** directly with `vello 0.12.1`, `vello_cpu 0.5.0`, and `vello_gpu 0.5.0`. By contrast, `cosmic-text 0.19.0` duplicates older `skrifa 0.40.0`, `read-fonts 0.37.0`, `font-types 0.11.3`, and `harfrust 0.5.2`.
+3. **Text-on-path & GPU integration**: `parley`'s `PositionedLayoutItem::GlyphRun` exposes exact positioned glyph IDs, advances, and `fontique` handles directly ready for `vello::Scene::draw_glyphs` and custom baseline-tangent sampling for Text on Path.
+
+---
+
 ## Recommended Next Step
-Run **Track A Text Spike (`#7`: `parley 0.14.0` vs `cosmic-text 0.19.0`)** or **Track B UI Shell Spikes (`#8`–`#11`: `egui`, `iced`, `dioxus`, `floem`/`gpui`, custom `winit`)**, then accept `ADR-0002` and `ADR-0003`.
+Run **Track B UI Shell Spikes (`#8`–`#11`: `egui 0.38.1`, `iced 0.14.0`, `dioxus`, `floem`/`gpui` viability check, custom `winit`)**, then accept `ADR-0002` and `ADR-0003`.

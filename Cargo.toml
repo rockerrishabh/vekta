@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["spikes/spike-scenes", "spikes/spike-cpu", "spikes/spike-wgpu-lyon", "spikes/spike-wgpu-vello-gpu", "spikes/spike-wgpu-vello", "spikes/spike-interactive-lyon", "spikes/spike-interactive-vello"]
+members = ["spikes/spike-scenes", "spikes/spike-cpu", "spikes/spike-wgpu-lyon", "spikes/spike-wgpu-vello-gpu", "spikes/spike-wgpu-vello", "spikes/spike-interactive-lyon", "spikes/spike-interactive-vello", "spikes/spike-text"]
 
 [workspace.package]
 license = "MIT OR Apache-2.0"
