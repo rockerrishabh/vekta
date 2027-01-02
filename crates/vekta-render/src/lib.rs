@@ -99,12 +99,52 @@ fn handle_positions(r: Rect) -> [(f32, f32); 8] {
     ]
 }
 
+/// Unified raster rendering backend trait (`ADR-0003`).
+pub trait RenderBackend {
+    /// Human-readable backend name shown in editor chrome and diagnostics.
+    fn name(&self) -> &'static str;
+
+    /// Render the active document page into tightly packed premultiplied RGBA8 pixels.
+    fn render_rgba8(
+        &mut self,
+        doc: &Document,
+        camera: Camera,
+        overlays: &RenderOverlays,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8>;
+}
+
 /// Platform-agnostic software fallback renderer (`vello_cpu 0.5.0`).
 ///
 /// Used automatically on WebGL2-only browsers, headless CLI exports, and
 /// non-compute GPUs.
 pub struct VelloCpuRenderer {
     resources: vello_cpu::Resources,
+}
+
+impl RenderBackend for VelloCpuRenderer {
+    fn name(&self) -> &'static str {
+        "vello_cpu"
+    }
+
+    fn render_rgba8(
+        &mut self,
+        doc: &Document,
+        camera: Camera,
+        overlays: &RenderOverlays,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        Self::render_rgba8(self, doc, camera, overlays, width, height)
+    }
+}
+
+/// Render a world-space document region to straight-alpha PNG bytes at `scale`
+/// (e.g., `1.0`, `2.0`, `3.0`).
+pub fn render_region_to_png(doc: &Document, region: Rect, scale: f32) -> Result<Vec<u8>, String> {
+    let mut renderer = VelloCpuRenderer::new();
+    renderer.render_region_to_png(doc, region, scale)
 }
 
 impl Default for VelloCpuRenderer {
@@ -119,6 +159,42 @@ impl VelloCpuRenderer {
         Self {
             resources: vello_cpu::Resources::new(),
         }
+    }
+
+    /// Render a world-space document region directly into straight-alpha PNG bytes.
+    pub fn render_region_to_png(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f32,
+    ) -> Result<Vec<u8>, String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("invalid export scale: {scale}"));
+        }
+        let r = region.normalized();
+        if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+            return Err("export region must be finite".to_string());
+        }
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return Err("export region must have positive width and height".to_string());
+        }
+        let width_f = (r.w * scale).round();
+        let height_f = (r.h * scale).round();
+        if width_f > 8192.0 || height_f > 8192.0 {
+            return Err(format!(
+                "export dimensions {width_f}x{height_f} exceed maximum 8192x8192"
+            ));
+        }
+        let width = width_f.max(1.0) as u32;
+        let height = height_f.max(1.0) as u32;
+        let camera = Camera {
+            pan_x: -r.x * scale,
+            pan_y: -r.y * scale,
+            zoom: scale,
+        };
+        let mut rgba = self.render_rgba8(doc, camera, &RenderOverlays::default(), width, height);
+        unpremultiply_rgba8(&mut rgba);
+        encode_png_rgba8(&rgba, width, height)
     }
 
     /// Render the active page into tightly packed premultiplied RGBA8 bytes.
@@ -1080,6 +1156,34 @@ fn scaled_vector_path_gpu(network: &VectorNetwork, bounds: Rect) -> vello::kurbo
     path
 }
 
+fn unpremultiply_rgba8(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = u16::from(a);
+            px[0] = ((u16::from(px[0]) * 255 + af / 2) / af).min(255) as u8;
+            px[1] = ((u16::from(px[1]) * 255 + af / 2) / af).min(255) as u8;
+            px[2] = ((u16::from(px[2]) * 255 + af / 2) / af).min(255) as u8;
+        }
+    }
+}
+
+fn encode_png_rgba8(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("png header error: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("png encode error: {e}"))?;
+    }
+    Ok(out)
+}
+
 fn vc_color(c: Color, opacity: f32) -> vello_cpu::color::AlphaColor<vello_cpu::color::Srgb> {
     let [r, g, b, a] = c.to_srgb_u8();
     vello_cpu::color::AlphaColor::from_rgba8(r, g, b, (f32::from(a) * opacity).round() as u8)
@@ -1227,5 +1331,35 @@ mod tests {
             unclipped[idx] > 200,
             "expected unclipped child red pixel at (48, 32)"
         );
+    }
+
+    #[test]
+    fn render_region_to_png_produces_valid_png_with_expected_dimensions() {
+        let doc = Document::starter();
+        let frame_bounds = doc.nodes[doc.active_roots()[0]].bounds;
+        assert!(render_region_to_png(&doc, frame_bounds, 0.0).is_err());
+        assert!(render_region_to_png(&doc, frame_bounds, f32::NAN).is_err());
+
+        let region = Rect::new(frame_bounds.x, frame_bounds.y, 120.0, 80.0);
+        let bytes = render_region_to_png(&doc, region, 2.0).expect("encode png");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let reader = decoder.read_info().expect("read png header");
+        assert_eq!(reader.info().width, 240);
+        assert_eq!(reader.info().height, 160);
+        assert_eq!(reader.info().color_type, png::ColorType::Rgba);
+
+        let mut backend = VelloCpuRenderer::new();
+        assert_eq!(RenderBackend::name(&backend), "vello_cpu");
+        let px = RenderBackend::render_rgba8(
+            &mut backend,
+            &doc,
+            Camera::default(),
+            &RenderOverlays::default(),
+            16,
+            16,
+        );
+        assert_eq!(px.len(), 16 * 16 * 4);
     }
 }

@@ -3748,6 +3748,7 @@ dependencies = [
 name = "vekta-render"
 version = "0.1.0"
 dependencies = [
+ "png",
  "vekta-color",
  "vekta-core",
  "vekta-vector",
