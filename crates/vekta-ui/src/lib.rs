@@ -5,9 +5,11 @@
 //! embedded via a registered native texture (with automatic `vello_cpu` fallback
 //! on WebGL2 / non-compute adapters).
 
+use std::collections::HashSet;
+
 use eframe::egui;
 use vekta_color::Color;
-use vekta_core::{Command, CommandBus, Document, NodeId, NodeKind, Rect};
+use vekta_core::{Command, CommandBus, Document, NodeId, NodeKind, PageId, Rect};
 use vekta_render::{Camera, PenPreview, RenderOverlays, VelloCpuRenderer, VelloGpuRenderer, wgpu};
 use vekta_tools::{DragState, PenDraft, ResizeHandle, Tool, scale_rect_within};
 use web_time::Instant;
@@ -69,6 +71,10 @@ pub struct VektaApp {
     tool: Tool,
     drag: DragState,
     selected: Vec<NodeId>,
+    collapsed_layers: HashSet<NodeId>,
+    dragging_layer: Option<NodeId>,
+    renaming_page: Option<PageId>,
+    page_name_buf: String,
     pen_draft: Option<PenDraft>,
     theme: EditorTheme,
     layer_filter: String,
@@ -97,6 +103,10 @@ impl VektaApp {
             tool: Tool::Select,
             drag: DragState::None,
             selected: Vec::new(),
+            collapsed_layers: HashSet::new(),
+            dragging_layer: None,
+            renaming_page: None,
+            page_name_buf: String::new(),
             pen_draft: None,
             theme: EditorTheme::Dark,
             layer_filter: String::new(),
@@ -152,7 +162,9 @@ impl VektaApp {
     }
 
     fn prune_selection(&mut self) {
-        self.selected.retain(|id| self.doc.nodes.contains_key(*id));
+        let active = self.doc.active_page;
+        self.selected
+            .retain(|id| active.is_some_and(|p| self.doc.is_on_page(p, *id)));
     }
 
     fn unlocked_selected(&self) -> Vec<NodeId> {
@@ -198,14 +210,24 @@ impl VektaApp {
 
     fn delete_selected(&mut self) {
         self.prune_selection();
-        let ids = self.unlocked_selected();
-        if ids.is_empty() {
+        let unlocked = self.unlocked_selected();
+        if unlocked.is_empty() {
             return;
         }
-        self.selected.retain(|id| !ids.contains(id));
+        // Only send top-most selected ancestors because DeleteNode deletes full subtrees.
+        let ids: Vec<NodeId> = unlocked
+            .iter()
+            .copied()
+            .filter(|&id| {
+                !unlocked
+                    .iter()
+                    .any(|&other| other != id && self.doc.is_ancestor(other, id))
+            })
+            .collect();
         let count = ids.len();
         let cmds = ids
-            .into_iter()
+            .iter()
+            .copied()
             .map(|id| Command::DeleteNode { id })
             .collect();
         let label = if count == 1 {
@@ -214,6 +236,7 @@ impl VektaApp {
             format!("Delete {count} layers")
         };
         if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+            self.prune_selection();
             self.status = if count == 1 {
                 "Deleted layer".to_string()
             } else {
@@ -240,6 +263,101 @@ impl VektaApp {
         ctx.set_visuals(visuals);
     }
 
+    fn group_selected(&mut self) {
+        let ids = self.unlocked_selected();
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(Some(group_id)) =
+            self.bus
+                .execute(&mut self.doc, "Group", Command::GroupNodes { ids })
+        {
+            self.select_only(group_id);
+            self.status = "Grouped selection".to_string();
+        }
+    }
+
+    fn ungroup_selected(&mut self) {
+        let ids = self.unlocked_selected();
+        if ids.is_empty() {
+            return;
+        }
+        let mut promoted = Vec::new();
+        for &id in &ids {
+            if let Some(node) = self.doc.nodes.get(id)
+                && matches!(node.kind, NodeKind::Group | NodeKind::Frame { .. })
+            {
+                promoted.extend(node.children.iter().copied());
+            }
+        }
+        if self
+            .bus
+            .execute(&mut self.doc, "Ungroup", Command::UngroupNodes { ids })
+            .is_ok()
+        {
+            self.selected = promoted
+                .into_iter()
+                .filter(|id| self.doc.nodes.contains_key(*id))
+                .collect();
+            self.status = "Ungrouped selection".to_string();
+        }
+    }
+
+    fn expand_with_descendants(
+        &self,
+        ids: Vec<NodeId>,
+        include_frame_children: bool,
+    ) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for id in ids {
+            if seen.insert(id) {
+                out.push(id);
+            }
+            let expand = self.doc.nodes.get(id).is_some_and(|n| {
+                matches!(n.kind, NodeKind::Group)
+                    || (include_frame_children && matches!(n.kind, NodeKind::Frame { .. }))
+            });
+            if expand {
+                for desc in self.doc.descendants(id) {
+                    if self.doc.nodes.get(desc).is_some_and(|n| !n.locked) && seen.insert(desc) {
+                        out.push(desc);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn append_ancestor_group_refit_cmds(&self, ids: &[NodeId], cmds: &mut Vec<Command>) {
+        // Compute updated group bounds using current live node bounds before restoring originals.
+        let mut to_visit: Vec<NodeId> = ids
+            .iter()
+            .filter_map(|id| self.doc.nodes.get(*id).and_then(|n| n.parent))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(gid) = to_visit.pop() {
+            if !seen.insert(gid) {
+                continue;
+            }
+            let Some(node) = self.doc.nodes.get(gid) else {
+                continue;
+            };
+            if let Some(parent) = node.parent {
+                to_visit.push(parent);
+            }
+            if matches!(node.kind, NodeKind::Group)
+                && let Some(gb) = self.doc.group_bounds(gid)
+                && !ids.contains(&gid)
+            {
+                cmds.push(Command::SetBounds {
+                    id: gid,
+                    bounds: gb,
+                });
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         ctx.input(|i| {
             if i.modifiers.command && i.key_pressed(egui::Key::Slash) {
@@ -254,7 +372,13 @@ impl VektaApp {
                 }
             }
             if !ctx.egui_wants_keyboard_input() {
-                if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                if i.modifiers.command && i.key_pressed(egui::Key::G) {
+                    if i.modifiers.shift {
+                        self.ungroup_selected();
+                    } else {
+                        self.group_selected();
+                    }
+                } else if i.modifiers.command && i.key_pressed(egui::Key::A) {
                     self.selected = self
                         .doc
                         .active_roots()
@@ -470,6 +594,12 @@ impl VektaApp {
                             .doc
                             .selection_bounds(&unlocked_ids)
                             .unwrap_or(orig_group);
+                        // Groups scale their descendants; Frames keep children pinned in place.
+                        let expanded = self.expand_with_descendants(unlocked_ids, false);
+                        let items: Vec<(NodeId, Rect)> = expanded
+                            .into_iter()
+                            .filter_map(|id| self.doc.nodes.get(id).map(|n| (id, n.bounds)))
+                            .collect();
                         self.drag = DragState::Resize {
                             handle,
                             orig_group: group,
@@ -478,7 +608,10 @@ impl VektaApp {
                             start_wy: wy,
                         };
                     }
-                } else if let Some(id) = self.doc.hit_test(wx, wy) {
+                } else if let Some(id) =
+                    self.doc
+                        .hit_test_mode(wx, wy, ui.ctx().input(|i| i.modifiers.command))
+                {
                     if !self.is_selected(id) {
                         if shift {
                             self.toggle_select(id);
@@ -486,8 +619,8 @@ impl VektaApp {
                             self.select_only(id);
                         }
                     }
-                    let items: Vec<(NodeId, Rect)> = self
-                        .unlocked_selected()
+                    let expanded = self.expand_with_descendants(self.unlocked_selected(), true);
+                    let items: Vec<(NodeId, Rect)> = expanded
                         .into_iter()
                         .filter_map(|sid| self.doc.nodes.get(sid).map(|n| (sid, n.bounds)))
                         .collect();
@@ -534,7 +667,8 @@ impl VektaApp {
                 .screen_to_world((pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp);
             match self.tool {
                 Tool::Select => {
-                    if let Some(id) = self.doc.hit_test(wx, wy) {
+                    let deep = ui.ctx().input(|i| i.modifiers.command);
+                    if let Some(id) = self.doc.hit_test_mode(wx, wy, deep) {
                         if shift {
                             self.toggle_select(id);
                         } else {
@@ -663,6 +797,9 @@ impl VektaApp {
                 DragState::MoveSelection { items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
                     let mut first_moved = None;
+                    let moved_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+                    let mut group_refit_cmds = Vec::new();
+                    self.append_ancestor_group_refit_cmds(&moved_ids, &mut group_refit_cmds);
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             if first_moved.is_none() {
@@ -678,6 +815,7 @@ impl VektaApp {
                         }
                     }
                     let count = cmds.len();
+                    cmds.extend(group_refit_cmds);
                     let label = if count == 1 {
                         "Move".to_string()
                     } else {
@@ -697,6 +835,9 @@ impl VektaApp {
                 DragState::Resize { items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
                     let mut first_resized = None;
+                    let resized_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+                    let mut group_refit_cmds = Vec::new();
+                    self.append_ancestor_group_refit_cmds(&resized_ids, &mut group_refit_cmds);
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             if first_resized.is_none() {
@@ -711,6 +852,7 @@ impl VektaApp {
                         }
                     }
                     let count = cmds.len();
+                    cmds.extend(group_refit_cmds);
                     let label = if count == 1 {
                         "Resize".to_string()
                     } else {
@@ -952,38 +1094,178 @@ impl eframe::App for VektaApp {
             });
         });
 
-        // Left Layers Panel (virtualized via show_rows)
+        // Left Pages + Layers Panel (virtualized via show_rows)
         egui::Panel::left("layers")
-            .default_size(230.0)
+            .default_size(240.0)
             .show(ui, |ui| {
-                ui.heading(tr("panel.layers"));
+                // Pages section
+                ui.horizontal(|ui| {
+                    ui.heading("Pages");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("+").on_hover_text("New Page").clicked() {
+                            let name = format!("Page {}", self.doc.page_order.len() + 1);
+                            if self
+                                .bus
+                                .execute(&mut self.doc, "New Page", Command::CreatePage { name })
+                                .is_ok()
+                            {
+                                self.selected.clear();
+                                self.pen_draft = None;
+                                self.drag = DragState::None;
+                                self.status = "Created page".to_string();
+                            }
+                        }
+                    });
+                });
+                let page_ids = self.doc.page_order.clone();
+                let can_delete_page = page_ids.len() > 1;
+                for pid in page_ids {
+                    let Some(page) = self.doc.pages.get(pid) else {
+                        continue;
+                    };
+                    let is_active = self.doc.active_page == Some(pid);
+                    let page_name = page.name.clone();
+                    ui.horizontal(|ui| {
+                        if self.renaming_page == Some(pid) {
+                            let resp = ui.text_edit_singleline(&mut self.page_name_buf);
+                            if resp.lost_focus() {
+                                let new_name = self.page_name_buf.trim().to_string();
+                                if !new_name.is_empty() {
+                                    let _ = self.bus.execute(
+                                        &mut self.doc,
+                                        "Rename Page",
+                                        Command::RenamePage {
+                                            id: pid,
+                                            name: new_name,
+                                        },
+                                    );
+                                }
+                                self.renaming_page = None;
+                            }
+                        } else {
+                            let lbl = ui.selectable_label(is_active, &page_name);
+                            if lbl.clicked() && !is_active {
+                                let _ = self.bus.execute(
+                                    &mut self.doc,
+                                    "Switch Page",
+                                    Command::SwitchPage { id: pid },
+                                );
+                                self.selected.clear();
+                                self.pen_draft = None;
+                                self.drag = DragState::None;
+                            }
+                            if lbl.double_clicked() {
+                                self.renaming_page = Some(pid);
+                                self.page_name_buf = page_name;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let was_active = self.doc.active_page == Some(pid);
+                            if can_delete_page
+                                && ui.small_button("×").on_hover_text("Delete Page").clicked()
+                                && self
+                                    .bus
+                                    .execute(
+                                        &mut self.doc,
+                                        "Delete Page",
+                                        Command::DeletePage { id: pid },
+                                    )
+                                    .is_ok()
+                            {
+                                if was_active {
+                                    self.selected.clear();
+                                    self.pen_draft = None;
+                                    self.drag = DragState::None;
+                                }
+                                self.status = "Deleted page".to_string();
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+
+                // Layers tree section
+                ui.horizontal(|ui| {
+                    ui.heading(tr("panel.layers"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.selected.is_empty()
+                            && ui
+                                .small_button("G")
+                                .on_hover_text("Group (Ctrl+G)")
+                                .clicked()
+                        {
+                            self.group_selected();
+                        }
+                    });
+                });
                 ui.text_edit_singleline(&mut self.layer_filter);
                 ui.separator();
+
                 let filter = self.layer_filter.to_lowercase();
-                let ids: Vec<NodeId> = self
+                let all_rows = self
                     .doc
-                    .active_roots()
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|id| {
+                    .active_page
+                    .map(|p| self.doc.page_layer_rows(p, &self.collapsed_layers))
+                    .unwrap_or_default();
+                let rows: Vec<(NodeId, usize, bool)> = all_rows
+                    .into_iter()
+                    .filter(|(id, _, _)| {
                         self.doc.nodes.get(*id).is_some_and(|n| {
                             filter.is_empty() || n.name.to_lowercase().contains(&filter)
                         })
                     })
                     .collect();
                 let shift = ui.ctx().input(|i| i.modifiers.shift);
-                egui::ScrollArea::vertical().show_rows(ui, 22.0, ids.len(), |ui, range| {
+                let pointer_pos = ui.ctx().pointer_interact_pos();
+                let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
+                let mut pending_reparent: Option<(NodeId, Option<NodeId>, usize)> = None;
+
+                egui::ScrollArea::vertical().show_rows(ui, 22.0, rows.len(), |ui, range| {
                     for pos in range {
-                        let id = ids[pos];
+                        let (id, depth, has_children) = rows[pos];
                         let Some(node) = self.doc.nodes.get(id) else {
                             continue;
                         };
                         let name = node.name.clone();
+                        let kind_is_container =
+                            matches!(node.kind, NodeKind::Frame { .. } | NodeKind::Group);
+                        let badge = match node.kind {
+                            NodeKind::Frame { .. } => "F ",
+                            NodeKind::Group => "G ",
+                            _ => "",
+                        };
+                        let parent_opt = node.parent;
                         let mut vis = node.visible;
                         let mut locked = node.locked;
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(self.is_selected(id), name).clicked() {
+
+                        let row_resp = ui.horizontal(|ui| {
+                            if depth > 0 {
+                                ui.add_space(depth as f32 * 14.0);
+                            }
+                            if has_children {
+                                let is_collapsed = self.collapsed_layers.contains(&id);
+                                let glyph = if is_collapsed { "▸" } else { "▾" };
+                                if ui.small_button(glyph).clicked() {
+                                    if is_collapsed {
+                                        self.collapsed_layers.remove(&id);
+                                    } else {
+                                        self.collapsed_layers.insert(id);
+                                    }
+                                }
+                            } else {
+                                ui.add_space(16.0);
+                            }
+                            let label_resp = ui.add(
+                                egui::Button::selectable(
+                                    self.is_selected(id),
+                                    format!("{badge}{name}"),
+                                )
+                                .sense(egui::Sense::click_and_drag()),
+                            );
+                            if label_resp.drag_started() && !locked {
+                                self.dragging_layer = Some(id);
+                            }
+                            if label_resp.clicked() {
                                 if shift {
                                     self.toggle_select(id);
                                 } else {
@@ -1010,8 +1292,79 @@ impl eframe::App for VektaApp {
                                 },
                             );
                         });
+
+                        // Drop target highlight + reparent trigger
+                        if let Some(dragged) = self.dragging_layer
+                            && dragged != id
+                            && let Some(ppos) = pointer_pos
+                            && row_resp.response.rect.contains(ppos)
+                        {
+                            let r = row_resp.response.rect;
+                            let rel_y = (ppos.y - r.top()) / r.height().max(1.0);
+                            let painter = ui.painter();
+                            let into_container = kind_is_container && rel_y > 0.25 && rel_y < 0.75;
+                            if into_container {
+                                painter.rect_stroke(
+                                    r,
+                                    2.0,
+                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(99, 102, 241)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if pointer_released {
+                                    let idx = self.doc.nodes[id].children.len();
+                                    pending_reparent = Some((dragged, Some(id), idx));
+                                }
+                            } else {
+                                let line_y = if rel_y <= 0.5 { r.top() } else { r.bottom() };
+                                painter.line_segment(
+                                    [egui::pos2(r.left(), line_y), egui::pos2(r.right(), line_y)],
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(99, 102, 241)),
+                                );
+                                if pointer_released {
+                                    let sib_idx = match parent_opt {
+                                        None => self
+                                            .doc
+                                            .active_roots()
+                                            .iter()
+                                            .position(|&x| x == id)
+                                            .unwrap_or(0),
+                                        Some(p) => self.doc.nodes[p]
+                                            .children
+                                            .iter()
+                                            .position(|&x| x == id)
+                                            .unwrap_or(0),
+                                    };
+                                    // Tree displays front-to-back (reversed), so dropping above = +1 index.
+                                    let target_idx =
+                                        if rel_y <= 0.5 { sib_idx + 1 } else { sib_idx };
+                                    pending_reparent = Some((dragged, parent_opt, target_idx));
+                                }
+                            }
+                        }
                     }
                 });
+
+                if let Some((dragged, new_parent, idx)) = pending_reparent {
+                    if self.doc.nodes.get(dragged).is_some_and(|n| !n.locked)
+                        && self
+                            .bus
+                            .execute(
+                                &mut self.doc,
+                                "Reorder Layer",
+                                Command::ReparentNode {
+                                    id: dragged,
+                                    new_parent,
+                                    index: idx,
+                                },
+                            )
+                            .is_ok()
+                    {
+                        self.status = "Reordered layer".to_string();
+                    }
+                    self.dragging_layer = None;
+                } else if pointer_released && self.dragging_layer.is_some() {
+                    self.dragging_layer = None;
+                }
             });
 
         // Right Design Inspector
@@ -1079,10 +1432,48 @@ impl eframe::App for VektaApp {
                                 ui.end_row();
                             });
                             if changed {
-                                let _ = self.bus.execute(
+                                let orig = self.doc.nodes[id].bounds;
+                                let mut cmds = vec![Command::SetBounds { id, bounds: b }];
+                                match self.doc.nodes[id].kind {
+                                    NodeKind::Group => {
+                                        for desc in self.doc.descendants(id) {
+                                            if let Some(dn) = self.doc.nodes.get(desc)
+                                                && !dn.locked
+                                            {
+                                                cmds.push(Command::SetBounds {
+                                                    id: desc,
+                                                    bounds: scale_rect_within(dn.bounds, orig, b),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    NodeKind::Frame { .. } => {
+                                        let dx = b.x - orig.x;
+                                        let dy = b.y - orig.y;
+                                        if dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON {
+                                            for desc in self.doc.descendants(id) {
+                                                if let Some(dn) = self.doc.nodes.get(desc)
+                                                    && !dn.locked
+                                                {
+                                                    cmds.push(Command::SetBounds {
+                                                        id: desc,
+                                                        bounds: Rect::new(
+                                                            dn.bounds.x + dx,
+                                                            dn.bounds.y + dy,
+                                                            dn.bounds.w,
+                                                            dn.bounds.h,
+                                                        ),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                let _ = self.bus.execute_batch(
                                     &mut self.doc,
                                     "Resize/Move",
-                                    Command::SetBounds { id, bounds: b },
+                                    cmds,
                                 );
                             }
                         });
@@ -1279,10 +1670,30 @@ impl eframe::App for VektaApp {
                                         );
                                     }
                                 }
+                                NodeKind::Frame { mut clip_content } => {
+                                    if ui
+                                        .checkbox(&mut clip_content, "Clip content")
+                                        .changed()
+                                    {
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Toggle Clip Content",
+                                            Command::SetClipContent { id, clip_content },
+                                        );
+                                    }
+                                }
+                                NodeKind::Group => {
+                                    ui.label("Group container (moves & scales children together).");
+                                }
                                 _ => {}
                             }
                         });
                     ui.separator();
+                    if matches!(shape_kind, NodeKind::Group | NodeKind::Frame { .. })
+                        && ui.button("Ungroup (Ctrl+Shift+G)").clicked()
+                    {
+                        self.ungroup_selected();
+                    }
                     if ui.button(tr("action.delete")).clicked() {
                         self.delete_selected();
                     }
@@ -1380,14 +1791,49 @@ impl eframe::App for VektaApp {
                             });
                         });
                     ui.separator();
+                    if ui.button("Group (Ctrl+G)").clicked() {
+                        self.group_selected();
+                    }
                     if ui.button(format!("Delete {count} layers")).clicked() {
                         self.delete_selected();
                     }
                 } else {
+                    if let Some(pid) = self.doc.active_page
+                        && let Some(page) = self.doc.pages.get(pid)
+                    {
+                        ui.strong(format!("Page: {}", page.name));
+                        let bg_u8 = page.background.to_srgb_u8();
+                        let mut bg_rgba = [
+                            f32::from(bg_u8[0]) / 255.0,
+                            f32::from(bg_u8[1]) / 255.0,
+                            f32::from(bg_u8[2]) / 255.0,
+                            f32::from(bg_u8[3]) / 255.0,
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.label("Background");
+                            if ui
+                                .color_edit_button_rgba_unmultiplied(&mut bg_rgba)
+                                .changed()
+                            {
+                                let color = Color::from_srgb_u8(
+                                    (bg_rgba[0] * 255.0).round() as u8,
+                                    (bg_rgba[1] * 255.0).round() as u8,
+                                    (bg_rgba[2] * 255.0).round() as u8,
+                                    (bg_rgba[3] * 255.0).round() as u8,
+                                );
+                                let _ = self.bus.execute(
+                                    &mut self.doc,
+                                    "Page Background",
+                                    Command::SetPageBackground { id: pid, color },
+                                );
+                            }
+                        });
+                        ui.separator();
+                    }
                     ui.label("Select a layer on the canvas or in the Layers tree.");
                     ui.separator();
                     ui.label(
-                        "Shortcuts: V Select · F Frame · R Rect · O Ellipse · P Pen · H Hand · Shift+Click Multi-select · Drag empty canvas Marquee · Ctrl+A Select All · Ctrl+Z Undo",
+                        "Shortcuts: V Select · F Frame · R Rect · O Ellipse · L Line · ⇧L Arrow · P Pen · H Hand · Ctrl+Click Deep-select · Ctrl+G Group · Ctrl+⇧G Ungroup · Ctrl+A Select All · Ctrl+Z Undo",
                     );
                 }
             });

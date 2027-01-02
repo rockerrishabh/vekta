@@ -101,8 +101,9 @@ pub fn load_vekta_bytes(bytes: &[u8]) -> Result<Document, IoError> {
     archive
         .by_name("document.cbor")?
         .read_to_end(&mut cbor_bytes)?;
-    let doc: Document = ciborium::from_reader(Cursor::new(&cbor_bytes))
+    let mut doc: Document = ciborium::from_reader(Cursor::new(&cbor_bytes))
         .map_err(|e| IoError::Cbor(e.to_string()))?;
+    doc.normalize_hierarchy();
     Ok(doc)
 }
 
@@ -113,7 +114,9 @@ pub fn export_json(doc: &Document) -> Result<String, IoError> {
 
 /// Import a human-readable `.vekta.json` string.
 pub fn import_json(json: &str) -> Result<Document, IoError> {
-    Ok(serde_json::from_str(json)?)
+    let mut doc: Document = serde_json::from_str(json)?;
+    doc.normalize_hierarchy();
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -177,5 +180,54 @@ mod tests {
         let from_cbor: Node =
             ciborium::from_reader(cbor_bytes.as_slice()).expect("legacy CBOR ellipse");
         assert_eq!(from_cbor.kind, from_json.kind);
+    }
+
+    #[test]
+    fn legacy_flat_parented_roots_migrate_into_children() {
+        use vekta_color::Color;
+        use vekta_core::{Node, NodeKind, Rect};
+
+        let mut doc = Document::new("Legacy Hierarchy");
+        let page = doc.active_page.expect("page");
+        let frame_id = doc.insert_root_node(
+            page,
+            Node {
+                name: "Frame".into(),
+                kind: NodeKind::Frame { clip_content: true },
+                bounds: Rect::new(0.0, 0.0, 400.0, 300.0),
+                fill: Some(Color::BLACK),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        // Simulate pre-PR-B document where child sits in page.roots with parent=Some(frame_id)
+        let child_id = doc.insert_root_node(
+            page,
+            Node {
+                name: "Old Child".into(),
+                kind: NodeKind::Rect {
+                    corner_radius: 4.0,
+                    corner_smoothing: 0.0,
+                },
+                bounds: Rect::new(10.0, 10.0, 80.0, 60.0),
+                fill: Some(Color::WHITE),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: Some(frame_id),
+                children: Vec::new(),
+            },
+        );
+        doc.nodes[child_id].parent = Some(frame_id);
+        let json = export_json(&doc).expect("export");
+        let loaded = import_json(&json).expect("import + migrate");
+        assert_eq!(loaded.active_roots().len(), 1);
+        assert_eq!(loaded.nodes[loaded.active_roots()[0]].children.len(), 1);
+        assert_eq!(loaded.nodes[frame_id].children, vec![child_id]);
     }
 }

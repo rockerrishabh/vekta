@@ -152,133 +152,23 @@ impl VelloCpuRenderer {
                 * Affine::scale(f64::from(camera.zoom)),
         );
 
+        let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
-            let Some(node) = doc.nodes.get(id) else {
-                continue;
-            };
-            if !node.visible {
-                continue;
-            }
-            let b = node.bounds;
-            let krect = KRect::new(
-                f64::from(b.x),
-                f64::from(b.y),
-                f64::from(b.x + b.w),
-                f64::from(b.y + b.h),
-            );
-            match &node.kind {
-                NodeKind::Frame { .. } => {
-                    if let Some(fill) = node.fill {
-                        ctx.set_paint(vc_color(fill, node.opacity));
-                        ctx.fill_rect(&krect);
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_rect(&krect);
-                    }
-                }
-                NodeKind::Rect {
-                    corner_radius,
-                    corner_smoothing,
-                } => {
-                    let mut path = squircle_rect_path(b.w, b.h, *corner_radius, *corner_smoothing);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        ctx.set_paint(vc_color(fill, node.opacity));
-                        ctx.fill_path(&path);
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                NodeKind::Ellipse {
-                    start_angle,
-                    sweep_angle,
-                    inner_ratio,
-                } => {
-                    let mut path =
-                        ellipse_arc_path(b.w, b.h, *start_angle, *sweep_angle, *inner_ratio);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        ctx.set_paint(vc_color(fill, node.opacity));
-                        ctx.fill_path(&path);
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                NodeKind::Polygon {
-                    sides,
-                    corner_radius,
-                } => {
-                    let mut path = polygon_path(b.w, b.h, *sides, *corner_radius);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        ctx.set_paint(vc_color(fill, node.opacity));
-                        ctx.fill_path(&path);
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                NodeKind::Star {
-                    points,
-                    inner_ratio,
-                    corner_radius,
-                } => {
-                    let mut path = star_path(b.w, b.h, *points, *inner_ratio, *corner_radius);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        ctx.set_paint(vc_color(fill, node.opacity));
-                        ctx.fill_path(&path);
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                NodeKind::Line { flip_x, flip_y } => {
-                    let mut path = line_path(b.w, b.h, *flip_x, *flip_y);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                NodeKind::Arrow { flip_x, flip_y } => {
-                    let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
-                    let mut path = arrow_path(b.w, b.h, *flip_x, *flip_y, (sw * 5.0).max(10.0));
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                NodeKind::Vector { network } => {
-                    let path = scaled_vector_path_cpu(network, b);
-                    if let Some(fill) = node.fill {
-                        ctx.set_paint(vc_color(fill, node.opacity));
-                        ctx.fill_path(&path);
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        ctx.set_paint(vc_color(sc, node.opacity));
-                        ctx.set_stroke(Stroke::new(f64::from(sw)));
-                        ctx.stroke_path(&path);
-                    }
-                }
-            }
+            render_node_cpu(&mut ctx, doc, id, &mut visited);
+        }
 
-            if overlays.selected.contains(&id) {
+        // Draw individual selection outlines unclipped on top of the scene.
+        for &id in &overlays.selected {
+            if let Some(node) = doc.nodes.get(id)
+                && node.visible
+            {
+                let b = node.bounds.normalized();
+                let krect = KRect::new(
+                    f64::from(b.x),
+                    f64::from(b.y),
+                    f64::from(b.x + b.w),
+                    f64::from(b.y + b.h),
+                );
                 ctx.set_paint(AlphaColor::from_rgba8(99, 102, 241, 200));
                 ctx.set_stroke(Stroke::new(1.5 * inv_zoom));
                 ctx.stroke_rect(&krect);
@@ -511,195 +401,23 @@ impl VelloGpuRenderer {
         let xform = Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
             * Affine::scale(f64::from(camera.zoom));
 
+        let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
-            let Some(node) = doc.nodes.get(id) else {
-                continue;
-            };
-            if !node.visible {
-                continue;
-            }
-            let b = node.bounds;
-            let krect = KRect::new(
-                f64::from(b.x),
-                f64::from(b.y),
-                f64::from(b.x + b.w),
-                f64::from(b.y + b.h),
-            );
-            match &node.kind {
-                NodeKind::Frame { .. } => {
-                    if let Some(fill) = node.fill {
-                        scene.fill(
-                            PFill::NonZero,
-                            xform,
-                            v_color(fill, node.opacity),
-                            None,
-                            &krect,
-                        );
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &krect,
-                        );
-                    }
-                }
-                NodeKind::Rect {
-                    corner_radius,
-                    corner_smoothing,
-                } => {
-                    let mut path = squircle_rect_path(b.w, b.h, *corner_radius, *corner_smoothing);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        scene.fill(
-                            PFill::NonZero,
-                            xform,
-                            v_color(fill, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-                NodeKind::Ellipse {
-                    start_angle,
-                    sweep_angle,
-                    inner_ratio,
-                } => {
-                    let mut path =
-                        ellipse_arc_path(b.w, b.h, *start_angle, *sweep_angle, *inner_ratio);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        scene.fill(
-                            PFill::NonZero,
-                            xform,
-                            v_color(fill, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-                NodeKind::Polygon {
-                    sides,
-                    corner_radius,
-                } => {
-                    let mut path = polygon_path(b.w, b.h, *sides, *corner_radius);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        scene.fill(
-                            PFill::NonZero,
-                            xform,
-                            v_color(fill, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-                NodeKind::Star {
-                    points,
-                    inner_ratio,
-                    corner_radius,
-                } => {
-                    let mut path = star_path(b.w, b.h, *points, *inner_ratio, *corner_radius);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some(fill) = node.fill {
-                        scene.fill(
-                            PFill::NonZero,
-                            xform,
-                            v_color(fill, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-                NodeKind::Line { flip_x, flip_y } => {
-                    let mut path = line_path(b.w, b.h, *flip_x, *flip_y);
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-                NodeKind::Arrow { flip_x, flip_y } => {
-                    let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
-                    let mut path = arrow_path(b.w, b.h, *flip_x, *flip_y, (sw * 5.0).max(10.0));
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-                NodeKind::Vector { network } => {
-                    let path = scaled_vector_path_gpu(network, b);
-                    if let Some(fill) = node.fill {
-                        scene.fill(
-                            PFill::NonZero,
-                            xform,
-                            v_color(fill, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                    if let Some((sc, sw)) = node.stroke {
-                        scene.stroke(
-                            &Stroke::new(f64::from(sw)),
-                            xform,
-                            v_color(sc, node.opacity),
-                            None,
-                            &path,
-                        );
-                    }
-                }
-            }
+            render_node_gpu(&mut scene, doc, id, xform, &mut visited);
+        }
 
-            if overlays.selected.contains(&id) {
+        // Draw individual selection outlines unclipped on top of the scene.
+        for &id in &overlays.selected {
+            if let Some(node) = doc.nodes.get(id)
+                && node.visible
+            {
+                let b = node.bounds.normalized();
+                let krect = KRect::new(
+                    f64::from(b.x),
+                    f64::from(b.y),
+                    f64::from(b.x + b.w),
+                    f64::from(b.y + b.h),
+                );
                 scene.stroke(
                     &Stroke::new(1.5 * inv_zoom),
                     xform,
@@ -934,6 +652,380 @@ impl VelloGpuRenderer {
     }
 }
 
+fn render_node_cpu(
+    ctx: &mut vello_cpu::RenderContext,
+    doc: &Document,
+    id: NodeId,
+    visited: &mut std::collections::HashSet<NodeId>,
+) {
+    use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, Stroke};
+
+    if !visited.insert(id) {
+        return;
+    }
+    let Some(node) = doc.nodes.get(id) else {
+        return;
+    };
+    if !node.visible {
+        return;
+    }
+    let b = node.bounds.normalized();
+    let krect = KRect::new(
+        f64::from(b.x),
+        f64::from(b.y),
+        f64::from(b.x + b.w),
+        f64::from(b.y + b.h),
+    );
+    match &node.kind {
+        NodeKind::Frame { clip_content } => {
+            if let Some(fill) = node.fill {
+                ctx.set_paint(vc_color(fill, node.opacity));
+                ctx.fill_rect(&krect);
+            }
+            if !node.children.is_empty() {
+                if *clip_content {
+                    let mut clip = BezPath::new();
+                    clip.move_to((krect.x0, krect.y0));
+                    clip.line_to((krect.x1, krect.y0));
+                    clip.line_to((krect.x1, krect.y1));
+                    clip.line_to((krect.x0, krect.y1));
+                    clip.close_path();
+                    ctx.push_clip_layer(&clip);
+                }
+                for &child in &node.children {
+                    render_node_cpu(ctx, doc, child, visited);
+                }
+                if *clip_content {
+                    ctx.pop_layer();
+                }
+            }
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_rect(&krect);
+            }
+        }
+        NodeKind::Group => {
+            for &child in &node.children {
+                render_node_cpu(ctx, doc, child, visited);
+            }
+        }
+        NodeKind::Rect {
+            corner_radius,
+            corner_smoothing,
+        } => {
+            let mut path = squircle_rect_path(b.w, b.h, *corner_radius, *corner_smoothing);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                ctx.set_paint(vc_color(fill, node.opacity));
+                ctx.fill_path(&path);
+            }
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+        NodeKind::Ellipse {
+            start_angle,
+            sweep_angle,
+            inner_ratio,
+        } => {
+            let mut path = ellipse_arc_path(b.w, b.h, *start_angle, *sweep_angle, *inner_ratio);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                ctx.set_paint(vc_color(fill, node.opacity));
+                ctx.fill_path(&path);
+            }
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+        NodeKind::Polygon {
+            sides,
+            corner_radius,
+        } => {
+            let mut path = polygon_path(b.w, b.h, *sides, *corner_radius);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                ctx.set_paint(vc_color(fill, node.opacity));
+                ctx.fill_path(&path);
+            }
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+        NodeKind::Star {
+            points,
+            inner_ratio,
+            corner_radius,
+        } => {
+            let mut path = star_path(b.w, b.h, *points, *inner_ratio, *corner_radius);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                ctx.set_paint(vc_color(fill, node.opacity));
+                ctx.fill_path(&path);
+            }
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+        NodeKind::Line { flip_x, flip_y } => {
+            let mut path = line_path(b.w, b.h, *flip_x, *flip_y);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+        NodeKind::Arrow { flip_x, flip_y } => {
+            let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
+            let mut path = arrow_path(b.w, b.h, *flip_x, *flip_y, (sw * 5.0).max(10.0));
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+        NodeKind::Vector { network } => {
+            let path = scaled_vector_path_cpu(network, b);
+            if let Some(fill) = node.fill {
+                ctx.set_paint(vc_color(fill, node.opacity));
+                ctx.fill_path(&path);
+            }
+            if let Some((sc, sw)) = node.stroke {
+                ctx.set_paint(vc_color(sc, node.opacity));
+                ctx.set_stroke(Stroke::new(f64::from(sw)));
+                ctx.stroke_path(&path);
+            }
+        }
+    }
+}
+
+fn render_node_gpu(
+    scene: &mut vello::Scene,
+    doc: &Document,
+    id: NodeId,
+    xform: vello::kurbo::Affine,
+    visited: &mut std::collections::HashSet<NodeId>,
+) {
+    use vello::kurbo::{Affine, Rect as KRect, Stroke};
+    use vello::peniko::Fill as PFill;
+
+    if !visited.insert(id) {
+        return;
+    }
+    let Some(node) = doc.nodes.get(id) else {
+        return;
+    };
+    if !node.visible {
+        return;
+    }
+    let b = node.bounds.normalized();
+    let krect = KRect::new(
+        f64::from(b.x),
+        f64::from(b.y),
+        f64::from(b.x + b.w),
+        f64::from(b.y + b.h),
+    );
+    match &node.kind {
+        NodeKind::Frame { clip_content } => {
+            if let Some(fill) = node.fill {
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    v_color(fill, node.opacity),
+                    None,
+                    &krect,
+                );
+            }
+            if !node.children.is_empty() {
+                if *clip_content {
+                    scene.push_clip_layer(PFill::NonZero, xform, &krect);
+                }
+                for &child in &node.children {
+                    render_node_gpu(scene, doc, child, xform, visited);
+                }
+                if *clip_content {
+                    scene.pop_layer();
+                }
+            }
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &krect,
+                );
+            }
+        }
+        NodeKind::Group => {
+            for &child in &node.children {
+                render_node_gpu(scene, doc, child, xform, visited);
+            }
+        }
+        NodeKind::Rect {
+            corner_radius,
+            corner_smoothing,
+        } => {
+            let mut path = squircle_rect_path(b.w, b.h, *corner_radius, *corner_smoothing);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    v_color(fill, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+        NodeKind::Ellipse {
+            start_angle,
+            sweep_angle,
+            inner_ratio,
+        } => {
+            let mut path = ellipse_arc_path(b.w, b.h, *start_angle, *sweep_angle, *inner_ratio);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    v_color(fill, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+        NodeKind::Polygon {
+            sides,
+            corner_radius,
+        } => {
+            let mut path = polygon_path(b.w, b.h, *sides, *corner_radius);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    v_color(fill, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+        NodeKind::Star {
+            points,
+            inner_ratio,
+            corner_radius,
+        } => {
+            let mut path = star_path(b.w, b.h, *points, *inner_ratio, *corner_radius);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some(fill) = node.fill {
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    v_color(fill, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+        NodeKind::Line { flip_x, flip_y } => {
+            let mut path = line_path(b.w, b.h, *flip_x, *flip_y);
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+        NodeKind::Arrow { flip_x, flip_y } => {
+            let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
+            let mut path = arrow_path(b.w, b.h, *flip_x, *flip_y, (sw * 5.0).max(10.0));
+            path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+        NodeKind::Vector { network } => {
+            let path = scaled_vector_path_gpu(network, b);
+            if let Some(fill) = node.fill {
+                scene.fill(
+                    PFill::NonZero,
+                    xform,
+                    v_color(fill, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+            if let Some((sc, sw)) = node.stroke {
+                scene.stroke(
+                    &Stroke::new(f64::from(sw)),
+                    xform,
+                    v_color(sc, node.opacity),
+                    None,
+                    &path,
+                );
+            }
+        }
+    }
+}
+
 fn scaled_vector_path_cpu(network: &VectorNetwork, bounds: Rect) -> vello_cpu::kurbo::BezPath {
     use vello_cpu::kurbo::Affine;
     let mut path = network.to_bez_path();
@@ -1037,8 +1129,9 @@ mod tests {
             tangent_start: Vec2::new(0.0, 0.0),
             tangent_end: Vec2::new(0.0, 0.0),
         });
+        let frame_id = doc.active_roots()[0];
         let overlays = RenderOverlays {
-            selected: doc.active_roots()[1..3].to_vec(),
+            selected: doc.nodes[frame_id].children[0..2].to_vec(),
             draft_rect: None,
             draft_line: Some(((10.0, 10.0), (90.0, 50.0))),
             marquee_rect: Some(Rect::new(20.0, 20.0, 80.0, 60.0)),
@@ -1075,5 +1168,64 @@ mod tests {
             assert!((bb.x1 - 220.0).abs() < 1e-3);
             assert!((bb.y1 - 130.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn frame_clip_content_clips_overflowing_child() {
+        let mut doc = Document::new("Clip Test");
+        let page = doc.active_page.expect("page");
+        doc.pages[page].background = Color::from_srgb_u8(0, 0, 0, 255);
+        let frame_id = doc.insert_root_node(
+            page,
+            vekta_core::Node {
+                name: "Frame".into(),
+                kind: NodeKind::Frame { clip_content: true },
+                bounds: Rect::new(0.0, 0.0, 32.0, 64.0),
+                fill: Some(Color::from_srgb_u8(20, 20, 20, 255)),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        doc.insert_child_node(
+            frame_id,
+            vekta_core::Node {
+                name: "Overflow".into(),
+                kind: NodeKind::Rect {
+                    corner_radius: 0.0,
+                    corner_smoothing: 0.0,
+                },
+                bounds: Rect::new(16.0, 0.0, 40.0, 64.0),
+                fill: Some(Color::from_srgb_u8(255, 0, 0, 255)),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: Some(frame_id),
+                children: Vec::new(),
+            },
+        );
+        let mut renderer = VelloCpuRenderer::new();
+        let clipped =
+            renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 64, 64);
+        // Pixel at (48, 32) is outside Frame width=32 -> must remain black background.
+        let idx = (32 * 64 + 48) * 4;
+        assert_eq!(
+            clipped[idx], 0,
+            "expected clipped pixel red channel to be 0"
+        );
+
+        doc.nodes[frame_id].kind = NodeKind::Frame {
+            clip_content: false,
+        };
+        let unclipped =
+            renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 64, 64);
+        assert!(
+            unclipped[idx] > 200,
+            "expected unclipped child red pixel at (48, 32)"
+        );
     }
 }
