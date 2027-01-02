@@ -56,10 +56,6 @@ jobs:
         with:
           tool: trunk,wasm-opt
 
-      - name: Install Linux fontconfig dev headers (for rustdoc)
-        if: steps.web.outputs.exists == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config
-
       - name: Assemble dist/ bundle
         run: |
           rm -rf dist
@@ -70,9 +66,11 @@ jobs:
           if [ "${{ steps.web.outputs.exists }}" = "true" ]; then
             rm -rf dist/app
             (cd crates/vekta-app-web && trunk build --release --public-url /app/ --dist "$GITHUB_WORKSPACE/dist/app")
-            cargo doc --workspace --exclude vekta-app-desktop --exclude vekta-app-web --no-deps
+            cargo doc --no-deps --release --target wasm32-unknown-unknown \
+              -p vekta-color -p vekta-vector -p vekta-core -p vekta-io \
+              -p vekta-platform -p vekta-tools -p vekta-render -p vekta-text -p vekta-ui
             mkdir -p dist/docs/api
-            cp -R target/doc/* dist/docs/api/
+            cp -R target/wasm32-unknown-unknown/doc/* dist/docs/api/
           fi
 
           ls -la dist dist/app dist/docs
