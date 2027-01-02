@@ -18,6 +18,14 @@ pub enum Tool {
     Rect,
     /// Ellipse (`O`).
     Ellipse,
+    /// Regular Polygon.
+    Polygon,
+    /// Star.
+    Star,
+    /// Line (`L`).
+    Line,
+    /// Arrow (`Shift+L`).
+    Arrow,
     /// Pen vector network tool (`P`).
     Pen,
     /// Hand pan (`H` or `Space`).
@@ -25,6 +33,11 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// True if this tool creates a straight line or arrow directly from drag endpoints.
+    pub const fn is_line_tool(self) -> bool {
+        matches!(self, Self::Line | Self::Arrow)
+    }
+
     /// Build a default new node when clicking/dragging on the canvas with a creation tool.
     pub fn build_node(self, bounds: Rect, count: usize) -> Option<Node> {
         let (name, kind, fill, stroke) = match self {
@@ -38,16 +51,51 @@ impl Tool {
                 format!("Rectangle {}", count + 1),
                 NodeKind::Rect {
                     corner_radius: 12.0,
-                    corner_smoothing: 0.4,
+                    corner_smoothing: 0.6,
                 },
                 Some(Color::from_srgb_u8(99, 102, 241, 255)),
                 None,
             ),
             Self::Ellipse => (
                 format!("Ellipse {}", count + 1),
-                NodeKind::Ellipse,
+                NodeKind::Ellipse {
+                    start_angle: 0.0,
+                    sweep_angle: 360.0,
+                    inner_ratio: 0.0,
+                },
                 Some(Color::from_srgb_u8(56, 189, 248, 255)),
                 None,
+            ),
+            Self::Polygon => (
+                format!("Polygon {}", count + 1),
+                NodeKind::Polygon {
+                    sides: 6,
+                    corner_radius: 0.0,
+                },
+                Some(Color::from_srgb_u8(168, 85, 247, 255)),
+                None,
+            ),
+            Self::Star => (
+                format!("Star {}", count + 1),
+                NodeKind::Star {
+                    points: 5,
+                    inner_ratio: 0.45,
+                    corner_radius: 0.0,
+                },
+                Some(Color::from_srgb_u8(245, 158, 11, 255)),
+                None,
+            ),
+            Self::Line => (
+                format!("Line {}", count + 1),
+                NodeKind::Line { flip_y: false },
+                None,
+                Some((Color::from_srgb_u8(226, 232, 240, 255), 2.0)),
+            ),
+            Self::Arrow => (
+                format!("Arrow {}", count + 1),
+                NodeKind::Arrow { flip_y: false },
+                None,
+                Some((Color::from_srgb_u8(129, 140, 248, 255), 2.0)),
             ),
             Self::Select | Self::Pen | Self::Hand => return None,
         };
@@ -57,6 +105,52 @@ impl Tool {
             bounds,
             fill,
             stroke,
+            opacity: 1.0,
+            visible: true,
+            locked: false,
+            parent: None,
+            children: Vec::new(),
+        })
+    }
+
+    /// Build a `Line` or `Arrow` node preserving exact drag direction via `flip_y`.
+    pub fn build_line_node(
+        self,
+        start_wx: f32,
+        start_wy: f32,
+        cur_wx: f32,
+        cur_wy: f32,
+        count: usize,
+    ) -> Option<Node> {
+        let x = start_wx.min(cur_wx);
+        let y = start_wy.min(cur_wy);
+        let w = (cur_wx - start_wx).abs();
+        let h = (cur_wy - start_wy).abs();
+        let flip_y = (cur_wx >= start_wx) != (cur_wy >= start_wy);
+        let (final_w, final_h) = if w < 1.0 && h < 1.0 {
+            (120.0, 0.0)
+        } else {
+            (w, h)
+        };
+        let (name, kind, color) = match self {
+            Self::Line => (
+                format!("Line {}", count + 1),
+                NodeKind::Line { flip_y },
+                Color::from_srgb_u8(226, 232, 240, 255),
+            ),
+            Self::Arrow => (
+                format!("Arrow {}", count + 1),
+                NodeKind::Arrow { flip_y },
+                Color::from_srgb_u8(129, 140, 248, 255),
+            ),
+            _ => return None,
+        };
+        Some(Node {
+            name,
+            kind,
+            bounds: Rect::new(x, y, final_w, final_h),
+            fill: None,
+            stroke: Some((color, 2.0)),
             opacity: 1.0,
             visible: true,
             locked: false,
@@ -441,5 +535,20 @@ mod tests {
             draft.network.segments[1].tangent_start,
             Vec2::new(30.0, 20.0)
         );
+    }
+
+    #[test]
+    fn line_and_arrow_preserve_drag_direction() {
+        let node = Tool::Arrow
+            .build_line_node(100.0, 200.0, 260.0, 120.0, 0)
+            .expect("arrow");
+        assert_eq!(node.bounds, Rect::new(100.0, 120.0, 160.0, 80.0));
+        assert_eq!(node.kind, NodeKind::Arrow { flip_y: true });
+
+        let horiz = Tool::Line
+            .build_line_node(10.0, 50.0, 110.0, 50.0, 1)
+            .expect("line");
+        assert_eq!(horiz.bounds, Rect::new(10.0, 50.0, 100.0, 0.0));
+        assert_eq!(horiz.kind, NodeKind::Line { flip_y: false });
     }
 }

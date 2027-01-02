@@ -97,6 +97,10 @@ impl Rect {
     }
 }
 
+fn default_full_sweep() -> f32 {
+    360.0
+}
+
 /// Node geometry/kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -109,11 +113,51 @@ pub enum NodeKind {
     Rect {
         /// Corner radius in px.
         corner_radius: f32,
-        /// Corner smoothing (`0.0` circular .. `0.6` squircle).
+        /// Corner smoothing (`0.0` circular .. `0.6` squircle .. `1.0` max).
         corner_smoothing: f32,
     },
-    /// Ellipse primitive.
-    Ellipse,
+    /// Ellipse / pie-arc / donut primitive.
+    Ellipse {
+        /// Arc start angle in degrees.
+        #[serde(default)]
+        start_angle: f32,
+        /// Arc sweep angle in degrees (`360.0` = full ellipse).
+        #[serde(default = "default_full_sweep")]
+        sweep_angle: f32,
+        /// Inner cutout ratio (`0.0` solid .. `0.99` thin ring).
+        #[serde(default)]
+        inner_ratio: f32,
+    },
+    /// Regular N-sided polygon primitive.
+    Polygon {
+        /// Side count (`3..=60`).
+        sides: u32,
+        /// Corner radius in px.
+        #[serde(default)]
+        corner_radius: f32,
+    },
+    /// N-pointed star primitive.
+    Star {
+        /// Point count (`3..=60`).
+        points: u32,
+        /// Inner vertex radius ratio (`0.05..=0.95`).
+        inner_ratio: f32,
+        /// Corner radius in px.
+        #[serde(default)]
+        corner_radius: f32,
+    },
+    /// Straight line segment spanning node bounds diagonal.
+    Line {
+        /// If true, draws from bottom-left to top-right instead of top-left to bottom-right.
+        #[serde(default)]
+        flip_y: bool,
+    },
+    /// Directional arrow segment with terminal arrowhead.
+    Arrow {
+        /// If true, draws from bottom-left to top-right instead of top-left to bottom-right.
+        #[serde(default)]
+        flip_y: bool,
+    },
     /// Multi-segment vector network.
     Vector {
         /// Graph geometry.
@@ -241,7 +285,11 @@ impl Document {
             page,
             Node {
                 name: "Glow Orb".to_string(),
-                kind: NodeKind::Ellipse,
+                kind: NodeKind::Ellipse {
+                    start_angle: 0.0,
+                    sweep_angle: 360.0,
+                    inner_ratio: 0.0,
+                },
                 bounds: Rect::new(500.0, 175.0, 240.0, 240.0),
                 fill: Some(Color::from_srgb_u8(236, 72, 153, 225)),
                 stroke: None,
@@ -296,9 +344,16 @@ impl Document {
             if let Some(node) = self.nodes.get(id)
                 && node.visible
                 && !node.locked
-                && node.bounds.contains(x, y)
             {
-                return Some(id);
+                let pad = match node.kind {
+                    NodeKind::Line { .. } | NodeKind::Arrow { .. } => 6.0,
+                    _ => 0.0,
+                };
+                let b = node.bounds.normalized();
+                let hit = Rect::new(b.x - pad, b.y - pad, b.w + pad * 2.0, b.h + pad * 2.0);
+                if hit.contains(x, y) {
+                    return Some(id);
+                }
             }
         }
         None
@@ -356,12 +411,50 @@ pub enum Command {
         /// New optional fill.
         fill: Option<Color>,
     },
-    /// Update corner radius on a rectangle node.
+    /// Update corner radius on a rectangle, polygon, or star node.
     SetCornerRadius {
         /// Target node ID.
         id: NodeId,
         /// New corner radius.
         radius: f32,
+    },
+    /// Update corner smoothing (`0.0..=1.0`) on a rectangle node.
+    SetCornerSmoothing {
+        /// Target node ID.
+        id: NodeId,
+        /// New smoothing factor.
+        smoothing: f32,
+    },
+    /// Update arc start/sweep angle and inner ratio on an ellipse node.
+    SetEllipseParams {
+        /// Target node ID.
+        id: NodeId,
+        /// Start angle in degrees.
+        start_angle: f32,
+        /// Sweep angle in degrees.
+        sweep_angle: f32,
+        /// Inner cutout ratio (`0.0..=0.99`).
+        inner_ratio: f32,
+    },
+    /// Update side count and corner radius on a polygon node.
+    SetPolygonParams {
+        /// Target node ID.
+        id: NodeId,
+        /// Number of sides (`3..=60`).
+        sides: u32,
+        /// Corner radius in px.
+        corner_radius: f32,
+    },
+    /// Update point count, inner ratio, and corner radius on a star node.
+    SetStarParams {
+        /// Target node ID.
+        id: NodeId,
+        /// Number of points (`3..=60`).
+        points: u32,
+        /// Inner radius ratio (`0.05..=0.95`).
+        inner_ratio: f32,
+        /// Corner radius in px.
+        corner_radius: f32,
     },
     /// Rename a node.
     SetName {
@@ -423,6 +516,26 @@ enum Patch {
         old: f32,
         new: f32,
     },
+    SetCornerSmoothing {
+        id: NodeId,
+        old: f32,
+        new: f32,
+    },
+    SetEllipseParams {
+        id: NodeId,
+        old: (f32, f32, f32),
+        new: (f32, f32, f32),
+    },
+    SetPolygonParams {
+        id: NodeId,
+        old: (u32, f32),
+        new: (u32, f32),
+    },
+    SetStarParams {
+        id: NodeId,
+        old: (u32, f32, f32),
+        new: (u32, f32, f32),
+    },
     SetName {
         id: NodeId,
         old: String,
@@ -453,6 +566,10 @@ impl Patch {
             | Self::SetBounds { id, .. }
             | Self::SetFill { id, .. }
             | Self::SetCornerRadius { id, .. }
+            | Self::SetCornerSmoothing { id, .. }
+            | Self::SetEllipseParams { id, .. }
+            | Self::SetPolygonParams { id, .. }
+            | Self::SetStarParams { id, .. }
             | Self::SetName { id, .. }
             | Self::SetVisible { id, .. }
             | Self::SetLocked { id, .. }
@@ -676,16 +793,122 @@ fn apply_command(
         }
         Command::SetCornerRadius { id, radius } => {
             let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
-            if let NodeKind::Rect { corner_radius, .. } = &mut node.kind {
-                let old = *corner_radius;
-                let clamped = radius.max(0.0);
+            let clamped = radius.max(0.0);
+            let old = match &mut node.kind {
+                NodeKind::Rect { corner_radius, .. }
+                | NodeKind::Polygon { corner_radius, .. }
+                | NodeKind::Star { corner_radius, .. } => {
+                    let prev = *corner_radius;
+                    if (prev - clamped).abs() > f32::EPSILON {
+                        *corner_radius = clamped;
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(old) = old {
+                patches.push(Patch::SetCornerRadius {
+                    id,
+                    old,
+                    new: clamped,
+                });
+            }
+            Ok(None)
+        }
+        Command::SetCornerSmoothing { id, smoothing } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            if let NodeKind::Rect {
+                corner_smoothing, ..
+            } = &mut node.kind
+            {
+                let old = *corner_smoothing;
+                let clamped = smoothing.clamp(0.0, 1.0);
                 if (old - clamped).abs() > f32::EPSILON {
-                    *corner_radius = clamped;
-                    patches.push(Patch::SetCornerRadius {
+                    *corner_smoothing = clamped;
+                    patches.push(Patch::SetCornerSmoothing {
                         id,
                         old,
                         new: clamped,
                     });
+                }
+            }
+            Ok(None)
+        }
+        Command::SetEllipseParams {
+            id,
+            start_angle,
+            sweep_angle,
+            inner_ratio,
+        } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            if let NodeKind::Ellipse {
+                start_angle: sa,
+                sweep_angle: sw,
+                inner_ratio: ir,
+            } = &mut node.kind
+            {
+                let old = (*sa, *sw, *ir);
+                let new = (
+                    start_angle,
+                    sweep_angle.clamp(-360.0, 360.0),
+                    inner_ratio.clamp(0.0, 0.99),
+                );
+                if old != new {
+                    *sa = new.0;
+                    *sw = new.1;
+                    *ir = new.2;
+                    patches.push(Patch::SetEllipseParams { id, old, new });
+                }
+            }
+            Ok(None)
+        }
+        Command::SetPolygonParams {
+            id,
+            sides,
+            corner_radius,
+        } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            if let NodeKind::Polygon {
+                sides: s,
+                corner_radius: r,
+            } = &mut node.kind
+            {
+                let old = (*s, *r);
+                let new = (sides.clamp(3, 60), corner_radius.max(0.0));
+                if old != new {
+                    *s = new.0;
+                    *r = new.1;
+                    patches.push(Patch::SetPolygonParams { id, old, new });
+                }
+            }
+            Ok(None)
+        }
+        Command::SetStarParams {
+            id,
+            points,
+            inner_ratio,
+            corner_radius,
+        } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            if let NodeKind::Star {
+                points: p,
+                inner_ratio: ir,
+                corner_radius: r,
+            } = &mut node.kind
+            {
+                let old = (*p, *ir, *r);
+                let new = (
+                    points.clamp(3, 60),
+                    inner_ratio.clamp(0.05, 0.95),
+                    corner_radius.max(0.0),
+                );
+                if old != new {
+                    *p = new.0;
+                    *ir = new.1;
+                    *r = new.2;
+                    patches.push(Patch::SetStarParams { id, old, new });
                 }
             }
             Ok(None)
@@ -781,10 +1004,63 @@ fn apply_forward_patch(doc: &mut Document, patch: &mut Patch) -> Option<(NodeId,
             None
         }
         Patch::SetCornerRadius { id, new, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id) {
+                match &mut n.kind {
+                    NodeKind::Rect { corner_radius, .. }
+                    | NodeKind::Polygon { corner_radius, .. }
+                    | NodeKind::Star { corner_radius, .. } => *corner_radius = *new,
+                    _ => {}
+                }
+            }
+            None
+        }
+        Patch::SetCornerSmoothing { id, new, .. } => {
             if let Some(n) = doc.nodes.get_mut(*id)
-                && let NodeKind::Rect { corner_radius, .. } = &mut n.kind
+                && let NodeKind::Rect {
+                    corner_smoothing, ..
+                } = &mut n.kind
             {
-                *corner_radius = *new;
+                *corner_smoothing = *new;
+            }
+            None
+        }
+        Patch::SetEllipseParams { id, new, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Ellipse {
+                    start_angle,
+                    sweep_angle,
+                    inner_ratio,
+                } = &mut n.kind
+            {
+                *start_angle = new.0;
+                *sweep_angle = new.1;
+                *inner_ratio = new.2;
+            }
+            None
+        }
+        Patch::SetPolygonParams { id, new, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Polygon {
+                    sides,
+                    corner_radius,
+                } = &mut n.kind
+            {
+                *sides = new.0;
+                *corner_radius = new.1;
+            }
+            None
+        }
+        Patch::SetStarParams { id, new, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Star {
+                    points,
+                    inner_ratio,
+                    corner_radius,
+                } = &mut n.kind
+            {
+                *points = new.0;
+                *inner_ratio = new.1;
+                *corner_radius = new.2;
             }
             None
         }
@@ -852,10 +1128,63 @@ fn apply_inverse_patch(doc: &mut Document, patch: &mut Patch) -> Option<(NodeId,
             None
         }
         Patch::SetCornerRadius { id, old, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id) {
+                match &mut n.kind {
+                    NodeKind::Rect { corner_radius, .. }
+                    | NodeKind::Polygon { corner_radius, .. }
+                    | NodeKind::Star { corner_radius, .. } => *corner_radius = *old,
+                    _ => {}
+                }
+            }
+            None
+        }
+        Patch::SetCornerSmoothing { id, old, .. } => {
             if let Some(n) = doc.nodes.get_mut(*id)
-                && let NodeKind::Rect { corner_radius, .. } = &mut n.kind
+                && let NodeKind::Rect {
+                    corner_smoothing, ..
+                } = &mut n.kind
             {
-                *corner_radius = *old;
+                *corner_smoothing = *old;
+            }
+            None
+        }
+        Patch::SetEllipseParams { id, old, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Ellipse {
+                    start_angle,
+                    sweep_angle,
+                    inner_ratio,
+                } = &mut n.kind
+            {
+                *start_angle = old.0;
+                *sweep_angle = old.1;
+                *inner_ratio = old.2;
+            }
+            None
+        }
+        Patch::SetPolygonParams { id, old, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Polygon {
+                    sides,
+                    corner_radius,
+                } = &mut n.kind
+            {
+                *sides = old.0;
+                *corner_radius = old.1;
+            }
+            None
+        }
+        Patch::SetStarParams { id, old, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Star {
+                    points,
+                    inner_ratio,
+                    corner_radius,
+                } = &mut n.kind
+            {
+                *points = old.0;
+                *inner_ratio = old.1;
+                *corner_radius = old.2;
             }
             None
         }
@@ -1019,7 +1348,11 @@ mod tests {
         let mut bus = CommandBus::new();
         let orphan_id = doc.nodes.insert(Node {
             name: "Detached".into(),
-            kind: NodeKind::Ellipse,
+            kind: NodeKind::Ellipse {
+                start_angle: 0.0,
+                sweep_angle: 360.0,
+                inner_ratio: 0.0,
+            },
             bounds: Rect::new(0.0, 0.0, 20.0, 20.0),
             fill: Some(Color::WHITE),
             stroke: None,
@@ -1073,7 +1406,11 @@ mod tests {
                 Command::CreateNode {
                     node: Node {
                         name: "Shape".into(),
-                        kind: NodeKind::Ellipse,
+                        kind: NodeKind::Ellipse {
+                            start_angle: 0.0,
+                            sweep_angle: 360.0,
+                            inner_ratio: 0.0,
+                        },
                         bounds: orig,
                         fill: Some(Color::WHITE),
                         stroke: None,
@@ -1108,7 +1445,11 @@ mod tests {
         let mut bus = CommandBus::new();
         let id = doc.nodes.insert(Node {
             name: "Seed".into(),
-            kind: NodeKind::Ellipse,
+            kind: NodeKind::Ellipse {
+                start_angle: 0.0,
+                sweep_angle: 360.0,
+                inner_ratio: 0.0,
+            },
             bounds: Rect::new(0.0, 0.0, 30.0, 30.0),
             fill: Some(Color::WHITE),
             stroke: None,
@@ -1127,7 +1468,11 @@ mod tests {
             Command::CreateNode {
                 node: Node {
                     name: "Temp".into(),
-                    kind: NodeKind::Ellipse,
+                    kind: NodeKind::Ellipse {
+                        start_angle: 0.0,
+                        sweep_angle: 360.0,
+                        inner_ratio: 0.0,
+                    },
                     bounds: Rect::new(10.0, 10.0, 20.0, 20.0),
                     fill: Some(Color::WHITE),
                     stroke: None,
@@ -1162,7 +1507,11 @@ mod tests {
             Command::CreateNode {
                 node: Node {
                     name: "Mutated".into(),
-                    kind: NodeKind::Ellipse,
+                    kind: NodeKind::Ellipse {
+                        start_angle: 0.0,
+                        sweep_angle: 360.0,
+                        inner_ratio: 0.0,
+                    },
                     bounds: Rect::new(10.0, 10.0, 20.0, 20.0),
                     fill: Some(Color::WHITE),
                     stroke: None,
@@ -1197,5 +1546,82 @@ mod tests {
         assert_eq!(doc.active_roots().len(), 2);
         let redone2 = doc.active_roots()[1];
         assert_eq!(doc.nodes[redone2].bounds, new_bounds);
+    }
+
+    #[test]
+    fn primitive_parameter_commands_undo_redo() {
+        let mut doc = Document::new("Primitives");
+        let mut bus = CommandBus::new();
+        let poly = bus
+            .execute(
+                &mut doc,
+                "Add Poly",
+                Command::CreateNode {
+                    node: Node {
+                        name: "Poly".into(),
+                        kind: NodeKind::Polygon {
+                            sides: 5,
+                            corner_radius: 0.0,
+                        },
+                        bounds: Rect::new(10.0, 10.0, 100.0, 100.0),
+                        fill: Some(Color::WHITE),
+                        stroke: None,
+                        opacity: 1.0,
+                        visible: true,
+                        locked: false,
+                        parent: None,
+                        children: Vec::new(),
+                    },
+                },
+            )
+            .expect("create")
+            .expect("id");
+        bus.execute(
+            &mut doc,
+            "Edit Poly",
+            Command::SetPolygonParams {
+                id: poly,
+                sides: 8,
+                corner_radius: 12.0,
+            },
+        )
+        .expect("edit");
+        assert_eq!(
+            doc.nodes[poly].kind,
+            NodeKind::Polygon {
+                sides: 8,
+                corner_radius: 12.0
+            }
+        );
+        bus.undo(&mut doc).expect("undo");
+        assert_eq!(
+            doc.nodes[poly].kind,
+            NodeKind::Polygon {
+                sides: 5,
+                corner_radius: 0.0
+            }
+        );
+        let line = bus
+            .execute(
+                &mut doc,
+                "Add Line",
+                Command::CreateNode {
+                    node: Node {
+                        name: "Line".into(),
+                        kind: NodeKind::Line { flip_y: false },
+                        bounds: Rect::new(20.0, 200.0, 100.0, 0.0),
+                        fill: None,
+                        stroke: Some((Color::WHITE, 2.0)),
+                        opacity: 1.0,
+                        visible: true,
+                        locked: false,
+                        parent: None,
+                        children: Vec::new(),
+                    },
+                },
+            )
+            .expect("create line")
+            .expect("line id");
+        assert_eq!(doc.hit_test(60.0, 203.0), Some(line));
     }
 }

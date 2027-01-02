@@ -48,7 +48,7 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
-| Primitive shapes | Rectangle (per-corner radius + **corner smoothing / squircle**), Ellipse (arc/start/sweep/inner ratio), Polygon (count + radius), Star (count + inner ratio + radius), Line, Arrow | P1 | Planned |
+| Primitive shapes | Rectangle (per-corner radius + **corner smoothing / squircle**), Ellipse (arc/start/sweep/inner ratio), Polygon (count + radius), Star (count + inner ratio + radius), Line, Arrow | P1 | In Progress |
 | **Vector Networks** | True graph model (multi-segment vertices, T-junctions, shared edges, closed regions with independent fills & winding rules) | P1 | In Progress |
 | Pen tool (`P`) & Vector Edit mode | Place vertices, drag cubic handles, Bend tool, Paint Bucket (region fill), Cut tool, Delete & Heal, Join/Split, handle mirroring modes (mirror angle & length, mirror angle, no mirroring) | P1–P2 | In Progress |
 | Per-vertex & per-segment control | Per-vertex corner radius & stroke caps; per-segment stroke weights & curves | P2 | Planned |
