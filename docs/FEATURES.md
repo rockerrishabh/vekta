@@ -11,7 +11,7 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
 | Infinite canvas | Smooth pan/zoom (trackpad, wheel, Space+drag, zoom presets, Fit All / Fit Selection, Zoom to 100%) | P1 | In Progress |
-| Multiple pages & dividers | Create, rename, reorder, duplicate, delete pages; page divider rows; per-page background color | P1 | Planned |
+| Multiple pages & dividers | Create, rename, reorder, duplicate, delete pages; page divider rows; per-page background color | P1 | In Progress |
 | Rulers & guides | Horizontal/vertical rulers, draggable guides, snap to guides, lock/hide guides, clear guides | P1 | Planned |
 | Smart snapping & spacing guides | Edge/center/baseline alignment, equal spacing measurement badges, distance redlines (`Alt`/`Option`) | P1 | Planned |
 | Pixel grid & layout grids | Subpixel preview, pixel grid on high zoom, Column/Row/Grid layout overlays (count, type, gutter, margin, color) | P1–P2 | Planned |
@@ -37,7 +37,7 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 | Scale tool (`K`) | Proportional scaling of geometry, strokes, corners, shadows, blurs, and text together | P1 | Planned |
 | Alignment & distribution | Align L/C/R/T/M/B, distribute H/V, tidy up, smart selection drag-to-swap & spacing adjust | P1 | Planned |
 | Layer tree | Nested expand/collapse, search/filter, drag reorder, lock/hide, rename (`Ctrl/Cmd+R` batch rename w/ regex & numbering) | P1 | In Progress |
-| Grouping & containers | Groups, Frames (clip content, resize independent), **Sections** (canvas organization + ready-for-dev status) | P1–P2 | Planned |
+| Grouping & containers | Groups, Frames (clip content, resize independent), **Sections** (canvas organization + ready-for-dev status) | P1–P2 | In Progress |
 | Masks | Alpha masks, **Vector masks**, **Luminance masks**, toggle mask outline | P2 | Planned |
 | Slices | Export-only slice regions independent of layer bounds | P3 | Planned |
 | Copy / Paste | Internal clipboard, Copy/Paste properties (`Alt+Ctrl+C/V`), Copy as SVG/PNG/CSS, Paste over selection, Paste to replace | P1–P3 | Planned |
