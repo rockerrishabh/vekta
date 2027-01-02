@@ -107,7 +107,7 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 | **OpenType Features** | Ligatures, contextual alternates, tabular/lining/oldstyle numerals, fractions, stylistic sets (`ss01`–`ss20`), ordinals | P3 | Planned |
 | **Text on Path** | Attach editable text directly to any vector path with offset, alignment, and flip controls | P3 | Planned |
 | **RTL / BiDi / CJK shaping** | Unicode bidirectional layout, Arabic/Hebrew shaping, CJK line-breaking & vertical metrics fallback | P3 | Planned |
-| Font discovery & embedding | Windows system fonts, bundled open-source fallback (**Inter / Noto**), user font upload/embed in `.vekta`, Web opt-in **Local Font Access API** (Chromium), missing-font substitution modal | P1–P3 | Planned |
+| Font discovery & embedding | Windows system fonts, bundled open-source fallback (**Inter / Noto**), user font upload/embed in `.vekta`, Web opt-in **Local Font Access API** (Chromium), missing-font substitution modal | P1–P3 | In Progress |
 
 ---
 
