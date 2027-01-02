@@ -43,6 +43,13 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
+      - name: Cache Cargo dependencies (Phase 1+)
+        if: steps.web.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "deploy-wasm"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Install trunk & wasm-opt (Phase 1+)
         if: steps.web.outputs.exists == 'true'
         uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
@@ -59,9 +66,11 @@ jobs:
           if [ "${{ steps.web.outputs.exists }}" = "true" ]; then
             rm -rf dist/app
             (cd crates/vekta-app-web && trunk build --release --public-url /app/ --dist "$GITHUB_WORKSPACE/dist/app")
-            cargo doc --workspace --no-deps
+            cargo doc --no-deps --release --target wasm32-unknown-unknown \
+              -p vekta-color -p vekta-vector -p vekta-core -p vekta-io \
+              -p vekta-platform -p vekta-tools -p vekta-render -p vekta-text -p vekta-ui
             mkdir -p dist/docs/api
-            cp -R target/doc/* dist/docs/api/
+            cp -R target/wasm32-unknown-unknown/doc/* dist/docs/api/
           fi
 
           ls -la dist dist/app dist/docs
