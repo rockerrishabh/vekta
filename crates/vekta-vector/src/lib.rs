@@ -268,35 +268,4 @@ mod tests {
             "expected curve bulge above anchors, got {max:?}"
         );
     }
-
-    #[test]
-    fn bounds_includes_cubic_curve_extrema() {
-        let net = VectorNetwork {
-            vertices: vec![
-                VectorVertex {
-                    pos: Vec2::new(0.0, 0.0),
-                    corner_radius: 0.0,
-                    mirroring: HandleMirroring::None,
-                },
-                VectorVertex {
-                    pos: Vec2::new(100.0, 0.0),
-                    corner_radius: 0.0,
-                    mirroring: HandleMirroring::None,
-                },
-            ],
-            segments: vec![VectorSegment {
-                start: 0,
-                end: 1,
-                tangent_start: Vec2::new(0.0, 80.0),
-                tangent_end: Vec2::new(0.0, 80.0),
-            }],
-            regions: Vec::new(),
-        };
-        let (min, max) = net.bounds().expect("curve bounds");
-        assert!(min.x <= 0.0 && max.x >= 100.0);
-        assert!(
-            max.y > 50.0,
-            "expected curve bulge above anchors, got {max:?}"
-        );
-    }
 }
