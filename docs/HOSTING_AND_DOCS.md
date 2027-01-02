@@ -58,12 +58,12 @@ Canonical server block lives at [`deploy/nginx/vekta.rockerrishabh.me.conf`](../
 
 | Secret | Required | Purpose |
 | :--- | :---: | :--- |
-| `VPS_HOST` | Yes | VPS IP address or hostname |
-| `VPS_USER` | Yes | Dedicated non-root deploy user (e.g., `vekta-deploy`) |
-| `VPS_SSH_KEY` | Yes | Private ED25519 SSH key matching `~/.ssh/authorized_keys` on the VPS |
-| `VPS_PORT` | No | SSH port (defaults to `22`) |
-| `VPS_WEB_ROOT` | No | Remote web root (defaults to `/var/www/vekta`) |
-| `VPS_KNOWN_HOSTS` | Recommended | Output of `ssh-keyscan -p <port> <host>` for strict pinned host verification |
+| `SSH_HOST` | Yes | VPS IP address or hostname |
+| `SSH_USER` | Yes | Dedicated non-root deploy user (e.g., `vekta-deploy`) |
+| `SSH_PRIVATE_KEY` | Yes | Private ED25519 SSH key matching `~/.ssh/authorized_keys` on the VPS |
+| `SSH_PORT` | No | SSH port (defaults to `22`) |
+| `REMOTE_TARGET_PATH` | No | Remote web root (defaults to `/var/www/vekta`) |
+| `SSH_KNOWN_HOSTS` | Recommended | Output of `ssh-keyscan -p <port> <host>` for strict pinned host verification |
 
 ---
 

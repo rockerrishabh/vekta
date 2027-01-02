@@ -83,15 +83,15 @@ jobs:
       - name: Check VPS secrets
         id: vps
         env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.SSH_HOST }}
+          VPS_USER: ${{ secrets.SSH_USER }}
+          VPS_SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           if [ -n "$VPS_HOST" ] && [ -n "$VPS_USER" ] && [ -n "$VPS_SSH_KEY" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::VPS_HOST / VPS_USER / VPS_SSH_KEY secrets are not set yet — skipping VPS upload. dist/ built cleanly."
+            echo "::notice::SSH_HOST / SSH_USER / SSH_PRIVATE_KEY secrets are not set yet — skipping VPS upload. dist/ built cleanly."
           fi
 
       - name: Download dist/ artifact
@@ -104,12 +104,12 @@ jobs:
       - name: Deploy atomically with rsync over SSH
         if: steps.vps.outputs.configured == 'true'
         env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
-          VPS_WEB_ROOT: ${{ secrets.VPS_WEB_ROOT || '/var/www/vekta' }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.SSH_HOST }}
+          VPS_USER: ${{ secrets.SSH_USER }}
+          VPS_PORT: ${{ secrets.SSH_PORT || '22' }}
+          VPS_WEB_ROOT: ${{ secrets.REMOTE_TARGET_PATH || '/var/www/vekta' }}
+          VPS_SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           install -d -m 700 ~/.ssh
