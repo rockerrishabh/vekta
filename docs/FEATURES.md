@@ -67,7 +67,7 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
-| Linear-light compositing | Internal f32 linear RGBA pipeline for accurate blending, blurs, and lighting | P0–P1 | Done |
+| Linear-light compositing | Internal f32 linear RGBA pipeline for accurate blending, blurs, and lighting | P0–P1 | In Progress |
 | Color profiles | **sRGB** & **Display P3** document color profiles with gamut mapping & ICC export | P1–P3 | In Progress |
 | Color pickers & models | Hex, RGB, HSL, HSB, **OKLCH**, OKLab, Display P3; eyedropper (`I`); contrast checker (WCAG AA/AAA) | P1–P3 | In Progress |
 | Multiple stacked fills & strokes | Arbitrary ordered lists of fills and strokes per node, each with visibility, opacity, and blend mode | P1 | Planned |

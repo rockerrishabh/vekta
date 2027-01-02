@@ -174,20 +174,30 @@ impl Color {
     /// Perceptually gamut-map an out-of-gamut color into linear sRGB by reducing
     /// OKLCH chroma while preserving lightness and hue.
     pub fn gamut_map_srgb(self) -> Self {
-        if self.is_in_srgb_gamut() {
+        let clean = |v: f32| {
+            if v.is_nan() {
+                0.0
+            } else if v.is_infinite() {
+                if v.is_sign_positive() { 1.0 } else { 0.0 }
+            } else {
+                v
+            }
+        };
+        let src = Self::rgba(clean(self.r), clean(self.g), clean(self.b), clean(self.a));
+        if src.is_in_srgb_gamut() {
             return Self::rgba(
-                self.r.clamp(0.0, 1.0),
-                self.g.clamp(0.0, 1.0),
-                self.b.clamp(0.0, 1.0),
-                self.a.clamp(0.0, 1.0),
+                src.r.clamp(0.0, 1.0),
+                src.g.clamp(0.0, 1.0),
+                src.b.clamp(0.0, 1.0),
+                src.a.clamp(0.0, 1.0),
             );
         }
-        let ok = self.to_oklch();
+        let ok = src.to_oklch();
         if ok.l <= 0.0 {
-            return Self::rgba(0.0, 0.0, 0.0, self.a.clamp(0.0, 1.0));
+            return Self::rgba(0.0, 0.0, 0.0, src.a.clamp(0.0, 1.0));
         }
         if ok.l >= 1.0 {
-            return Self::rgba(1.0, 1.0, 1.0, self.a.clamp(0.0, 1.0));
+            return Self::rgba(1.0, 1.0, 1.0, src.a.clamp(0.0, 1.0));
         }
         let mut lo = 0.0_f32;
         let mut hi = ok.c;
@@ -215,7 +225,7 @@ impl Color {
             mapped.r.clamp(0.0, 1.0),
             mapped.g.clamp(0.0, 1.0),
             mapped.b.clamp(0.0, 1.0),
-            self.a.clamp(0.0, 1.0),
+            src.a.clamp(0.0, 1.0),
         )
     }
 
@@ -278,7 +288,7 @@ impl Color {
         let min = r.min(g).min(b);
         let delta = max - min;
         let l = (max + min) * 0.5;
-        if delta <= 1e-6 {
+        if delta == 0.0 {
             return Hsl {
                 h: 0.0,
                 s: 0.0,
@@ -313,8 +323,8 @@ impl Color {
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
         let delta = max - min;
-        let s = if max <= 1e-6 { 0.0 } else { delta / max };
-        let h = if delta <= 1e-6 {
+        let s = if max == 0.0 { 0.0 } else { delta / max };
+        let h = if delta == 0.0 {
             0.0
         } else {
             hue_degrees(r, g, b, max, delta)
@@ -340,9 +350,9 @@ impl Color {
         let m = 0.211_903_5 * self.r + 0.680_699_5 * self.g + 0.107_396_96 * self.b;
         let s = 0.088_302_46 * self.r + 0.281_718_85 * self.g + 0.629_978_7 * self.b;
 
-        let l_ = l.max(0.0).cbrt();
-        let m_ = m.max(0.0).cbrt();
-        let s_ = s.max(0.0).cbrt();
+        let l_ = l.cbrt();
+        let m_ = m.cbrt();
+        let s_ = s.cbrt();
 
         Oklab {
             l: 0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
@@ -423,9 +433,9 @@ impl Color {
 }
 
 fn hue_degrees(r: f32, g: f32, b: f32, max: f32, delta: f32) -> f32 {
-    let raw = if (max - r).abs() <= 1e-6 {
+    let raw = if max == r {
         ((g - b) / delta).rem_euclid(6.0)
-    } else if (max - g).abs() <= 1e-6 {
+    } else if max == g {
         (b - r) / delta + 2.0
     } else {
         (r - g) / delta + 4.0
@@ -534,6 +544,12 @@ mod tests {
         let orig_l = as_srgb.to_oklch().l;
         let mapped_l = mapped.to_oklch().l;
         assert!((orig_l - mapped_l).abs() < 0.02);
+
+        // Non-finite inputs must always map to finite in-gamut values.
+        let inf_mapped =
+            Color::rgba(f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 1.0).gamut_map_srgb();
+        assert!(inf_mapped.is_in_srgb_gamut());
+        assert_eq!(inf_mapped, Color::rgba(1.0, 0.0, 0.0, 1.0));
     }
 
     #[test]
