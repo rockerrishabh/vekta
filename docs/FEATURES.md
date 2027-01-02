@@ -67,9 +67,9 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
-| Linear-light compositing | Internal f32 linear RGBA pipeline for accurate blending, blurs, and lighting | P0–P1 | Spike |
-| Color profiles | **sRGB** & **Display P3** document color profiles with gamut mapping & ICC export | P1–P3 | Planned |
-| Color pickers & models | Hex, RGB, HSL, HSB, **OKLCH**, OKLab, Display P3; eyedropper (`I`); contrast checker (WCAG AA/AAA) | P1–P3 | Planned |
+| Linear-light compositing | Internal f32 linear RGBA pipeline for accurate blending, blurs, and lighting | P0–P1 | In Progress |
+| Color profiles | **sRGB** & **Display P3** document color profiles with gamut mapping & ICC export | P1–P3 | In Progress |
+| Color pickers & models | Hex, RGB, HSL, HSB, **OKLCH**, OKLab, Display P3; eyedropper (`I`); contrast checker (WCAG AA/AAA) | P1–P3 | In Progress |
 | Multiple stacked fills & strokes | Arbitrary ordered lists of fills and strokes per node, each with visibility, opacity, and blend mode | P1 | Planned |
 | Gradient fills & strokes | Linear, Radial, Angular, Diamond; interactive on-canvas handles; interpolation in sRGB/Linear/P3/OKLab/OKLCH | P1–P3 | Planned |
 | Image & video-frame fills | Fill/Fit/Crop/Tile modes, crop transform handles, adjustments (exposure, contrast, saturation, temperature, tint, highlights, shadows), rotate 90° | P2 | Planned |
