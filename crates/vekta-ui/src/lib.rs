@@ -14,7 +14,10 @@ use vekta_core::{
     TextStyle,
 };
 use vekta_render::{Camera, PenPreview, RenderOverlays, VelloCpuRenderer, VelloGpuRenderer, wgpu};
-use vekta_text::{DEFAULT_FONT_FAMILY, TextAlignment, TextEngine, TextLayoutRequest};
+use vekta_text::{
+    DEFAULT_FONT_FAMILY, INTER_BOLD_TTF, INTER_REGULAR_TTF, TextAlignment, TextEngine,
+    TextLayoutRequest,
+};
 use vekta_tools::{DragState, PenDraft, ResizeHandle, Tool, scale_rect_within};
 use web_time::Instant;
 
@@ -110,6 +113,25 @@ impl VektaApp {
     /// GPU rendering on compute-capable adapters and `vello_cpu 0.5.0` fallback
     /// on WebGL2 / non-compute environments.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "vekta_inter".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(INTER_REGULAR_TTF)),
+        );
+        fonts.font_data.insert(
+            "vekta_inter_bold".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(INTER_BOLD_TTF)),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Name("vekta_inter".into()),
+            vec!["vekta_inter".to_owned()],
+        );
+        fonts.families.insert(
+            egui::FontFamily::Name("vekta_inter_bold".into()),
+            vec!["vekta_inter_bold".to_owned()],
+        );
+        cc.egui_ctx.set_fonts(fonts);
+
         let backend = Self::init_backend(cc);
         let status = match &backend {
             CanvasBackend::Gpu { label, .. } => format!("Ready · {label}"),
@@ -265,6 +287,12 @@ impl VektaApp {
     }
 
     fn begin_text_edit(&mut self, id: NodeId) {
+        if self.editing_text == Some(id) {
+            return;
+        }
+        if self.editing_text.is_some() {
+            self.commit_text_edit();
+        }
         let Some(node) = self.doc.nodes.get(id) else {
             return;
         };
@@ -349,6 +377,9 @@ impl VektaApp {
         let Some(node) = self.doc.nodes.get(id).cloned() else {
             return;
         };
+        if node.locked {
+            return;
+        }
         let NodeKind::Text { content, .. } = &node.kind else {
             return;
         };
@@ -1082,11 +1113,52 @@ impl VektaApp {
                 DragState::Resize { handle, items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
                     let mut first_resized = None;
+                    let layer_count = items.len();
                     let resized_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-                    let mut group_refit_cmds = Vec::new();
-                    self.append_ancestor_group_refit_cmds(&resized_ids, &mut group_refit_cmds);
                     let horizontal_resize =
                         !matches!(handle, ResizeHandle::North | ResizeHandle::South);
+
+                    // If horizontally resizing a single AutoWidth text layer, switch to AutoHeight
+                    // and measure wrapped height at the dragged width before computing group refits.
+                    let mut auto_height_switch: Option<(NodeId, TextStyle, Rect)> = None;
+                    if layer_count == 1
+                        && horizontal_resize
+                        && let Some((id, _)) = items.first()
+                        && let Some(node) = self.doc.nodes.get(*id).cloned()
+                        && let NodeKind::Text {
+                            content,
+                            font_family,
+                            font_size,
+                            font_weight,
+                            italic,
+                            line_height,
+                            letter_spacing,
+                            align,
+                            resize_mode: TextResizeMode::AutoWidth,
+                        } = &node.kind
+                    {
+                        let style = TextStyle {
+                            font_family: font_family.clone(),
+                            font_size: *font_size,
+                            font_weight: *font_weight,
+                            italic: *italic,
+                            line_height: *line_height,
+                            letter_spacing: *letter_spacing,
+                            align: *align,
+                            resize_mode: TextResizeMode::AutoHeight,
+                        };
+                        let measured = self
+                            .measure_text_bounds(&node, content, &style)
+                            .unwrap_or(node.bounds);
+                        if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            n.bounds = measured;
+                        }
+                        auto_height_switch = Some((*id, style, measured));
+                    }
+
+                    let mut group_refit_cmds = Vec::new();
+                    self.append_ancestor_group_refit_cmds(&resized_ids, &mut group_refit_cmds);
+
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             if first_resized.is_none() {
@@ -1098,52 +1170,26 @@ impl VektaApp {
                                 id: *id,
                                 bounds: final_bounds,
                             });
-                            // Dragging a side/corner handle switches AutoWidth text to AutoHeight (Figma).
-                            if items.len() == 1
-                                && horizontal_resize
-                                && let NodeKind::Text {
-                                    font_family,
-                                    font_size,
-                                    font_weight,
-                                    italic,
-                                    line_height,
-                                    letter_spacing,
-                                    align,
-                                    resize_mode: TextResizeMode::AutoWidth,
-                                    ..
-                                } = &n.kind
-                            {
-                                cmds.push(Command::SetTextStyle {
-                                    id: *id,
-                                    style: TextStyle {
-                                        font_family: font_family.clone(),
-                                        font_size: *font_size,
-                                        font_weight: *font_weight,
-                                        italic: *italic,
-                                        line_height: *line_height,
-                                        letter_spacing: *letter_spacing,
-                                        align: *align,
-                                        resize_mode: TextResizeMode::AutoHeight,
-                                    },
-                                });
-                            }
                         }
                     }
-                    let count = cmds.len();
+                    if let Some((id, style, _)) = auto_height_switch {
+                        cmds.push(Command::SetTextStyle { id, style });
+                    }
                     cmds.extend(group_refit_cmds);
-                    let label = if count == 1 {
+                    let label = if layer_count == 1 {
                         "Resize".to_string()
                     } else {
-                        format!("Resize {count} layers")
+                        format!("Resize {layer_count} layers")
                     };
-                    if count > 0 && self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
-                        self.status = if count == 1
+                    if layer_count > 0 && self.bus.execute_batch(&mut self.doc, label, cmds).is_ok()
+                    {
+                        self.status = if layer_count == 1
                             && let Some(id) = first_resized
                             && let Some(node) = self.doc.nodes.get(id)
                         {
                             format!("Resized {}", node.name)
                         } else {
-                            format!("Resized {count} layers")
+                            format!("Resized {layer_count} layers")
                         };
                     }
                 }
@@ -1310,32 +1356,81 @@ impl VektaApp {
             let text_meta = self.doc.nodes.get(edit_id).and_then(|n| {
                 if let NodeKind::Text {
                     font_size,
+                    font_weight,
+                    italic,
+                    line_height,
+                    letter_spacing,
                     align,
                     resize_mode,
                     ..
                 } = &n.kind
                 {
                     let c = n.fill.unwrap_or(Color::WHITE).to_srgb_u8();
+                    let alpha = (f32::from(c[3]) * n.opacity.clamp(0.0, 1.0)).round() as u8;
                     Some((
                         n.bounds.normalized(),
                         *font_size,
+                        *font_weight,
+                        *italic,
+                        *line_height,
+                        *letter_spacing,
                         *align,
                         *resize_mode,
-                        egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+                        egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha),
                     ))
                 } else {
                     None
                 }
             });
-            if let Some((b, font_size, align, resize_mode, color)) = text_meta {
+            if let Some((
+                b,
+                font_size,
+                font_weight,
+                italic,
+                line_height,
+                letter_spacing,
+                align,
+                resize_mode,
+                color,
+            )) = text_meta
+            {
+                let scale = self.camera.zoom / ppp;
                 let (sx, sy) = self.camera.world_to_screen(b.x, b.y);
                 let pos = egui::pos2(rect.min.x + sx / ppp, rect.min.y + sy / ppp);
-                let box_w = (b.w * self.camera.zoom / ppp).max(40.0);
-                let px_size = (font_size * self.camera.zoom / ppp).max(8.0);
+                let box_w = (b.w * scale).max(16.0);
+                let px_size = (font_size * scale).max(8.0);
+                let lh_px = line_height.map(|lh| (lh * scale).max(px_size));
+                let tracking_px = letter_spacing * scale;
+                let egui_family = if font_weight >= 600.0 {
+                    egui::FontFamily::Name("vekta_inter_bold".into())
+                } else {
+                    egui::FontFamily::Name("vekta_inter".into())
+                };
+                let font_id = egui::FontId::new(px_size, egui_family);
                 let halign = match align {
                     TextAlign::Center => egui::Align::Center,
                     TextAlign::Right => egui::Align::Max,
                     TextAlign::Left | TextAlign::Justified => egui::Align::Min,
+                };
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let mut job = egui::text::LayoutJob::single_section(
+                        buf.as_str().to_owned(),
+                        egui::TextFormat {
+                            font_id: font_id.clone(),
+                            color,
+                            italics: italic,
+                            extra_letter_spacing: tracking_px,
+                            line_height: lh_px,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap.max_width = if matches!(resize_mode, TextResizeMode::AutoWidth) {
+                        f32::INFINITY
+                    } else {
+                        wrap_width
+                    };
+                    job.halign = halign;
+                    ui.fonts_mut(|f| f.layout_job(job))
                 };
                 let mut should_commit = false;
                 let area_resp = egui::Area::new(egui::Id::unique("vekta_inline_text_editor"))
@@ -1343,7 +1438,10 @@ impl VektaApp {
                     .order(egui::Order::Foreground)
                     .show(ui.ctx(), |ui| {
                         let desired_w = match resize_mode {
-                            TextResizeMode::AutoWidth => box_w.max(120.0),
+                            TextResizeMode::AutoWidth => match align {
+                                TextAlign::Center | TextAlign::Right => box_w,
+                                TextAlign::Left | TextAlign::Justified => box_w.max(40.0),
+                            },
                             TextResizeMode::AutoHeight | TextResizeMode::Fixed => box_w,
                         };
                         let frame = egui::Frame::NONE.stroke(egui::Stroke::new(
@@ -1353,8 +1451,7 @@ impl VektaApp {
                         let inner = frame.show(ui, |ui| {
                             let edit = egui::TextEdit::multiline(&mut self.text_edit_buf)
                                 .frame(egui::Frame::NONE)
-                                .font(egui::FontId::proportional(px_size))
-                                .text_color(color)
+                                .layouter(&mut layouter)
                                 .align(egui::Align2([halign, egui::Align::TOP]))
                                 .desired_width(desired_w)
                                 .desired_rows(1);
@@ -2093,6 +2190,11 @@ impl eframe::App for VektaApp {
                                     align,
                                     resize_mode,
                                 } => {
+                                    let is_locked = self
+                                        .doc
+                                        .nodes
+                                        .get(id)
+                                        .is_some_and(|n| n.locked);
                                     let mut style = TextStyle {
                                         font_family,
                                         font_size,
@@ -2107,135 +2209,141 @@ impl eframe::App for VektaApp {
                                     let is_missing = self
                                         .text_engine
                                         .is_font_missing(&style.font_family);
-                                    if is_missing {
+                                    let families = self.ensure_font_families().to_vec();
+                                    let mut open_editor = false;
+                                    ui.add_enabled_ui(!is_locked, |ui| {
+                                        if is_missing {
+                                            ui.horizontal(|ui| {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(245, 158, 11),
+                                                    "Missing font (using Inter)",
+                                                );
+                                                if ui.small_button("Use Inter").clicked() {
+                                                    style.font_family =
+                                                        DEFAULT_FONT_FAMILY.to_string();
+                                                    style_changed = true;
+                                                }
+                                            });
+                                        }
+                                        egui::ComboBox::from_label("Font")
+                                            .selected_text(&style.font_family)
+                                            .show_ui(ui, |ui| {
+                                                for fam in &families {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut style.font_family,
+                                                            fam.clone(),
+                                                            fam,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        style_changed = true;
+                                                    }
+                                                }
+                                            });
                                         ui.horizontal(|ui| {
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(245, 158, 11),
-                                                "Missing font (using Inter)",
-                                            );
-                                            if ui.small_button("Use Inter").clicked() {
-                                                style.font_family =
-                                                    DEFAULT_FONT_FAMILY.to_string();
+                                            ui.label("Size");
+                                            style_changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut style.font_size)
+                                                        .range(1.0..=1024.0)
+                                                        .speed(0.5),
+                                                )
+                                                .changed();
+                                            style_changed |=
+                                                ui.checkbox(&mut style.italic, "Italic").changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Weight");
+                                            style_changed |= ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut style.font_weight,
+                                                        100.0..=900.0,
+                                                    )
+                                                    .step_by(100.0),
+                                                )
+                                                .changed();
+                                        });
+                                        let mut auto_lh = style.line_height.is_none();
+                                        ui.horizontal(|ui| {
+                                            ui.label("Line H");
+                                            if ui.checkbox(&mut auto_lh, "Auto").changed() {
+                                                style.line_height = if auto_lh {
+                                                    None
+                                                } else {
+                                                    Some((style.font_size * 1.25).round())
+                                                };
+                                                style_changed = true;
+                                            }
+                                            if let Some(mut lh) = style.line_height
+                                                && ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut lh)
+                                                            .range(1.0..=4096.0)
+                                                            .speed(0.5),
+                                                    )
+                                                    .changed()
+                                            {
+                                                style.line_height = Some(lh);
                                                 style_changed = true;
                                             }
                                         });
-                                    }
-                                    let families = self.ensure_font_families().to_vec();
-                                    egui::ComboBox::from_label("Font")
-                                        .selected_text(&style.font_family)
-                                        .show_ui(ui, |ui| {
-                                            for fam in &families {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Tracking");
+                                            style_changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut style.letter_spacing)
+                                                        .range(-50.0..=100.0)
+                                                        .speed(0.2),
+                                                )
+                                                .changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Align");
+                                            for (val, lbl) in [
+                                                (TextAlign::Left, "L"),
+                                                (TextAlign::Center, "C"),
+                                                (TextAlign::Right, "R"),
+                                                (TextAlign::Justified, "J"),
+                                            ] {
                                                 if ui
-                                                    .selectable_value(
-                                                        &mut style.font_family,
-                                                        fam.clone(),
-                                                        fam,
-                                                    )
-                                                    .changed()
+                                                    .selectable_label(style.align == val, lbl)
+                                                    .clicked()
                                                 {
+                                                    style.align = val;
                                                     style_changed = true;
                                                 }
                                             }
                                         });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Size");
-                                        style_changed |= ui
-                                            .add(
-                                                egui::DragValue::new(&mut style.font_size)
-                                                    .range(1.0..=1024.0)
-                                                    .speed(0.5),
-                                            )
-                                            .changed();
-                                        style_changed |=
-                                            ui.checkbox(&mut style.italic, "Italic").changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Weight");
-                                        style_changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut style.font_weight,
-                                                    100.0..=900.0,
-                                                )
-                                                .step_by(100.0),
-                                            )
-                                            .changed();
-                                    });
-                                    let mut auto_lh = style.line_height.is_none();
-                                    ui.horizontal(|ui| {
-                                        ui.label("Line H");
-                                        if ui.checkbox(&mut auto_lh, "Auto").changed() {
-                                            style.line_height = if auto_lh {
-                                                None
-                                            } else {
-                                                Some((style.font_size * 1.25).round())
-                                            };
-                                            style_changed = true;
-                                        }
-                                        if let Some(mut lh) = style.line_height
-                                            && ui
-                                                .add(
-                                                    egui::DragValue::new(&mut lh)
-                                                        .range(1.0..=4096.0)
-                                                        .speed(0.5),
-                                                )
-                                                .changed()
-                                        {
-                                            style.line_height = Some(lh);
-                                            style_changed = true;
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Tracking");
-                                        style_changed |= ui
-                                            .add(
-                                                egui::DragValue::new(&mut style.letter_spacing)
-                                                    .range(-50.0..=100.0)
-                                                    .speed(0.2),
-                                            )
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Align");
-                                        for (val, lbl) in [
-                                            (TextAlign::Left, "L"),
-                                            (TextAlign::Center, "C"),
-                                            (TextAlign::Right, "R"),
-                                            (TextAlign::Justified, "J"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(style.align == val, lbl)
-                                                .clicked()
-                                            {
-                                                style.align = val;
-                                                style_changed = true;
+                                        ui.horizontal(|ui| {
+                                            ui.label("Box");
+                                            for (val, lbl) in [
+                                                (TextResizeMode::AutoWidth, "Auto W"),
+                                                (TextResizeMode::AutoHeight, "Auto H"),
+                                                (TextResizeMode::Fixed, "Fixed"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(style.resize_mode == val, lbl)
+                                                    .clicked()
+                                                {
+                                                    style.resize_mode = val;
+                                                    style_changed = true;
+                                                }
                                             }
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Box");
-                                        for (val, lbl) in [
-                                            (TextResizeMode::AutoWidth, "Auto W"),
-                                            (TextResizeMode::AutoHeight, "Auto H"),
-                                            (TextResizeMode::Fixed, "Fixed"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(style.resize_mode == val, lbl)
-                                                .clicked()
-                                            {
-                                                style.resize_mode = val;
-                                                style_changed = true;
+                                        });
+                                        let preview_chars = content.chars().count();
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{preview_chars} chars"));
+                                            if ui.button("Edit Text").clicked() {
+                                                open_editor = true;
                                             }
-                                        }
+                                        });
                                     });
-                                    let preview_chars = content.chars().count();
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("{preview_chars} chars"));
-                                        if ui.button("Edit Text").clicked() {
-                                            self.begin_text_edit(id);
-                                        }
-                                    });
-                                    if style_changed {
+                                    if open_editor {
+                                        self.begin_text_edit(id);
+                                    }
+                                    if style_changed && !is_locked {
                                         self.apply_text_style(id, style);
                                     }
                                 }
