@@ -10,6 +10,7 @@ Welcome to Vekta's blueprint and engineering documentation hub. Return to the re
 | :--- | :--- |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Workspace crate layout, `SlotMap` + transactional Command Bus + inverse-delta undo, linear/Display P3 color, vector networks, Auto Layout, typography, `.vekta` ZIP/CBOR format, OPFS/FS Access API persistence, WASM plugins, UX/A11y/i18n |
 | [SPIKE_PLAN.md](./SPIKE_PLAN.md) | Phase 0 evaluation protocol & pass/fail rubric for **Track A (Renderer & Text)** and **Track B (UI Shell)** |
+| [SPIKE_RESULTS.md](./SPIKE_RESULTS.md) | Recorded Phase 0 benchmark tables, WASM sizes, and winning outcomes (archived at `spike/phase-0-results`) |
 | [AI_AGENT.md](./AI_AGENT.md) | BYOK multi-provider AI design agent, Command Bus tool mirror, vision feedback loop, Preview/Approve safety, key storage, and desktop MCP server (`vekta-mcp`) |
 | [adr/README.md](./adr/README.md) | Architecture Decision Records (`ADR-0001`–`ADR-0009`) |
 

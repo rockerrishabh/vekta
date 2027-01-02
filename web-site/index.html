@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vekta — Open-Source, Offline-First Design Tool in Rust</title>
+    <meta
+      name="description"
+      content="An open-source, fully offline, pure-Rust design tool targeting full Figma Design parity with a BYOK AI design agent and local MCP server."
+    />
+    <style>
+      :root {
+        --bg: #121318;
+        --surface: #1b1d24;
+        --border: rgba(255, 255, 255, 0.1);
+        --text: #f2f4f8;
+        --muted: #9da5b4;
+        --accent: #6366f1;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f8f9fc;
+          --surface: #ffffff;
+          --border: rgba(15, 23, 42, 0.12);
+          --text: #111827;
+          --muted: #4b5563;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+      main {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 5rem 1.5rem 4rem;
+      }
+      h1 { font-size: clamp(2.4rem, 5vw, 3.6rem); margin: 0 0 0.75rem; letter-spacing: -0.03em; }
+      p.lead { font-size: 1.15rem; color: var(--muted); max-width: 62ch; margin: 0 0 2rem; }
+      .cta { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 3rem; }
+      .btn {
+        display: inline-block; padding: 0.7rem 1.2rem; border-radius: 8px;
+        text-decoration: none; font-weight: 600; font-size: 0.95rem;
+        border: 1px solid var(--border); color: var(--text); background: var(--surface);
+      }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
+      .card {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 12px; padding: 1.15rem;
+      }
+      .card h2 { font-size: 1rem; margin: 0 0 0.4rem; }
+      .card p { font-size: 0.92rem; color: var(--muted); margin: 0; }
+      footer { margin-top: 3.5rem; font-size: 0.85rem; color: var(--muted); }
+      footer a { color: inherit; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Vekta</h1>
+      <p class="lead">
+        An open-source, fully offline, pure-Rust design tool targeting full Figma Design parity —
+        powered by <code>wgpu</code>, <code>vello</code>, <code>parley</code>, and <code>egui</code>,
+        with a BYOK AI design agent and local desktop MCP server.
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="/app/">Open Web Editor (Phase 1)</a>
+        <a class="btn" href="/docs/">Read Docs</a>
+        <a class="btn" href="https://github.com/rockerrishabh/vekta">GitHub</a>
+        <a class="btn" href="https://github.com/rockerrishabh/vekta/releases">Releases</a>
+      </div>
+      <div class="grid">
+        <div class="card">
+          <h2>Offline &amp; Private</h2>
+          <p>Zero accounts, zero cloud collab, zero telemetry. Native <code>.vekta</code> ZIP archives stay on your device.</p>
+        </div>
+        <div class="card">
+          <h2>Pure Rust Stack</h2>
+          <p><code>vello</code> + custom WGSL effects + <code>vello_cpu</code> fallback + <code>parley</code> text + <code>egui</code> chrome on <code>wgpu 30</code>.</p>
+        </div>
+        <div class="card">
+          <h2>BYOK AI &amp; MCP</h2>
+          <p>Connect OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama directly via atomic undoable Command Bus tools.</p>
+        </div>
+      </div>
+      <footer>
+        Dual-licensed under <code>MIT OR Apache-2.0</code> · Phase 0 complete; Phase 1 (<code>v0.1.0</code>) starting.
+        <a href="https://github.com/rockerrishabh/vekta">Source on GitHub</a>.
+      </footer>
+    </main>
+  </body>
+</html>

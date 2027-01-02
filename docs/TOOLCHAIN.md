@@ -88,7 +88,10 @@ cargo check --target wasm32-unknown-unknown -p vekta-app-web
 cargo deny check
 cargo audit
 
-# 6. Documentation
+# 6. Duplicate wgpu / dependency sanity check (do not bump wgpu ahead of egui-wgpu)
+cargo tree -d -p vekta-ui -p vekta-render
+
+# 7. Documentation
 mdbook build docs/book
 cargo doc --workspace --no-deps
 ```

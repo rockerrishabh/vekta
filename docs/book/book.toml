@@ -1,0 +1,16 @@
+[book]
+title = "Vekta Documentation"
+description = "Architecture, roadmap, ADRs, AI agent, and plugin handbook for Vekta."
+authors = ["Rishabh Kumar and Vekta Contributors"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "ayu"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/rockerrishabh/vekta"
+site-url = "/docs/"
