@@ -1,0 +1,14 @@
+[package]
+name = "vekta-vector"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+kurbo = "0.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true

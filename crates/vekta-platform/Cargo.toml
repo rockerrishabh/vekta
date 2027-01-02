@@ -1,0 +1,13 @@
+[package]
+name = "vekta-platform"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror = "2.0.32"
+
+[lints]
+workspace = true

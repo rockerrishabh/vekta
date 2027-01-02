@@ -45,7 +45,7 @@ PRs build and validate `dist/` without exposing SSH secrets or deploying to the 
 
 ## 3. Nginx Configuration (`COOP`/`COEP`, `.wasm`, Caching)
 
-Canonical server block lives at [`deploy/nginx/vekta.rockerrishabh.me.conf`](../deploy/nginx/vekta.rockerrishabh.me.conf):
+The Nginx server block is managed directly on the VPS (with Certbot TLS) and provides:
 - Registers `application/wasm` MIME type and enables gzip for WASM, JS, CSS, HTML, SVG, and JSON.
 - Scopes **`Cross-Origin-Opener-Policy: same-origin`** and **`Cross-Origin-Embedder-Policy: require-corp`** strictly to `/app/` (required for `SharedArrayBuffer` / WebAssembly threads).
 - Serves `/app/*.wasm` with `Cache-Control: public, max-age=31536000, immutable`.

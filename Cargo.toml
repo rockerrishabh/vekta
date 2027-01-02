@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vekta-color",
+    "crates/vekta-vector",
+    "crates/vekta-core",
+    "crates/vekta-text",
+    "crates/vekta-io",
+    "crates/vekta-platform",
+    "crates/vekta-tools",
+    "crates/vekta-render",
+    "crates/vekta-ui",
+    "crates/vekta-app-desktop",
+    "crates/vekta-app-web",
+    "crates/vekta-cli",
+]
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rockerrishabh/vekta"
+authors = ["Rishabh Kumar <admin@rockerrishabh.me>"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

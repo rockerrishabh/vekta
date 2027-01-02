@@ -1,0 +1,13 @@
+[package]
+name = "vekta-text"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+parley = "0.14.0"
+
+[lints]
+workspace = true

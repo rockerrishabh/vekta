@@ -1,0 +1,13 @@
+[package]
+name = "vekta-color"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true

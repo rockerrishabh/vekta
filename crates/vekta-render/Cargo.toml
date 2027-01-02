@@ -1,0 +1,18 @@
+[package]
+name = "vekta-render"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+vekta-color = { version = "0.1.0", path = "../vekta-color" }
+vekta-core = { version = "0.1.0", path = "../vekta-core" }
+vekta-vector = { version = "0.1.0", path = "../vekta-vector" }
+vello = "0.12.1"
+vello_cpu = "0.5.0"
+wgpu = "30"
+
+[lints]
+workspace = true

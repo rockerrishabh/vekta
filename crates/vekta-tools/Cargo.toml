@@ -1,0 +1,14 @@
+[package]
+name = "vekta-tools"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+vekta-color = { version = "0.1.0", path = "../vekta-color" }
+vekta-core = { version = "0.1.0", path = "../vekta-core" }
+
+[lints]
+workspace = true

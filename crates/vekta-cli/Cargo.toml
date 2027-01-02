@@ -1,0 +1,14 @@
+[package]
+name = "vekta-cli"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+vekta-core = { version = "0.1.0", path = "../vekta-core" }
+vekta-io = { version = "0.1.0", path = "../vekta-io" }
+
+[lints]
+workspace = true

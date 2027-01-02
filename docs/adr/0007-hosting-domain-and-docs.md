@@ -7,7 +7,7 @@
 We want full control, zero vendor lock-in, and straightforward TLS/header management for Vekta's Web (WASM) editor, landing page, and documentation on the maintainer's existing domain `rockerrishabh.me`, with `COOP`/`COEP` headers for WebAssembly threads and zero Node.js tooling.
 
 ## Decision
-- Host everything on a **custom VPS** running bare-metal **Nginx + Certbot (Let's Encrypt TLS)** via [`deploy/nginx/vekta.rockerrishabh.me.conf`](../../deploy/nginx/vekta.rockerrishabh.me.conf).
+- Host everything on a **custom VPS** running bare-metal **Nginx + Certbot (Let's Encrypt TLS)** (Nginx site config managed directly on the VPS).
 - Use **direct DNS** (`A`/`AAAA` record for `vekta.rockerrishabh.me` → VPS IP, replacing the legacy `rockerrishabh.github.io` CNAME).
 - Deploy from **GitHub Actions** (`.github/workflows/deploy-vps.yml`) via **plain OpenSSH + `rsync`** using a dedicated non-root deploy user and atomic symlink swaps (`/var/www/vekta/releases/<sha>` → `/var/www/vekta/current`, keeping the last 5 releases).
   - PRs build and validate `dist/` only (**no SSH secrets exposed to PRs**).

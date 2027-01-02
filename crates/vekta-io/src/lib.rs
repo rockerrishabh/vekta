@@ -1,0 +1,146 @@
+//! Native `.vekta` single-file ZIP archive I/O (`ADR-0005`).
+//!
+//! Archive layout:
+//! - `manifest.json` (`format_version`, `title`, `color_profile`)
+//! - `document.cbor` (binary RFC 8949 CBOR via `ciborium`)
+//! - `assets/<sha256>.*` (content-addressed deduplicated assets)
+
+use std::io::{Cursor, Read, Write};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use vekta_color::ColorProfile;
+use vekta_core::Document;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Current `.vekta` archive format schema version.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// `.vekta` I/O errors.
+#[derive(Debug, Error)]
+pub enum IoError {
+    /// ZIP container error.
+    #[error("zip error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    /// Standard I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// JSON manifest or `.vekta.json` error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// CBOR encode/decode error.
+    #[error("cbor error: {0}")]
+    Cbor(String),
+    /// Unsupported archive format version.
+    #[error("unsupported .vekta format version {0} (max {FORMAT_VERSION})")]
+    UnsupportedVersion(u32),
+}
+
+/// JSON metadata header stored inside every `.vekta` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveManifest {
+    /// Format schema version.
+    pub format_version: u32,
+    /// Document title.
+    pub title: String,
+    /// Document color profile.
+    pub color_profile: ColorProfile,
+}
+
+/// Compute lowercase hex SHA-256 hash for content-addressed asset deduplication.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Encode a [`Document`] into a native `.vekta` single-file ZIP archive.
+pub fn save_vekta_bytes(doc: &Document) -> Result<Vec<u8>, IoError> {
+    let manifest = ArchiveManifest {
+        format_version: FORMAT_VERSION,
+        title: doc.title.clone(),
+        color_profile: doc.color_profile,
+    };
+    let manifest_json = serde_json::to_vec_pretty(&manifest)?;
+    let mut cbor = Vec::new();
+    ciborium::into_writer(doc, &mut cbor).map_err(|e| IoError::Cbor(e.to_string()))?;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("manifest.json", opts)?;
+        zip.write_all(&manifest_json)?;
+        zip.start_file("document.cbor", opts)?;
+        zip.write_all(&cbor)?;
+        zip.finish()?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Decode a native `.vekta` single-file ZIP archive into a [`Document`].
+pub fn load_vekta_bytes(bytes: &[u8]) -> Result<Document, IoError> {
+    let cursor = Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor)?;
+
+    let mut manifest_bytes = Vec::new();
+    archive
+        .by_name("manifest.json")?
+        .read_to_end(&mut manifest_bytes)?;
+    let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.format_version > FORMAT_VERSION {
+        return Err(IoError::UnsupportedVersion(manifest.format_version));
+    }
+
+    let mut cbor_bytes = Vec::new();
+    archive
+        .by_name("document.cbor")?
+        .read_to_end(&mut cbor_bytes)?;
+    let doc: Document = ciborium::from_reader(Cursor::new(&cbor_bytes))
+        .map_err(|e| IoError::Cbor(e.to_string()))?;
+    Ok(doc)
+}
+
+/// Export a human-readable `.vekta.json` string for inspection or Git diffs.
+pub fn export_json(doc: &Document) -> Result<String, IoError> {
+    Ok(serde_json::to_string_pretty(doc)?)
+}
+
+/// Import a human-readable `.vekta.json` string.
+pub fn import_json(json: &str) -> Result<Document, IoError> {
+    Ok(serde_json::from_str(json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vekta_zip_cbor_roundtrip() {
+        let doc = Document::starter();
+        let bytes = save_vekta_bytes(&doc).expect("save .vekta");
+        let loaded = load_vekta_bytes(&bytes).expect("load .vekta");
+        assert_eq!(loaded.title, doc.title);
+        assert_eq!(loaded.nodes.len(), doc.nodes.len());
+        assert_eq!(loaded.active_roots().len(), doc.active_roots().len());
+    }
+
+    #[test]
+    fn vekta_json_roundtrip() {
+        let doc = Document::starter();
+        let json = export_json(&doc).expect("export json");
+        let loaded = import_json(&json).expect("import json");
+        assert_eq!(loaded.title, doc.title);
+        assert_eq!(loaded.nodes.len(), doc.nodes.len());
+    }
+
+    #[test]
+    fn sha256_is_64_hex_chars() {
+        assert_eq!(sha256_hex(b"vekta").len(), 64);
+    }
+}

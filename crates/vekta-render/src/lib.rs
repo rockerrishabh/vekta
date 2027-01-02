@@ -1,0 +1,478 @@
+//! Rendering engine owning Vekta's `wgpu 30` / `vello 0.12.1` pipelines and
+//! `vello_cpu 0.5.0` fallback (`ADR-0002`, `ADR-0003`).
+//!
+//! Zero `egui` types are allowed in this crate.
+
+pub use wgpu;
+
+use vekta_color::Color;
+use vekta_core::{Document, NodeId, NodeKind, Rect};
+
+/// Viewport pan/zoom camera mapping canvas world coordinates to screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    /// Horizontal pan offset in screen pixels.
+    pub pan_x: f32,
+    /// Vertical pan offset in screen pixels.
+    pub pan_y: f32,
+    /// Zoom scale (`1.0` = 100%).
+    pub zoom: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl Camera {
+    /// Convert screen pixel coordinates `(sx, sy)` relative to viewport origin to canvas space.
+    pub fn screen_to_world(self, sx: f32, sy: f32) -> (f32, f32) {
+        ((sx - self.pan_x) / self.zoom, (sy - self.pan_y) / self.zoom)
+    }
+
+    /// Convert canvas coordinates `(wx, wy)` to screen pixel coordinates relative to viewport.
+    pub fn world_to_screen(self, wx: f32, wy: f32) -> (f32, f32) {
+        (wx * self.zoom + self.pan_x, wy * self.zoom + self.pan_y)
+    }
+
+    /// Zoom toward a screen focal point while keeping the world point beneath it stationary.
+    pub fn zoom_at(&mut self, sx: f32, sy: f32, factor: f32) {
+        let old = self.zoom;
+        let next = (old * factor).clamp(0.1, 16.0);
+        let ratio = next / old;
+        self.pan_x = sx - (sx - self.pan_x) * ratio;
+        self.pan_y = sy - (sy - self.pan_y) * ratio;
+        self.zoom = next;
+    }
+}
+
+/// Optional interactive overlays rendered on top of the document scene.
+#[derive(Debug, Clone, Default)]
+pub struct RenderOverlays {
+    /// Currently selected node ID.
+    pub selected: Option<NodeId>,
+    /// Live drag-creation preview rectangle in world coordinates.
+    pub draft_rect: Option<Rect>,
+}
+
+/// Platform-agnostic software fallback renderer (`vello_cpu 0.5.0`).
+///
+/// Used automatically on WebGL2-only browsers, headless CLI exports, and
+/// non-compute GPUs.
+pub struct VelloCpuRenderer {
+    resources: vello_cpu::Resources,
+}
+
+impl Default for VelloCpuRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VelloCpuRenderer {
+    /// Create a new CPU fallback renderer.
+    pub fn new() -> Self {
+        Self {
+            resources: vello_cpu::Resources::new(),
+        }
+    }
+
+    /// Render the active page into tightly packed premultiplied RGBA8 bytes.
+    pub fn render_rgba8(
+        &mut self,
+        doc: &Document,
+        camera: Camera,
+        overlays: &RenderOverlays,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        use vello_cpu::kurbo::{Affine, Ellipse, Rect as KRect, RoundedRect, Stroke};
+        use vello_cpu::{Pixmap, RenderContext};
+
+        let w = width.clamp(1, u16::MAX as u32) as u16;
+        let h = height.clamp(1, u16::MAX as u32) as u16;
+        let mut ctx = RenderContext::new(w, h);
+
+        let bg = doc
+            .active_page
+            .and_then(|p| doc.pages.get(p))
+            .map(|p| p.background)
+            .unwrap_or_else(|| Color::from_srgb_u8(28, 29, 34, 255));
+        ctx.set_paint(vc_color(bg, 1.0));
+        ctx.fill_rect(&KRect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+
+        ctx.set_transform(
+            Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
+                * Affine::scale(f64::from(camera.zoom)),
+        );
+
+        for &id in doc.active_roots() {
+            let Some(node) = doc.nodes.get(id) else {
+                continue;
+            };
+            if !node.visible {
+                continue;
+            }
+            let b = node.bounds;
+            let krect = KRect::new(
+                f64::from(b.x),
+                f64::from(b.y),
+                f64::from(b.x + b.w),
+                f64::from(b.y + b.h),
+            );
+            match &node.kind {
+                NodeKind::Frame { .. } => {
+                    if let Some(fill) = node.fill {
+                        ctx.set_paint(vc_color(fill, node.opacity));
+                        ctx.fill_rect(&krect);
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        ctx.set_paint(vc_color(sc, node.opacity));
+                        ctx.set_stroke(Stroke::new(f64::from(sw)));
+                        ctx.stroke_rect(&krect);
+                    }
+                }
+                NodeKind::Rect { corner_radius, .. } => {
+                    let rr = RoundedRect::from_rect(krect, f64::from(*corner_radius));
+                    if let Some(fill) = node.fill {
+                        ctx.set_paint(vc_color(fill, node.opacity));
+                        ctx.fill_path(&rr_to_path(rr));
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        ctx.set_paint(vc_color(sc, node.opacity));
+                        ctx.set_stroke(Stroke::new(f64::from(sw)));
+                        ctx.stroke_path(&rr_to_path(rr));
+                    }
+                }
+                NodeKind::Ellipse => {
+                    let el = Ellipse::from_rect(krect);
+                    if let Some(fill) = node.fill {
+                        ctx.set_paint(vc_color(fill, node.opacity));
+                        ctx.fill_path(&el_to_path(el));
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        ctx.set_paint(vc_color(sc, node.opacity));
+                        ctx.set_stroke(Stroke::new(f64::from(sw)));
+                        ctx.stroke_path(&el_to_path(el));
+                    }
+                }
+                NodeKind::Vector { network } => {
+                    let mut path = network.to_bez_path();
+                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+                    if let Some(fill) = node.fill {
+                        ctx.set_paint(vc_color(fill, node.opacity));
+                        ctx.fill_path(&path);
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        ctx.set_paint(vc_color(sc, node.opacity));
+                        ctx.set_stroke(Stroke::new(f64::from(sw)));
+                        ctx.stroke_path(&path);
+                    }
+                }
+            }
+
+            if overlays.selected == Some(id) {
+                ctx.set_paint(vello_cpu::color::AlphaColor::from_rgba8(99, 102, 241, 255));
+                ctx.set_stroke(Stroke::new(2.0 / f64::from(camera.zoom)));
+                ctx.stroke_rect(&krect);
+            }
+        }
+
+        if let Some(draft) = overlays.draft_rect {
+            let dr = KRect::new(
+                f64::from(draft.x),
+                f64::from(draft.y),
+                f64::from(draft.x + draft.w),
+                f64::from(draft.y + draft.h),
+            );
+            ctx.set_paint(vello_cpu::color::AlphaColor::from_rgba8(99, 102, 241, 48));
+            ctx.fill_rect(&dr);
+            ctx.set_paint(vello_cpu::color::AlphaColor::from_rgba8(129, 140, 248, 255));
+            ctx.set_stroke(Stroke::new(1.5 / f64::from(camera.zoom)));
+            ctx.stroke_rect(&dr);
+        }
+
+        let mut target = Pixmap::new(w, h);
+        ctx.flush();
+        ctx.render(&mut target, &mut self.resources);
+        target
+            .data()
+            .iter()
+            .flat_map(|p| [p.r, p.g, p.b, p.a])
+            .collect()
+    }
+}
+
+/// Compute-centric primary GPU renderer (`vello 0.12.1` on `wgpu 30`).
+///
+/// Owns its own `wgpu` renderer pipeline and outputs to a `STORAGE_BINDING`
+/// `Rgba8Unorm` texture suitable for zero-copy embedding inside `vekta-ui`.
+pub struct VelloGpuRenderer {
+    renderer: vello::Renderer,
+    texture: Option<wgpu::Texture>,
+    view: Option<wgpu::TextureView>,
+    size: (u32, u32),
+}
+
+impl VelloGpuRenderer {
+    /// Initialize a Vello compute renderer on an existing `wgpu 30` device.
+    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+        let renderer = vello::Renderer::new(
+            device,
+            vello::RendererOptions {
+                use_cpu: false,
+                antialiasing_support: vello::AaSupport::area_only(),
+                num_init_threads: std::num::NonZeroUsize::new(1),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("vello init failed: {e}"))?;
+        Ok(Self {
+            renderer,
+            texture: None,
+            view: None,
+            size: (0, 0),
+        })
+    }
+
+    /// Render the active document page into the owned GPU texture, returning its view
+    /// and whether the backing texture was newly created/resized.
+    pub fn render_to_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        camera: Camera,
+        overlays: &RenderOverlays,
+        size: (u32, u32),
+    ) -> Result<(&wgpu::TextureView, bool), String> {
+        use vello::kurbo::{Affine, Ellipse, Rect as KRect, RoundedRect, Stroke};
+        use vello::peniko::Fill as PFill;
+
+        let w = size.0.max(1);
+        let h = size.1.max(1);
+        let mut recreated = false;
+        if self.size != (w, h) || self.view.is_none() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("vekta_vello_target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            self.view = Some(tex.create_view(&Default::default()));
+            self.texture = Some(tex);
+            self.size = (w, h);
+            recreated = true;
+        }
+
+        let mut scene = vello::Scene::new();
+        let xform = Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
+            * Affine::scale(f64::from(camera.zoom));
+
+        for &id in doc.active_roots() {
+            let Some(node) = doc.nodes.get(id) else {
+                continue;
+            };
+            if !node.visible {
+                continue;
+            }
+            let b = node.bounds;
+            let krect = KRect::new(
+                f64::from(b.x),
+                f64::from(b.y),
+                f64::from(b.x + b.w),
+                f64::from(b.y + b.h),
+            );
+            match &node.kind {
+                NodeKind::Frame { .. } => {
+                    if let Some(fill) = node.fill {
+                        scene.fill(
+                            PFill::NonZero,
+                            xform,
+                            v_color(fill, node.opacity),
+                            None,
+                            &krect,
+                        );
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        scene.stroke(
+                            &Stroke::new(f64::from(sw)),
+                            xform,
+                            v_color(sc, node.opacity),
+                            None,
+                            &krect,
+                        );
+                    }
+                }
+                NodeKind::Rect { corner_radius, .. } => {
+                    let rr = RoundedRect::from_rect(krect, f64::from(*corner_radius));
+                    if let Some(fill) = node.fill {
+                        scene.fill(
+                            PFill::NonZero,
+                            xform,
+                            v_color(fill, node.opacity),
+                            None,
+                            &rr,
+                        );
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        scene.stroke(
+                            &Stroke::new(f64::from(sw)),
+                            xform,
+                            v_color(sc, node.opacity),
+                            None,
+                            &rr,
+                        );
+                    }
+                }
+                NodeKind::Ellipse => {
+                    let el = Ellipse::from_rect(krect);
+                    if let Some(fill) = node.fill {
+                        scene.fill(
+                            PFill::NonZero,
+                            xform,
+                            v_color(fill, node.opacity),
+                            None,
+                            &el,
+                        );
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        scene.stroke(
+                            &Stroke::new(f64::from(sw)),
+                            xform,
+                            v_color(sc, node.opacity),
+                            None,
+                            &el,
+                        );
+                    }
+                }
+                NodeKind::Vector { network } => {
+                    let path = network.to_bez_path();
+                    let local = xform * Affine::translate((f64::from(b.x), f64::from(b.y)));
+                    if let Some(fill) = node.fill {
+                        scene.fill(
+                            PFill::NonZero,
+                            local,
+                            v_color(fill, node.opacity),
+                            None,
+                            &path,
+                        );
+                    }
+                    if let Some((sc, sw)) = node.stroke {
+                        scene.stroke(
+                            &Stroke::new(f64::from(sw)),
+                            local,
+                            v_color(sc, node.opacity),
+                            None,
+                            &path,
+                        );
+                    }
+                }
+            }
+
+            if overlays.selected == Some(id) {
+                scene.stroke(
+                    &Stroke::new(2.0 / f64::from(camera.zoom)),
+                    xform,
+                    vello::peniko::Color::from_rgba8(99, 102, 241, 255),
+                    None,
+                    &krect,
+                );
+            }
+        }
+
+        if let Some(draft) = overlays.draft_rect {
+            let dr = KRect::new(
+                f64::from(draft.x),
+                f64::from(draft.y),
+                f64::from(draft.x + draft.w),
+                f64::from(draft.y + draft.h),
+            );
+            scene.fill(
+                PFill::NonZero,
+                xform,
+                vello::peniko::Color::from_rgba8(99, 102, 241, 48),
+                None,
+                &dr,
+            );
+            scene.stroke(
+                &Stroke::new(1.5 / f64::from(camera.zoom)),
+                xform,
+                vello::peniko::Color::from_rgba8(129, 140, 248, 255),
+                None,
+                &dr,
+            );
+        }
+
+        let bg = doc
+            .active_page
+            .and_then(|p| doc.pages.get(p))
+            .map(|p| p.background)
+            .unwrap_or_else(|| Color::from_srgb_u8(28, 29, 34, 255));
+        let view = self.view.as_ref().expect("view created");
+        self.renderer
+            .render_to_texture(
+                device,
+                queue,
+                &scene,
+                view,
+                &vello::RenderParams {
+                    base_color: v_color(bg, 1.0),
+                    width: w,
+                    height: h,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+            )
+            .map_err(|e| format!("vello render failed: {e}"))?;
+        Ok((view, recreated))
+    }
+}
+
+fn vc_color(c: Color, opacity: f32) -> vello_cpu::color::AlphaColor<vello_cpu::color::Srgb> {
+    let [r, g, b, a] = c.to_srgb_u8();
+    vello_cpu::color::AlphaColor::from_rgba8(r, g, b, (f32::from(a) * opacity).round() as u8)
+}
+
+fn v_color(c: Color, opacity: f32) -> vello::peniko::Color {
+    let [r, g, b, a] = c.to_srgb_u8();
+    vello::peniko::Color::from_rgba8(r, g, b, (f32::from(a) * opacity).round() as u8)
+}
+
+fn rr_to_path(rr: vello_cpu::kurbo::RoundedRect) -> vello_cpu::kurbo::BezPath {
+    use vello_cpu::kurbo::Shape;
+    rr.to_path(0.25)
+}
+
+fn el_to_path(el: vello_cpu::kurbo::Ellipse) -> vello_cpu::kurbo::BezPath {
+    use vello_cpu::kurbo::Shape;
+    el.to_path(0.25)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_fallback_renders_starter_frame() {
+        let doc = Document::starter();
+        let mut renderer = VelloCpuRenderer::new();
+        let rgba =
+            renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 64, 64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+    }
+}

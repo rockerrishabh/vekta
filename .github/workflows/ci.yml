@@ -43,32 +43,39 @@ jobs:
           EOF
 
   rust-checks:
-    name: Rust Checks (active once Cargo.toml exists)
+    name: Rust Checks (fmt, clippy, nextest, wasm32, deny, audit, wgpu)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Detect Cargo workspace
-        id: cargo
-        shell: pwsh
-        run: |
-          $exists = Test-Path "Cargo.toml"
-          "exists=$exists" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          if (-not $exists) {
-            Write-Host "Blueprint-only stage (no Cargo.toml yet) — skipping Rust checks."
-          }
       - name: Install Rust toolchain
-        if: steps.cargo.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
+      - name: Install cargo-nextest, cargo-deny, cargo-audit
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: cargo-nextest,cargo-deny,cargo-audit
       - name: Format check
-        if: steps.cargo.outputs.exists == 'true'
         run: cargo fmt --all -- --check
       - name: Clippy
-        if: steps.cargo.outputs.exists == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
-        if: steps.cargo.outputs.exists == 'true'
-        run: cargo test --workspace
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace
+      - name: WebAssembly check (vekta-app-web)
+        run: cargo check --target wasm32-unknown-unknown -p vekta-app-web
+      - name: Enforce single wgpu version (ADR-0002)
+        shell: pwsh
+        run: |
+          $wgpuLines = cargo tree -d -p vekta-ui -p vekta-render | Select-String -Pattern '^wgpu v'
+          if ($wgpuLines) {
+            Write-Host "Duplicate wgpu versions detected!"
+            $wgpuLines | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "Single wgpu version verified."
+      - name: Supply-chain & license check (cargo-deny)
+        run: cargo deny check
+      - name: Vulnerability audit (cargo-audit)
+        run: cargo audit

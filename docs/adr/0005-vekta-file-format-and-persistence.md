@@ -10,7 +10,7 @@ Vekta is fully offline and explicitly excludes proprietary Figma `.fig` import/e
 - **No `.fig` import or export.**
 - Adopt **`.vekta`** as a single-file ZIP archive containing:
   - `manifest.json` (`format_version`, color profile, metadata, index)
-  - `document.cbor` (binary CBOR — or MessagePack finalized in Phase 1 — scene graph)
+  - `document.cbor` (binary RFC 8949 CBOR via `ciborium` crate — finalized in Phase 1) scene graph
   - `preview.png` (optional quick-look thumbnail)
   - `assets/<sha256>.*` (deduplicated content-addressed images)
   - `fonts/<sha256>.*` (optional embedded user fonts)
