@@ -1,0 +1,17 @@
+[package]
+name = "spike-ui-egui"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+eframe = "0.38.1"
+web-time = "1.1.0"
+
+[lints]
+workspace = true
+
+[target.wasm32-unknown-unknown.dependencies]
+wasm-bindgen-futures = "0.4.82"

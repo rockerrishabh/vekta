@@ -1,0 +1,14 @@
+[package]
+name = "spike-ui-iced"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+iced = "0.14.0"
+web-time = "1.1.0"
+
+[lints]
+workspace = true

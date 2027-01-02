@@ -105,5 +105,41 @@ cd spikes/spike-interactive-vello; trunk serve --release
 
 ---
 
-## Recommended Next Step
-Run **Track B UI Shell Spikes (`#8`–`#11`: `egui 0.38.1`, `iced 0.14.0`, `dioxus`, `floem`/`gpui` viability check, custom `winit`)**, then accept `ADR-0002` and `ADR-0003`.
+## Track B — UI Shell / Editor Chrome Spikes (`#8`–`#11`)
+
+- **Identical Mock Shell**: Toolbar, 2,000-row Layers list + filter, Design Inspector (width/height/radius/color/Auto Layout), Dark/Light/High-Contrast themes, `Ctrl+/` Command Palette over 200 commands, Fluent-style i18n key stub, embedded canvas viewport.
+- **Build tool**: `trunk 0.22.3 --release` (`wasm-opt -Oz`).
+
+| UI Shell | `wgpu` Version | Native + WASM | `AccessKit` / A11y | 2k-Row Virtual List | Canvas Embedding | Raw `.wasm` | **Gzipped `.wasm`** | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: | :--- |
+| **`egui` (`eframe 0.38.1`)** | **`wgpu 30`** (exact match!) | Both ✅ | **`accesskit 0.25.2` + `web_screen_reader`** ✅ | Built-in `show_rows` ✅ | Native `egui-wgpu` callback | **6.54 MB** | **2.60 MB** | **Winner (Phase 1+)** |
+| `iced 0.14.0` | `wgpu 27.0.1` (**3 majors behind**) | Both ✅ | Not in default features | Manual windowing needed | Blocked by `wgpu` mismatch | **2.92 MB** | **1.13 MB** | Reject / Defer |
+| `dioxus 0.8.0-alpha.4` | DOM / WebView2 | Web + WebView2 | Native DOM | DOM | Requires JS/DOM bridge | — | — | Out (diverges from `ADR-0001`) |
+| `floem 0.3.0` | Separate stack | Experimental WASM | `accesskit_xplat` feature | Built-in | Less mature Web/Vello path | — | — | Defer |
+| `gpui 0.3.0` | Internal renderer | Separate web platform crate | Partial / growing | Built-in | Hard to share `vello` directly | — | — | Watch |
+| Custom retained `winit` | **`wgpu 30`** | Both ✅ | Build from scratch | Build from scratch | Zero-copy (same surface) | ~1.44–2.95 MB | ~0.51–1.12 MB | Future incremental option |
+
+### Track B Takeaways
+1. **Clear Winner: `egui` / `eframe 0.38.1` + `egui-wgpu`** behind our `vekta-ui` boundary:
+   - **Exact `wgpu 30` alignment** with `vello 0.12.1` / `vello_gpu 0.5.0` / `lyon` — zero duplicate GPU stack, direct `egui-wgpu` custom canvas pass.
+   - **First-class accessibility out of the box** (`accesskit 0.25.2`, `accesskit_windows`, `accesskit_winit`, `web_screen_reader`).
+   - **Built-in Figma-ready widgets** (`show_rows` 2k-row virtualization, `DragValue` scrubbable inputs, `CollapsingHeader`, color picker, command palette window, Dark/Light/High-Contrast visuals).
+   - **Tiny WASM footprint**: **2.60 MB gzipped** (nearly **4× under** our 10 MB stretch budget) — and drops further if optional default fonts/image codecs are trimmed.
+   - **Pragmatic escape hatch**: because `vekta-ui` isolates chrome behind our own tokens/panels, custom GPU-rendered chrome widgets can be phased in later only where `egui` falls short.
+2. **Why `iced 0.14.0` lost despite smaller WASM**: `wgpu 27.0.1` is 3 major versions behind Vello (`wgpu 30`), pulls duplicate older `cosmic-text 0.15`/`skrifa 0.37`/`harfrust 0.3.2`/`kurbo 0.10.4`/`windows 0.58.0`, lacks default `AccessKit`, and has no built-in virtualized `show_rows` scroll list.
+
+### Run Track B Prototypes Locally
+```powershell
+cargo run --release -p spike-ui-egui
+cargo run --release -p spike-ui-iced
+cd spikes/spike-ui-egui; trunk serve --release
+cd spikes/spike-ui-iced; trunk serve --release
+```
+
+---
+
+## Phase 0 Summary — Ready for Exit Gate (`#13`)
+- **UI Shell (`ADR-0002`)**: **`egui` / `eframe 0.38.1` + `egui-wgpu`** (behind `vekta-ui` boundary)
+- **Rendering Backend (`ADR-0003`)**: **Hybrid `vello 0.12.1`** (primary on Windows/WebGPU + custom WGSL `effects.wgsl` passes for `ProgressiveBlur`/`GlassRefraction`/`NoiseTexture`) + **`vello_cpu 0.5.0`** fallback (or `vello_gpu` WebGL2 later), aligned on **`wgpu 30`**
+- **Text Shaping (`ADR-0003`)**: **`parley 0.14.0`** (`fontique` + `harfrust` + `skrifa`) — zero duplicate font stack with Vello!
+- **Next**: Run **Phase 0 Exit Gate (`#13`)** — flip `ADR-0002` & `ADR-0003` to `Accepted`, tag `spike/phase-0-results`, and optionally scaffold **Cloudflare Pages / `mdBook` skeleton (`#12`)** before starting **Phase 1 (`v0.1.0`)**.
