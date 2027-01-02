@@ -200,8 +200,7 @@ impl VelloCpuRenderer {
                     }
                 }
                 NodeKind::Vector { network } => {
-                    let mut path = network.to_bez_path();
-                    path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+                    let path = scaled_vector_path_cpu(network, b);
                     if let Some(fill) = node.fill {
                         ctx.set_paint(vc_color(fill, node.opacity));
                         ctx.fill_path(&path);
@@ -516,12 +515,11 @@ impl VelloGpuRenderer {
                     }
                 }
                 NodeKind::Vector { network } => {
-                    let path = network.to_bez_path();
-                    let local = xform * Affine::translate((f64::from(b.x), f64::from(b.y)));
+                    let path = scaled_vector_path_gpu(network, b);
                     if let Some(fill) = node.fill {
                         scene.fill(
                             PFill::NonZero,
-                            local,
+                            xform,
                             v_color(fill, node.opacity),
                             None,
                             &path,
@@ -530,7 +528,7 @@ impl VelloGpuRenderer {
                     if let Some((sc, sw)) = node.stroke {
                         scene.stroke(
                             &Stroke::new(f64::from(sw)),
-                            local,
+                            xform,
                             v_color(sc, node.opacity),
                             None,
                             &path,
@@ -761,6 +759,60 @@ impl VelloGpuRenderer {
     }
 }
 
+fn scaled_vector_path_cpu(network: &VectorNetwork, bounds: Rect) -> vello_cpu::kurbo::BezPath {
+    use vello_cpu::kurbo::Affine;
+    let mut path = network.to_bez_path();
+    let b = bounds.normalized();
+    if let Some((min, max)) = network.bounds() {
+        let nw = max.x - min.x;
+        let nh = max.y - min.y;
+        let sx = if nw > f32::EPSILON {
+            f64::from(b.w / nw)
+        } else {
+            1.0
+        };
+        let sy = if nh > f32::EPSILON {
+            f64::from(b.h / nh)
+        } else {
+            1.0
+        };
+        let affine = Affine::translate((f64::from(b.x), f64::from(b.y)))
+            * Affine::scale_non_uniform(sx, sy)
+            * Affine::translate((-f64::from(min.x), -f64::from(min.y)));
+        path.apply_affine(affine);
+    } else {
+        path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+    }
+    path
+}
+
+fn scaled_vector_path_gpu(network: &VectorNetwork, bounds: Rect) -> vello::kurbo::BezPath {
+    use vello::kurbo::Affine;
+    let mut path = network.to_bez_path();
+    let b = bounds.normalized();
+    if let Some((min, max)) = network.bounds() {
+        let nw = max.x - min.x;
+        let nh = max.y - min.y;
+        let sx = if nw > f32::EPSILON {
+            f64::from(b.w / nw)
+        } else {
+            1.0
+        };
+        let sy = if nh > f32::EPSILON {
+            f64::from(b.h / nh)
+        } else {
+            1.0
+        };
+        let affine = Affine::translate((f64::from(b.x), f64::from(b.y)))
+            * Affine::scale_non_uniform(sx, sy)
+            * Affine::translate((-f64::from(min.x), -f64::from(min.y)));
+        path.apply_affine(affine);
+    } else {
+        path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
+    }
+    path
+}
+
 fn vc_color(c: Color, opacity: f32) -> vello_cpu::color::AlphaColor<vello_cpu::color::Srgb> {
     let [r, g, b, a] = c.to_srgb_u8();
     vello_cpu::color::AlphaColor::from_rgba8(r, g, b, (f32::from(a) * opacity).round() as u8)
@@ -833,5 +885,29 @@ mod tests {
         };
         let rgba = renderer.render_rgba8(&doc, Camera::default(), &overlays, 128, 128);
         assert_eq!(rgba.len(), 128 * 128 * 4);
+    }
+
+    #[test]
+    fn scaled_vector_path_matches_resized_bounds() {
+        let net = VectorNetwork::rectangle(40.0, 20.0);
+        let resized = Rect::new(100.0, 50.0, 120.0, 80.0);
+        let path_cpu = scaled_vector_path_cpu(&net, resized);
+        let path_gpu = scaled_vector_path_gpu(&net, resized);
+        {
+            use vello_cpu::kurbo::Shape;
+            let bb = path_cpu.bounding_box();
+            assert!((bb.x0 - 100.0).abs() < 1e-3);
+            assert!((bb.y0 - 50.0).abs() < 1e-3);
+            assert!((bb.x1 - 220.0).abs() < 1e-3);
+            assert!((bb.y1 - 130.0).abs() < 1e-3);
+        }
+        {
+            use vello::kurbo::Shape;
+            let bb = path_gpu.bounding_box();
+            assert!((bb.x0 - 100.0).abs() < 1e-3);
+            assert!((bb.y0 - 50.0).abs() < 1e-3);
+            assert!((bb.x1 - 220.0).abs() < 1e-3);
+            assert!((bb.y1 - 130.0).abs() < 1e-3);
+        }
     }
 }

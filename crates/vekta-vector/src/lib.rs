@@ -125,9 +125,20 @@ impl VectorNetwork {
         }
     }
 
-    /// Compute the axis-aligned anchor bounding box `(min, max)` across all vertices.
+    /// Compute the axis-aligned bounding box `(min, max)` covering all curves and vertices.
     pub fn bounds(&self) -> Option<(Vec2, Vec2)> {
-        let first = self.vertices.first()?.pos;
+        if self.vertices.is_empty() {
+            return None;
+        }
+        if !self.segments.is_empty() {
+            use kurbo::Shape;
+            let bbox = self.to_bez_path().bounding_box();
+            return Some((
+                Vec2::new(bbox.x0 as f32, bbox.y0 as f32),
+                Vec2::new(bbox.x1 as f32, bbox.y1 as f32),
+            ));
+        }
+        let first = self.vertices[0].pos;
         let mut min_x = first.x;
         let mut min_y = first.y;
         let mut max_x = first.x;
@@ -225,5 +236,64 @@ mod tests {
         assert_eq!(origin, Vec2::new(100.0, 50.0));
         assert_eq!(size, Vec2::new(40.0, 20.0));
         assert_eq!(net.vertices[0].pos, Vec2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn bounds_includes_cubic_curve_extrema() {
+        let net = VectorNetwork {
+            vertices: vec![
+                VectorVertex {
+                    pos: Vec2::new(0.0, 0.0),
+                    corner_radius: 0.0,
+                    mirroring: HandleMirroring::None,
+                },
+                VectorVertex {
+                    pos: Vec2::new(100.0, 0.0),
+                    corner_radius: 0.0,
+                    mirroring: HandleMirroring::None,
+                },
+            ],
+            segments: vec![VectorSegment {
+                start: 0,
+                end: 1,
+                tangent_start: Vec2::new(0.0, 80.0),
+                tangent_end: Vec2::new(0.0, 80.0),
+            }],
+            regions: Vec::new(),
+        };
+        let (min, max) = net.bounds().expect("curve bounds");
+        assert!(min.x <= 0.0 && max.x >= 100.0);
+        assert!(
+            max.y > 50.0,
+            "expected curve bulge above anchors, got {max:?}"
+        );
+    }
+
+    #[test]
+    fn bounds_includes_cubic_curve_extrema() {
+        let net = VectorNetwork {
+            vertices: vec![
+                VectorVertex {
+                    pos: Vec2::new(0.0, 0.0),
+                    corner_radius: 0.0,
+                    mirroring: HandleMirroring::None,
+                },
+                VectorVertex {
+                    pos: Vec2::new(100.0, 0.0),
+                    corner_radius: 0.0,
+                    mirroring: HandleMirroring::None,
+                },
+            ],
+            segments: vec![VectorSegment {
+                start: 0,
+                end: 1,
+                tangent_start: Vec2::new(0.0, 80.0),
+                tangent_end: Vec2::new(0.0, 80.0),
+            }],
+            regions: Vec::new(),
+        };
+        let (min, max) = net.bounds().expect("curve bounds");
+        assert!(min.x <= 0.0 && max.x >= 100.0);
+        assert!(max.y > 50.0, "expected curve bulge above anchors, got {max:?}");
     }
 }

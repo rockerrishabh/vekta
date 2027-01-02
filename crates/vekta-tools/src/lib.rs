@@ -352,8 +352,8 @@ pub enum DragState {
         cur_wx: f32,
         /// Current Y in world coordinates.
         cur_wy: f32,
-        /// Whether `Shift` was held when starting the marquee.
-        additive: bool,
+        /// Selection present before the marquee drag began (non-empty for `Shift`-drag).
+        base_selection: Vec<NodeId>,
     },
     /// Drag-creating a new shape or frame in canvas space.
     Create {

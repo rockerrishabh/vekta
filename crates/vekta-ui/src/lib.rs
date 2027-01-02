@@ -151,6 +151,14 @@ impl VektaApp {
         self.selected.retain(|id| self.doc.nodes.contains_key(*id));
     }
 
+    fn unlocked_selected(&self) -> Vec<NodeId> {
+        self.selected
+            .iter()
+            .copied()
+            .filter(|id| self.doc.nodes.get(*id).is_some_and(|n| !n.locked))
+            .collect()
+    }
+
     fn set_tool(&mut self, tool: Tool) {
         if self.tool == Tool::Pen && tool != Tool::Pen {
             self.pen_draft = None;
@@ -186,10 +194,11 @@ impl VektaApp {
 
     fn delete_selected(&mut self) {
         self.prune_selection();
-        if self.selected.is_empty() {
+        let ids = self.unlocked_selected();
+        if ids.is_empty() {
             return;
         }
-        let ids = std::mem::take(&mut self.selected);
+        self.selected.retain(|id| !ids.contains(id));
         let count = ids.len();
         let cmds = ids
             .into_iter()
@@ -427,18 +436,25 @@ impl VektaApp {
                     && let Some(handle) =
                         ResizeHandle::hit_test(orig_group, wx, wy, handle_hit_world)
                 {
-                    let items = self
-                        .selected
-                        .iter()
-                        .filter_map(|&id| self.doc.nodes.get(id).map(|n| (id, n.bounds)))
+                    let items: Vec<(NodeId, Rect)> = self
+                        .unlocked_selected()
+                        .into_iter()
+                        .filter_map(|id| self.doc.nodes.get(id).map(|n| (id, n.bounds)))
                         .collect();
-                    self.drag = DragState::Resize {
-                        handle,
-                        orig_group,
-                        items,
-                        start_wx: wx,
-                        start_wy: wy,
-                    };
+                    if !items.is_empty() {
+                        let unlocked_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+                        let group = self
+                            .doc
+                            .selection_bounds(&unlocked_ids)
+                            .unwrap_or(orig_group);
+                        self.drag = DragState::Resize {
+                            handle,
+                            orig_group: group,
+                            items,
+                            start_wx: wx,
+                            start_wy: wy,
+                        };
+                    }
                 } else if let Some(id) = self.doc.hit_test(wx, wy) {
                     if !self.is_selected(id) {
                         if shift {
@@ -447,26 +463,31 @@ impl VektaApp {
                             self.select_only(id);
                         }
                     }
-                    let items = self
-                        .selected
-                        .iter()
-                        .filter_map(|&sid| self.doc.nodes.get(sid).map(|n| (sid, n.bounds)))
+                    let items: Vec<(NodeId, Rect)> = self
+                        .unlocked_selected()
+                        .into_iter()
+                        .filter_map(|sid| self.doc.nodes.get(sid).map(|n| (sid, n.bounds)))
                         .collect();
-                    self.drag = DragState::MoveSelection {
-                        items,
-                        start_wx: wx,
-                        start_wy: wy,
-                    };
-                } else {
-                    if !shift {
-                        self.selected.clear();
+                    if !items.is_empty() {
+                        self.drag = DragState::MoveSelection {
+                            items,
+                            start_wx: wx,
+                            start_wy: wy,
+                        };
                     }
+                } else {
+                    let base_selection = if shift {
+                        self.selected.clone()
+                    } else {
+                        self.selected.clear();
+                        Vec::new()
+                    };
                     self.drag = DragState::Marquee {
                         start_wx: wx,
                         start_wy: wy,
                         cur_wx: wx,
                         cur_wy: wy,
-                        additive: shift,
+                        base_selection,
                     };
                 }
             } else {
@@ -568,7 +589,7 @@ impl VektaApp {
                     start_wy,
                     cur_wx,
                     cur_wy,
-                    additive,
+                    base_selection,
                 } => {
                     *cur_wx = wx;
                     *cur_wy = wy;
@@ -578,15 +599,13 @@ impl VektaApp {
                         *cur_wx - *start_wx,
                         *cur_wy - *start_wy,
                     ));
-                    if *additive {
-                        for id in hits {
-                            if !self.selected.contains(&id) {
-                                self.selected.push(id);
-                            }
+                    let mut next = base_selection.clone();
+                    for id in hits {
+                        if !next.contains(&id) {
+                            next.push(id);
                         }
-                    } else {
-                        self.selected = hits;
                     }
+                    self.selected = next;
                 }
                 DragState::Create { cur_wx, cur_wy, .. } => {
                     *cur_wx = wx;
@@ -608,8 +627,12 @@ impl VektaApp {
             match prev {
                 DragState::MoveSelection { items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
+                    let mut first_moved = None;
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            if first_moved.is_none() {
+                                first_moved = Some(*id);
+                            }
                             let final_bounds = n.bounds;
                             // Restore orig first so CommandBus records exact inverse delta
                             n.bounds = *orig;
@@ -625,9 +648,12 @@ impl VektaApp {
                     } else {
                         format!("Move {count} layers")
                     };
-                    if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
-                        self.status = if count == 1 {
-                            format!("Moved {}", self.doc.nodes[items[0].0].name)
+                    if count > 0 && self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+                        self.status = if count == 1
+                            && let Some(id) = first_moved
+                            && let Some(node) = self.doc.nodes.get(id)
+                        {
+                            format!("Moved {}", node.name)
                         } else {
                             format!("Moved {count} layers")
                         };
@@ -635,8 +661,12 @@ impl VektaApp {
                 }
                 DragState::Resize { items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
+                    let mut first_resized = None;
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
+                            if first_resized.is_none() {
+                                first_resized = Some(*id);
+                            }
                             let final_bounds = n.bounds;
                             n.bounds = *orig;
                             cmds.push(Command::SetBounds {
@@ -651,9 +681,12 @@ impl VektaApp {
                     } else {
                         format!("Resize {count} layers")
                     };
-                    if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
-                        self.status = if count == 1 {
-                            format!("Resized {}", self.doc.nodes[items[0].0].name)
+                    if count > 0 && self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+                        self.status = if count == 1
+                            && let Some(id) = first_resized
+                            && let Some(node) = self.doc.nodes.get(id)
+                        {
+                            format!("Resized {}", node.name)
                         } else {
                             format!("Resized {count} layers")
                         };
@@ -1074,10 +1107,10 @@ impl eframe::App for VektaApp {
                                     });
                             });
                         if changed {
-                            let cmds = self
-                                .selected
-                                .iter()
-                                .filter_map(|&id| {
+                            let cmds: Vec<Command> = self
+                                .unlocked_selected()
+                                .into_iter()
+                                .filter_map(|id| {
                                     let orig = self.doc.nodes.get(id)?.bounds;
                                     Some(Command::SetBounds {
                                         id,
@@ -1085,9 +1118,13 @@ impl eframe::App for VektaApp {
                                     })
                                 })
                                 .collect();
-                            let _ =
-                                self.bus
-                                    .execute_batch(&mut self.doc, "Transform Selection", cmds);
+                            if !cmds.is_empty() {
+                                let _ = self.bus.execute_batch(
+                                    &mut self.doc,
+                                    "Transform Selection",
+                                    cmds,
+                                );
+                            }
                         }
                     }
                     let first_fill = self
@@ -1115,19 +1152,21 @@ impl eframe::App for VektaApp {
                                         (rgba[2] * 255.0).round() as u8,
                                         (rgba[3] * 255.0).round() as u8,
                                     );
-                                    let cmds = self
-                                        .selected
-                                        .iter()
-                                        .map(|&id| Command::SetFill {
+                                    let cmds: Vec<Command> = self
+                                        .unlocked_selected()
+                                        .into_iter()
+                                        .map(|id| Command::SetFill {
                                             id,
                                             fill: Some(c),
                                         })
                                         .collect();
-                                    let _ = self.bus.execute_batch(
-                                        &mut self.doc,
-                                        "Set Fill (Selection)",
-                                        cmds,
-                                    );
+                                    if !cmds.is_empty() {
+                                        let _ = self.bus.execute_batch(
+                                            &mut self.doc,
+                                            "Set Fill (Selection)",
+                                            cmds,
+                                        );
+                                    }
                                 }
                             });
                         });

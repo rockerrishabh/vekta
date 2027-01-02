@@ -10,14 +10,14 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
-| Infinite canvas | Smooth pan/zoom (trackpad, wheel, Space+drag, zoom presets, Fit All / Fit Selection, Zoom to 100%) | P1 | Planned |
+| Infinite canvas | Smooth pan/zoom (trackpad, wheel, Space+drag, zoom presets, Fit All / Fit Selection, Zoom to 100%) | P1 | In Progress |
 | Multiple pages & dividers | Create, rename, reorder, duplicate, delete pages; page divider rows; per-page background color | P1 | Planned |
 | Rulers & guides | Horizontal/vertical rulers, draggable guides, snap to guides, lock/hide guides, clear guides | P1 | Planned |
 | Smart snapping & spacing guides | Edge/center/baseline alignment, equal spacing measurement badges, distance redlines (`Alt`/`Option`) | P1 | Planned |
 | Pixel grid & layout grids | Subpixel preview, pixel grid on high zoom, Column/Row/Grid layout overlays (count, type, gutter, margin, color) | P1–P2 | Planned |
 | Multi-window / document tabs | Tabbed local documents (Desktop + Web), restore session on launch | P1 | Planned |
-| Dark, Light & High-Contrast themes | Figma-style neutral dark default, light mode, high-contrast accessibility mode | P0–P1 | Spike |
-| Quick Actions / Command Palette | `Ctrl/Cmd+/` fuzzy search over all commands, tools, plugins, styles, and AI actions | P1 | Planned |
+| Dark, Light & High-Contrast themes | Figma-style neutral dark default, light mode, high-contrast accessibility mode | P0–P1 | In Progress |
+| Quick Actions / Command Palette | `Ctrl/Cmd+/` fuzzy search over all commands, tools, plugins, styles, and AI actions | P1 | In Progress |
 | Figma-compatible keymap | Default Figma shortcuts + customizable JSON keymap table later | P1 | Planned |
 | Accessibility (`AccessKit`) | Screen reader tree, full keyboard navigation, focus indicators, reduced motion | P0–P1 | Spike |
 | i18n-ready copy | English v0.x backed by Fluent message keys | P1 | Planned |
@@ -29,14 +29,14 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
-| Selection modes | Click, marquee (contain/intersect), deep-select (`Ctrl/Cmd+Click`), group-select, lasso selection | P1 | Planned |
+| Selection modes | Click, marquee (contain/intersect), deep-select (`Ctrl/Cmd+Click`), group-select, lasso selection | P1 | In Progress |
 | Select matching / same | Select Same Fill, Stroke, Effect, Font, Text Properties, Instance, **Select Matching Layers** | P2 | Planned |
 | **Multi-edit** | Simultaneous property editing, transform, align, and text editing across matching layers | P2 | Planned |
-| Transform & geometry | X/Y/W/H, rotation, flip H/V, lock aspect ratio, transform origin, relative math in numeric inputs (`+16`, `*2`, `/3`) | P1 | Planned |
+| Transform & geometry | X/Y/W/H, rotation, flip H/V, lock aspect ratio, transform origin, relative math in numeric inputs (`+16`, `*2`, `/3`) | P1 | In Progress |
 | Scrubbable numeric inputs | Drag labels to scrub values; Shift for 10x step; Arrow nudging (small/big nudge configurable) | P1 | Planned |
 | Scale tool (`K`) | Proportional scaling of geometry, strokes, corners, shadows, blurs, and text together | P1 | Planned |
 | Alignment & distribution | Align L/C/R/T/M/B, distribute H/V, tidy up, smart selection drag-to-swap & spacing adjust | P1 | Planned |
-| Layer tree | Nested expand/collapse, search/filter, drag reorder, lock/hide, rename (`Ctrl/Cmd+R` batch rename w/ regex & numbering) | P1 | Planned |
+| Layer tree | Nested expand/collapse, search/filter, drag reorder, lock/hide, rename (`Ctrl/Cmd+R` batch rename w/ regex & numbering) | P1 | In Progress |
 | Grouping & containers | Groups, Frames (clip content, resize independent), **Sections** (canvas organization + ready-for-dev status) | P1–P2 | Planned |
 | Masks | Alpha masks, **Vector masks**, **Luminance masks**, toggle mask outline | P2 | Planned |
 | Slices | Export-only slice regions independent of layer bounds | P3 | Planned |
@@ -49,8 +49,8 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
 | Primitive shapes | Rectangle (per-corner radius + **corner smoothing / squircle**), Ellipse (arc/start/sweep/inner ratio), Polygon (count + radius), Star (count + inner ratio + radius), Line, Arrow | P1 | Planned |
-| **Vector Networks** | True graph model (multi-segment vertices, T-junctions, shared edges, closed regions with independent fills & winding rules) | P1 | Planned |
-| Pen tool (`P`) & Vector Edit mode | Place vertices, drag cubic handles, Bend tool, Paint Bucket (region fill), Cut tool, Delete & Heal, Join/Split, handle mirroring modes (mirror angle & length, mirror angle, no mirroring) | P1–P2 | Planned |
+| **Vector Networks** | True graph model (multi-segment vertices, T-junctions, shared edges, closed regions with independent fills & winding rules) | P1 | In Progress |
+| Pen tool (`P`) & Vector Edit mode | Place vertices, drag cubic handles, Bend tool, Paint Bucket (region fill), Cut tool, Delete & Heal, Join/Split, handle mirroring modes (mirror angle & length, mirror angle, no mirroring) | P1–P2 | In Progress |
 | Per-vertex & per-segment control | Per-vertex corner radius & stroke caps; per-segment stroke weights & curves | P2 | Planned |
 | Boolean operations | Union, Subtract, Intersect, Exclude (non-destructive boolean groups + Flatten) | P2 | Planned |
 | Outline Stroke & Flatten | Expand strokes (incl. variable-width/dashed/caps) into editable vector shapes | P2 | Planned |
