@@ -1,0 +1,24 @@
+[package]
+name = "spike-interactive-lyon"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+lyon = "1.0.19"
+pollster = "1.0.3"
+spike-scenes = { version = "0.1.0", path = "../spike-scenes" }
+web-time = "1.1.0"
+wgpu = { version = "30", features = ["webgl"] }
+winit = "0.30.13"
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.132"
+wasm-bindgen-futures = "0.4.82"
+web-sys = { version = "0.3.109", features = ["Window", "Document", "HtmlCanvasElement", "Element"] }

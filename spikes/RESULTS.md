@@ -55,5 +55,36 @@
 
 ---
 
-## Recommended Next Step (Track A Step 2)
-Build the live **`winit` + `trunk` WebGPU/WebGL2** interactive pan/zoom demo for the **top 2 finalists** (`wgpu-vello` vs `wgpu-lyon` + MSAA / hybrid compositing with our WGSL effects passes, or `vello_gpu` for WebGL2!), and compare real WASM gzipped bundle sizes + Chrome WebGPU/WebGL2 frame pacing alongside the **text stack spike** (`parley 0.14.0` vs `cosmic-text 0.19.0`).
+## Track A — Step 2: Interactive `winit` + `trunk` WebGPU/WebGL2 & WASM Sizes
+
+- **Crates**: `spikes/spike-interactive-lyon` (`wgpu 30` + `webgl` feature + `lyon 1.0.19` + **4× MSAA** fallback to 1× + live camera + `ProgressiveBlur`/`GlassRefraction`/`NoiseTexture`) and `spikes/spike-interactive-vello` (`wgpu 30` + `vello 0.12.1` compute + blit shader).
+- **Controls** (identical on Windows & Web): Drag to pan, wheel to zoom toward cursor, `1`=`S1_ui_dense`, `2`=`S3_vector_complex`, `3`=`S4_effects_parity`, `R`=reset camera.
+- **Build tool**: `trunk 0.22.3 --release` with `wasm-opt -Oz` (and matching `wasm-bindgen 0.2.132`).
+
+| Interactive Finalist | WebGPU | WebGL2 Fallback | Anti-Aliasing | Raw `.wasm` | **Gzipped `.wasm`** | vs. 10 MB Stretch |
+| :--- | :---: | :---: | :--- | ---: | ---: | :---: |
+| **`spike-interactive-vello`** | Yes | **No** (compute req.) | Analytic (area) | **1.44 MB** | **0.51 MB** | **~20x under** |
+| **`spike-interactive-lyon`** | Yes | **Yes** (`wgpu/webgl`) | 4× MSAA (auto 1×) | **2.95 MB** | **1.12 MB** | **~9x under** |
+
+### Step 2 Takeaways
+1. **Both WASM bundles crush our size budget**: even WITH `wgpu/webgl` (`naga` GLSL backend bundled for WebGL2 fallback), `lyon` is only **1.12 MB gzipped**, and `vello` compute is **0.51 MB gzipped**.
+2. **`wgpu 30` native color-space bonus**: `SurfaceConfiguration::color_space` (`SurfaceColorSpace`) is now built directly into `wgpu 30`, giving Vekta a clean future path for Display P3 / wide-gamut swapchains per `ADR-0009`.
+3. **Architecture recommendation emerging for Track A**:
+   - **Option A (Single WebGL2-safe engine)**: `wgpu` + `lyon` / custom SDF + WGSL effects — fastest pan/zoom replay, works everywhere (WebGPU + WebGL2), requires building MSAA/SDF AA, masks, gradients, blends.
+   - **Option B (Hybrid WebGPU-first + fallback)**: **`vello 0.12.1`** as primary on Windows/WebGPU (0.9 ms complex Bézier encode + crisp analytic AA + tiny 0.51 MB WASM) + custom WGSL passes for `ProgressiveBlur`/`GlassRefraction`/`NoiseTexture` + **`vello_cpu 0.5.0`** (or `vello_gpu` WebGL2) fallback when compute shaders are unavailable.
+
+### How to Run Locally
+```powershell
+# Native Windows interactive apps
+cargo run --release -p spike-interactive-lyon
+cargo run --release -p spike-interactive-vello
+
+# Browser (WebGPU / WebGL2) via Trunk
+cd spikes/spike-interactive-lyon; trunk serve --release
+cd spikes/spike-interactive-vello; trunk serve --release
+```
+
+---
+
+## Recommended Next Step
+Run **Track A Text Spike (`#7`: `parley 0.14.0` vs `cosmic-text 0.19.0`)** or **Track B UI Shell Spikes (`#8`–`#11`: `egui`, `iced`, `dioxus`, `floem`/`gpui`, custom `winit`)**, then accept `ADR-0002` and `ADR-0003`.

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vekta Spike — wgpu + lyon (4x MSAA, WebGPU/WebGL2)</title>
+    <link data-trunk rel="rust" data-bin="spike-interactive-lyon" data-wasm-opt="z" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #16171c; font-family: system-ui, sans-serif; }
+      #vekta-canvas { width: 100vw; height: 100vh; display: block; cursor: grab; }
+      #vekta-canvas:active { cursor: grabbing; }
+      #hud {
+        position: fixed; left: 12px; top: 12px; padding: 6px 10px;
+        background: rgba(18, 19, 24, 0.85); color: #f2f4f8; border: 1px solid rgba(255,255,255,0.12);
+        border-radius: 6px; font-size: 12px; pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="vekta-canvas"></canvas>
+    <div id="hud">Loading wgpu + lyon...</div>
+  </body>
+</html>
