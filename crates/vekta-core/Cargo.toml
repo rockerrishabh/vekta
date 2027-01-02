@@ -15,3 +15,6 @@ vekta-vector = { version = "0.1.0", path = "../vekta-vector" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"
