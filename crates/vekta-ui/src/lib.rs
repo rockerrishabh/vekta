@@ -30,6 +30,10 @@ fn tr(key: &str) -> &'static str {
         "tool.frame" => "Frame (F)",
         "tool.rect" => "Rect (R)",
         "tool.ellipse" => "Ellipse (O)",
+        "tool.polygon" => "Poly",
+        "tool.star" => "Star",
+        "tool.line" => "Line (L)",
+        "tool.arrow" => "Arrow (⇧L)",
         "tool.pen" => "Pen (P)",
         "tool.hand" => "Hand (H)",
         "action.undo" => "Undo",
@@ -272,6 +276,12 @@ impl VektaApp {
                     self.set_tool(Tool::Rect);
                 } else if i.key_pressed(egui::Key::O) {
                     self.set_tool(Tool::Ellipse);
+                } else if i.key_pressed(egui::Key::L) {
+                    if i.modifiers.shift {
+                        self.set_tool(Tool::Arrow);
+                    } else {
+                        self.set_tool(Tool::Line);
+                    }
                 } else if i.key_pressed(egui::Key::P) {
                     self.set_tool(Tool::Pen);
                 } else if i.key_pressed(egui::Key::H) {
@@ -310,18 +320,31 @@ impl VektaApp {
     fn draft_rect(&self) -> Option<Rect> {
         match &self.drag {
             DragState::Create {
+                tool,
                 start_wx,
                 start_wy,
                 cur_wx,
                 cur_wy,
-                ..
-            } => {
+            } if !tool.is_line_tool() => {
                 let x = start_wx.min(*cur_wx);
                 let y = start_wy.min(*cur_wy);
                 let w = (*cur_wx - *start_wx).abs();
                 let h = (*cur_wy - *start_wy).abs();
                 Some(Rect::new(x, y, w, h))
             }
+            _ => None,
+        }
+    }
+
+    fn draft_line(&self) -> Option<((f32, f32), (f32, f32))> {
+        match &self.drag {
+            DragState::Create {
+                tool,
+                start_wx,
+                start_wy,
+                cur_wx,
+                cur_wy,
+            } if tool.is_line_tool() => Some(((*start_wx, *start_wy), (*cur_wx, *cur_wy))),
             _ => None,
         }
     }
@@ -572,8 +595,20 @@ impl VektaApp {
                     start_wy,
                 } => {
                     ui.ctx().set_cursor_icon(Self::handle_cursor_icon(*handle));
-                    let new_group =
-                        handle.apply_delta(*orig_group, wx - *start_wx, wy - *start_wy, 4.0);
+                    let is_single_line = items.len() == 1
+                        && self.doc.nodes.get(items[0].0).is_some_and(|n| {
+                            matches!(n.kind, NodeKind::Line { .. } | NodeKind::Arrow { .. })
+                        });
+                    let min_size = if is_single_line { 0.0 } else { 4.0 };
+                    let mut new_group =
+                        handle.apply_delta(*orig_group, wx - *start_wx, wy - *start_wy, min_size);
+                    if is_single_line && orig_group.h.abs() <= f32::EPSILON {
+                        new_group.y = orig_group.y;
+                        new_group.h = 0.0;
+                    } else if is_single_line && orig_group.w.abs() <= f32::EPSILON {
+                        new_group.x = orig_group.x;
+                        new_group.w = 0.0;
+                    }
                     for (id, orig) in items.iter() {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             n.bounds = if items.len() == 1 {
@@ -702,12 +737,22 @@ impl VektaApp {
                     cur_wx,
                     cur_wy,
                 } => {
-                    let x = start_wx.min(cur_wx);
-                    let y = start_wy.min(cur_wy);
-                    let w = (cur_wx - start_wx).abs().max(24.0);
-                    let h = (cur_wy - start_wy).abs().max(24.0);
-                    if let Some(node) = tool.build_node(Rect::new(x, y, w, h), self.doc.nodes.len())
-                    {
+                    let built = if tool.is_line_tool() {
+                        tool.build_line_node(
+                            start_wx,
+                            start_wy,
+                            cur_wx,
+                            cur_wy,
+                            self.doc.nodes.len(),
+                        )
+                    } else {
+                        let x = start_wx.min(cur_wx);
+                        let y = start_wy.min(cur_wy);
+                        let w = (cur_wx - start_wx).abs().max(24.0);
+                        let h = (cur_wy - start_wy).abs().max(24.0);
+                        tool.build_node(Rect::new(x, y, w, h), self.doc.nodes.len())
+                    };
+                    if let Some(node) = built {
                         let name = node.name.clone();
                         if let Ok(Some(id)) = self.bus.execute(
                             &mut self.doc,
@@ -736,6 +781,7 @@ impl VektaApp {
         let overlays = RenderOverlays {
             selected: self.selected.clone(),
             draft_rect: self.draft_rect(),
+            draft_line: self.draft_line(),
             marquee_rect: self.marquee_rect(),
             pen_preview: self.pen_preview(),
         };
@@ -834,6 +880,10 @@ impl eframe::App for VektaApp {
                     (Tool::Frame, "tool.frame"),
                     (Tool::Rect, "tool.rect"),
                     (Tool::Ellipse, "tool.ellipse"),
+                    (Tool::Polygon, "tool.polygon"),
+                    (Tool::Star, "tool.star"),
+                    (Tool::Line, "tool.line"),
+                    (Tool::Arrow, "tool.arrow"),
                     (Tool::Pen, "tool.pen"),
                     (Tool::Hand, "tool.hand"),
                 ] {
@@ -985,10 +1035,20 @@ impl eframe::App for VektaApp {
                         f32::from(fill_c[3]) / 255.0,
                     ];
                     let mut stroke_w = node.stroke.map(|(_, w)| w).unwrap_or(0.0);
-                    let rect_radius = match node.kind {
-                        NodeKind::Rect { corner_radius, .. } => Some(corner_radius),
-                        _ => None,
-                    };
+                    let stroke_c = node
+                        .stroke
+                        .map(|(c, _)| c)
+                        .unwrap_or(Color::WHITE)
+                        .to_srgb_u8();
+                    let mut stroke_rgba = [
+                        f32::from(stroke_c[0]) / 255.0,
+                        f32::from(stroke_c[1]) / 255.0,
+                        f32::from(stroke_c[2]) / 255.0,
+                        f32::from(stroke_c[3]) / 255.0,
+                    ];
+                    let shape_kind = node.kind.clone();
+                    let is_line_like =
+                        matches!(shape_kind, NodeKind::Line { .. } | NodeKind::Arrow { .. });
 
                     if ui.text_edit_singleline(&mut name).lost_focus() {
                         let _ = self.bus.execute(
@@ -1029,25 +1089,48 @@ impl eframe::App for VektaApp {
                     egui::CollapsingHeader::new(tr("section.appearance"))
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Fill");
-                                if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
-                                    let c = Color::from_srgb_u8(
-                                        (rgba[0] * 255.0).round() as u8,
-                                        (rgba[1] * 255.0).round() as u8,
-                                        (rgba[2] * 255.0).round() as u8,
-                                        (rgba[3] * 255.0).round() as u8,
-                                    );
-                                    let _ = self.bus.execute(
-                                        &mut self.doc,
-                                        "Set Fill",
-                                        Command::SetFill {
-                                            id,
-                                            fill: Some(c),
-                                        },
-                                    );
-                                }
-                            });
+                            if !is_line_like {
+                                ui.horizontal(|ui| {
+                                    ui.label("Fill");
+                                    if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                                        let c = Color::from_srgb_u8(
+                                            (rgba[0] * 255.0).round() as u8,
+                                            (rgba[1] * 255.0).round() as u8,
+                                            (rgba[2] * 255.0).round() as u8,
+                                            (rgba[3] * 255.0).round() as u8,
+                                        );
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Fill",
+                                            Command::SetFill {
+                                                id,
+                                                fill: Some(c),
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                            if is_line_like || stroke_w > 0.0 {
+                                ui.horizontal(|ui| {
+                                    ui.label("Stroke Color");
+                                    if ui
+                                        .color_edit_button_rgba_unmultiplied(&mut stroke_rgba)
+                                        .changed()
+                                    {
+                                        let c = Color::from_srgb_u8(
+                                            (stroke_rgba[0] * 255.0).round() as u8,
+                                            (stroke_rgba[1] * 255.0).round() as u8,
+                                            (stroke_rgba[2] * 255.0).round() as u8,
+                                            (stroke_rgba[3] * 255.0).round() as u8,
+                                        );
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Stroke Color",
+                                            Command::SetStrokeColor { id, color: c },
+                                        );
+                                    }
+                                });
+                            }
                             if ui
                                 .add(egui::Slider::new(&mut stroke_w, 0.0..=24.0).text("Stroke"))
                                 .changed()
@@ -1061,16 +1144,142 @@ impl eframe::App for VektaApp {
                                     },
                                 );
                             }
-                            if let Some(mut r) = rect_radius
-                                && ui
-                                    .add(egui::Slider::new(&mut r, 0.0..=128.0).text("Radius"))
-                                    .changed()
-                            {
-                                let _ = self.bus.execute(
-                                    &mut self.doc,
-                                    "Set Radius",
-                                    Command::SetCornerRadius { id, radius: r },
-                                );
+                            match shape_kind {
+                                NodeKind::Rect {
+                                    mut corner_radius,
+                                    mut corner_smoothing,
+                                } => {
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut corner_radius, 0.0..=128.0)
+                                                .text("Radius"),
+                                        )
+                                        .changed()
+                                    {
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Radius",
+                                            Command::SetCornerRadius {
+                                                id,
+                                                radius: corner_radius,
+                                            },
+                                        );
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut corner_smoothing, 0.0..=1.0)
+                                                .text("Smoothing"),
+                                        )
+                                        .changed()
+                                    {
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Smoothing",
+                                            Command::SetCornerSmoothing {
+                                                id,
+                                                smoothing: corner_smoothing,
+                                            },
+                                        );
+                                    }
+                                }
+                                NodeKind::Ellipse {
+                                    mut start_angle,
+                                    mut sweep_angle,
+                                    mut inner_ratio,
+                                } => {
+                                    let mut ch = false;
+                                    ch |= ui
+                                        .add(
+                                            egui::Slider::new(&mut start_angle, -180.0..=360.0)
+                                                .text("Start°"),
+                                        )
+                                        .changed();
+                                    ch |= ui
+                                        .add(
+                                            egui::Slider::new(&mut sweep_angle, -360.0..=360.0)
+                                                .text("Sweep°"),
+                                        )
+                                        .changed();
+                                    ch |= ui
+                                        .add(
+                                            egui::Slider::new(&mut inner_ratio, 0.0..=0.99)
+                                                .text("Ratio"),
+                                        )
+                                        .changed();
+                                    if ch {
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Ellipse",
+                                            Command::SetEllipseParams {
+                                                id,
+                                                start_angle,
+                                                sweep_angle,
+                                                inner_ratio,
+                                            },
+                                        );
+                                    }
+                                }
+                                NodeKind::Polygon {
+                                    mut sides,
+                                    mut corner_radius,
+                                } => {
+                                    let mut ch = false;
+                                    ch |= ui
+                                        .add(egui::Slider::new(&mut sides, 3..=60).text("Sides"))
+                                        .changed();
+                                    ch |= ui
+                                        .add(
+                                            egui::Slider::new(&mut corner_radius, 0.0..=64.0)
+                                                .text("Radius"),
+                                        )
+                                        .changed();
+                                    if ch {
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Polygon",
+                                            Command::SetPolygonParams {
+                                                id,
+                                                sides,
+                                                corner_radius,
+                                            },
+                                        );
+                                    }
+                                }
+                                NodeKind::Star {
+                                    mut points,
+                                    mut inner_ratio,
+                                    mut corner_radius,
+                                } => {
+                                    let mut ch = false;
+                                    ch |= ui
+                                        .add(egui::Slider::new(&mut points, 3..=60).text("Points"))
+                                        .changed();
+                                    ch |= ui
+                                        .add(
+                                            egui::Slider::new(&mut inner_ratio, 0.05..=0.95)
+                                                .text("Ratio"),
+                                        )
+                                        .changed();
+                                    ch |= ui
+                                        .add(
+                                            egui::Slider::new(&mut corner_radius, 0.0..=64.0)
+                                                .text("Radius"),
+                                        )
+                                        .changed();
+                                    if ch {
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Star",
+                                            Command::SetStarParams {
+                                                id,
+                                                points,
+                                                inner_ratio,
+                                                corner_radius,
+                                            },
+                                        );
+                                    }
+                                }
+                                _ => {}
                             }
                         });
                     ui.separator();
