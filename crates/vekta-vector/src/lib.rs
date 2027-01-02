@@ -294,6 +294,9 @@ mod tests {
         };
         let (min, max) = net.bounds().expect("curve bounds");
         assert!(min.x <= 0.0 && max.x >= 100.0);
-        assert!(max.y > 50.0, "expected curve bulge above anchors, got {max:?}");
+        assert!(
+            max.y > 50.0,
+            "expected curve bulge above anchors, got {max:?}"
+        );
     }
 }
