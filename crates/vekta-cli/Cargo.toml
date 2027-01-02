@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 vekta-core = { version = "0.1.0", path = "../vekta-core" }
 vekta-io = { version = "0.1.0", path = "../vekta-io" }
+vekta-render = { version = "0.1.0", path = "../vekta-render" }
 
 [lints]
 workspace = true

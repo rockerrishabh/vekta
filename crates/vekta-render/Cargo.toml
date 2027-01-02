@@ -7,6 +7,8 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+image-webp = "0.2.5"
+jpeg-encoder = "0.7.1"
 png = "0.18.1"
 vekta-color = { version = "0.1.0", path = "../vekta-color" }
 vekta-core = { version = "0.1.0", path = "../vekta-core" }

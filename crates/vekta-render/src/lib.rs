@@ -325,11 +325,62 @@ impl RenderBackend for VelloCpuRenderer {
     }
 }
 
+/// Output raster format for headless region exports (`ADR-0005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFormat {
+    /// Lossless straight-alpha PNG preserving transparency.
+    #[default]
+    Png,
+    /// Lossy RGB JPEG flattened onto the active page background (`quality`: `1..=100`).
+    Jpg {
+        /// JPEG quality (`1..=100`, default `90`).
+        quality: u8,
+    },
+    /// Lossless straight-alpha WebP preserving transparency.
+    WebP,
+}
+
 /// Render a world-space document region to straight-alpha PNG bytes at `scale`
 /// (e.g., `1.0`, `2.0`, `3.0`).
 pub fn render_region_to_png(doc: &Document, region: Rect, scale: f32) -> Result<Vec<u8>, String> {
+    render_region_to_bytes(doc, region, scale, ExportFormat::Png)
+}
+
+/// Render a world-space document region to PNG, JPG, or lossless WebP bytes.
+pub fn render_region_to_bytes(
+    doc: &Document,
+    region: Rect,
+    scale: f32,
+    format: ExportFormat,
+) -> Result<Vec<u8>, String> {
     let mut renderer = VelloCpuRenderer::new();
-    renderer.render_region_to_png(doc, region, scale)
+    renderer.render_region_to_bytes(doc, region, scale, format)
+}
+
+/// Render a quick-look thumbnail PNG of the active page fitted within `max_dim × max_dim`.
+pub fn render_preview_png(doc: &Document, max_dim: u32) -> Result<Vec<u8>, String> {
+    let max_dim = max_dim.clamp(16, 2048);
+    let bounds = active_page_bounds(doc).unwrap_or(Rect::new(0.0, 0.0, 800.0, 600.0));
+    let b = bounds.normalized();
+    let pad = 24.0;
+    let region = Rect::new(b.x - pad, b.y - pad, b.w + pad * 2.0, b.h + pad * 2.0);
+    let scale = (max_dim as f32 / region.w.max(region.h).max(1.0)).clamp(0.05, 4.0);
+    render_region_to_png(doc, region, scale)
+}
+
+fn active_page_bounds(doc: &Document) -> Option<Rect> {
+    let mut union: Option<Rect> = None;
+    for &id in doc.active_roots() {
+        if let Some(n) = doc.nodes.get(id)
+            && n.visible
+        {
+            union = Some(match union {
+                None => n.bounds.normalized(),
+                Some(acc) => acc.union(n.bounds.normalized()),
+            });
+        }
+    }
+    union
 }
 
 impl Default for VelloCpuRenderer {
@@ -353,6 +404,17 @@ impl VelloCpuRenderer {
         doc: &Document,
         region: Rect,
         scale: f32,
+    ) -> Result<Vec<u8>, String> {
+        self.render_region_to_bytes(doc, region, scale, ExportFormat::Png)
+    }
+
+    /// Render a world-space document region directly into PNG, JPG, or WebP bytes.
+    pub fn render_region_to_bytes(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f32,
+        format: ExportFormat,
     ) -> Result<Vec<u8>, String> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(format!("invalid export scale: {scale}"));
@@ -384,7 +446,18 @@ impl VelloCpuRenderer {
             height,
         );
         unpremultiply_rgba8(&mut rgba);
-        encode_png_rgba8(&rgba, width, height)
+        match format {
+            ExportFormat::Png => encode_png_rgba8(&rgba, width, height),
+            ExportFormat::Jpg { quality } => {
+                let bg = doc
+                    .active_page
+                    .and_then(|p| doc.pages.get(p))
+                    .map(|p| p.background)
+                    .unwrap_or_else(|| Color::from_srgb_u8(28, 29, 34, 255));
+                encode_jpg_rgba8(&rgba, width, height, bg, quality)
+            }
+            ExportFormat::WebP => encode_webp_rgba8(&rgba, width, height),
+        }
     }
 
     /// Render the active page into tightly packed premultiplied RGBA8 bytes.
@@ -1563,6 +1636,41 @@ fn encode_png_rgba8(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
+fn encode_jpg_rgba8(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    bg: Color,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let w = u16::try_from(width).map_err(|_| format!("jpeg width {width} exceeds u16::MAX"))?;
+    let h = u16::try_from(height).map_err(|_| format!("jpeg height {height} exceeds u16::MAX"))?;
+    let [br, bg_g, bb, _] = bg.to_srgb_u8();
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = f32::from(px[3]) / 255.0;
+        let inv = 1.0 - a;
+        rgb.push((f32::from(px[0]) * a + f32::from(br) * inv).round() as u8);
+        rgb.push((f32::from(px[1]) * a + f32::from(bg_g) * inv).round() as u8);
+        rgb.push((f32::from(px[2]) * a + f32::from(bb) * inv).round() as u8);
+    }
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
+    encoder
+        .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("jpeg encode error: {e}"))?;
+    Ok(out)
+}
+
+fn encode_webp_rgba8(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let encoder = image_webp::WebPEncoder::new(&mut out);
+    encoder
+        .encode(rgba, width, height, image_webp::ColorType::Rgba8)
+        .map_err(|e| format!("webp encode error: {e}"))?;
+    Ok(out)
+}
+
 fn vc_color(c: Color, opacity: f32) -> vello_cpu::color::AlphaColor<vello_cpu::color::Srgb> {
     let [r, g, b, a] = c.to_srgb_u8();
     vello_cpu::color::AlphaColor::from_rgba8(r, g, b, (f32::from(a) * opacity).round() as u8)
@@ -1854,5 +1962,26 @@ mod tests {
             right_x > center_x + 40.0,
             "right_x={right_x}, center_x={center_x}"
         );
+    }
+
+    #[test]
+    fn raster_export_supports_jpg_webp_and_preview_png() {
+        let doc = Document::starter();
+        let region = Rect::new(140.0, 90.0, 120.0, 80.0);
+
+        let jpg = render_region_to_bytes(&doc, region, 1.0, ExportFormat::Jpg { quality: 90 })
+            .expect("encode jpg");
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let webp =
+            render_region_to_bytes(&doc, region, 1.0, ExportFormat::WebP).expect("encode webp");
+        assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
+
+        let preview = render_preview_png(&doc, 256).expect("preview png");
+        assert!(preview.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let reader = png::Decoder::new(std::io::Cursor::new(&preview))
+            .read_info()
+            .expect("preview header");
+        assert!(reader.info().width <= 256 && reader.info().height <= 256);
     }
 }

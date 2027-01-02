@@ -1,10 +1,13 @@
 //! Native `.vekta` single-file ZIP archive I/O (`ADR-0005`).
 //!
 //! Archive layout:
-//! - `manifest.json` (`format_version`, `title`, `color_profile`)
+//! - `manifest.json` (`format_version`, `title`, `color_profile`, asset/font index, preview flag)
 //! - `document.cbor` (binary RFC 8949 CBOR via `ciborium`)
-//! - `assets/<sha256>.*` (content-addressed deduplicated assets)
+//! - `preview.png` (optional quick-look thumbnail)
+//! - `assets/<sha256>.<ext>` (content-addressed deduplicated raster/media assets)
+//! - `fonts/<sha256>.<ext>` (optional embedded user font files)
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +39,9 @@ pub enum IoError {
     /// Unsupported archive format version.
     #[error("unsupported .vekta format version {0} (max {FORMAT_VERSION})")]
     UnsupportedVersion(u32),
+    /// Unsafe or malformed archive entry name.
+    #[error("unsafe archive entry path: {0}")]
+    UnsafeEntry(String),
 }
 
 /// JSON metadata header stored inside every `.vekta` archive.
@@ -47,6 +53,86 @@ pub struct ArchiveManifest {
     pub title: String,
     /// Document color profile.
     pub color_profile: ColorProfile,
+    /// True when `preview.png` is present inside the archive.
+    #[serde(default)]
+    pub has_preview: bool,
+    /// Content-addressed filenames stored under `assets/`.
+    #[serde(default)]
+    pub assets: Vec<String>,
+    /// Content-addressed filenames stored under `fonts/`.
+    #[serde(default)]
+    pub fonts: Vec<String>,
+}
+
+/// Complete decoded `.vekta` archive including optional thumbnail and deduplicated payloads.
+#[derive(Debug, Clone)]
+pub struct VektaArchive {
+    /// Scene graph document.
+    pub doc: Document,
+    /// Optional quick-look `preview.png` bytes.
+    pub preview_png: Option<Vec<u8>>,
+    /// Deduplicated asset bytes keyed by `<sha256>.<ext>`.
+    pub assets: BTreeMap<String, Vec<u8>>,
+    /// Deduplicated embedded font bytes keyed by `<sha256>.<ext>`.
+    pub fonts: BTreeMap<String, Vec<u8>>,
+}
+
+impl VektaArchive {
+    /// Wrap a [`Document`] with no thumbnail or embedded assets.
+    pub fn new(doc: Document) -> Self {
+        Self {
+            doc,
+            preview_png: None,
+            assets: BTreeMap::new(),
+            fonts: BTreeMap::new(),
+        }
+    }
+
+    /// Insert an asset deduplicated by SHA-256 and return its archive key (`<sha256>.<ext>`).
+    pub fn insert_asset(&mut self, ext: &str, bytes: &[u8]) -> String {
+        let key = content_key(ext, bytes);
+        self.assets
+            .entry(key.clone())
+            .or_insert_with(|| bytes.to_vec());
+        key
+    }
+
+    /// Insert an embedded font deduplicated by SHA-256 and return its archive key.
+    pub fn insert_font(&mut self, ext: &str, bytes: &[u8]) -> String {
+        let key = content_key(ext, bytes);
+        self.fonts
+            .entry(key.clone())
+            .or_insert_with(|| bytes.to_vec());
+        key
+    }
+}
+
+fn content_key(ext: &str, bytes: &[u8]) -> String {
+    let hash = sha256_hex(bytes);
+    let clean_ext: String = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(12)
+        .collect();
+    if clean_ext.is_empty() {
+        hash
+    } else {
+        format!("{hash}.{clean_ext}")
+    }
+}
+
+fn validate_entry_key(key: &str) -> Result<(), IoError> {
+    if key.is_empty()
+        || key.contains('/')
+        || key.contains('\\')
+        || key.contains("..")
+        || key.starts_with('.')
+    {
+        return Err(IoError::UnsafeEntry(key.to_owned()));
+    }
+    Ok(())
 }
 
 /// Compute lowercase hex SHA-256 hash for content-addressed asset deduplication.
@@ -59,38 +145,78 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Encode a [`Document`] into a native `.vekta` single-file ZIP archive.
-pub fn save_vekta_bytes(doc: &Document) -> Result<Vec<u8>, IoError> {
+/// Encode a [`VektaArchive`] into a native `.vekta` single-file ZIP archive.
+pub fn save_vekta_archive(archive: &VektaArchive) -> Result<Vec<u8>, IoError> {
+    for key in archive.assets.keys() {
+        validate_entry_key(key)?;
+    }
+    for key in archive.fonts.keys() {
+        validate_entry_key(key)?;
+    }
+
     let manifest = ArchiveManifest {
         format_version: FORMAT_VERSION,
-        title: doc.title.clone(),
-        color_profile: doc.color_profile,
+        title: archive.doc.title.clone(),
+        color_profile: archive.doc.color_profile,
+        has_preview: archive.preview_png.is_some(),
+        assets: archive.assets.keys().cloned().collect(),
+        fonts: archive.fonts.keys().cloned().collect(),
     };
     let manifest_json = serde_json::to_vec_pretty(&manifest)?;
     let mut cbor = Vec::new();
-    ciborium::into_writer(doc, &mut cbor).map_err(|e| IoError::Cbor(e.to_string()))?;
+    ciborium::into_writer(&archive.doc, &mut cbor).map_err(|e| IoError::Cbor(e.to_string()))?;
 
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
         zip.start_file("manifest.json", opts)?;
         zip.write_all(&manifest_json)?;
+
         zip.start_file("document.cbor", opts)?;
         zip.write_all(&cbor)?;
+
+        if let Some(preview) = &archive.preview_png {
+            zip.start_file("preview.png", stored)?;
+            zip.write_all(preview)?;
+        }
+        for (key, data) in &archive.assets {
+            zip.start_file(format!("assets/{key}"), stored)?;
+            zip.write_all(data)?;
+        }
+        for (key, data) in &archive.fonts {
+            zip.start_file(format!("fonts/{key}"), opts)?;
+            zip.write_all(data)?;
+        }
         zip.finish()?;
     }
     Ok(cursor.into_inner())
 }
 
-/// Decode a native `.vekta` single-file ZIP archive into a [`Document`].
-pub fn load_vekta_bytes(bytes: &[u8]) -> Result<Document, IoError> {
+/// Encode a [`Document`] with an optional `preview.png` thumbnail into `.vekta` bytes.
+pub fn save_vekta_bytes_with_preview(
+    doc: &Document,
+    preview_png: Option<&[u8]>,
+) -> Result<Vec<u8>, IoError> {
+    let mut archive = VektaArchive::new(doc.clone());
+    archive.preview_png = preview_png.map(|b| b.to_vec());
+    save_vekta_archive(&archive)
+}
+
+/// Encode a [`Document`] into a native `.vekta` single-file ZIP archive.
+pub fn save_vekta_bytes(doc: &Document) -> Result<Vec<u8>, IoError> {
+    save_vekta_bytes_with_preview(doc, None)
+}
+
+/// Decode a complete [`VektaArchive`] including thumbnail, assets, and embedded fonts.
+pub fn load_vekta_archive(bytes: &[u8]) -> Result<VektaArchive, IoError> {
     let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor)?;
+    let mut zip = ZipArchive::new(cursor)?;
 
     let mut manifest_bytes = Vec::new();
-    archive
-        .by_name("manifest.json")?
+    zip.by_name("manifest.json")?
         .read_to_end(&mut manifest_bytes)?;
     let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.format_version > FORMAT_VERSION {
@@ -98,13 +224,60 @@ pub fn load_vekta_bytes(bytes: &[u8]) -> Result<Document, IoError> {
     }
 
     let mut cbor_bytes = Vec::new();
-    archive
-        .by_name("document.cbor")?
-        .read_to_end(&mut cbor_bytes)?;
+    zip.by_name("document.cbor")?.read_to_end(&mut cbor_bytes)?;
     let mut doc: Document = ciborium::from_reader(Cursor::new(&cbor_bytes))
         .map_err(|e| IoError::Cbor(e.to_string()))?;
     doc.normalize_hierarchy();
-    Ok(doc)
+
+    let preview_png = if manifest.has_preview {
+        let mut buf = Vec::new();
+        match zip.by_name("preview.png") {
+            Ok(mut entry) => {
+                entry.read_to_end(&mut buf)?;
+                Some(buf)
+            }
+            Err(zip::result::ZipError::FileNotFound) => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+
+    let mut assets = BTreeMap::new();
+    let mut fonts = BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name()?.into_owned();
+        if let Some(key) = name.strip_prefix("assets/") {
+            if key.is_empty() {
+                continue;
+            }
+            validate_entry_key(key)?;
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            assets.insert(key.to_owned(), buf);
+        } else if let Some(key) = name.strip_prefix("fonts/") {
+            if key.is_empty() {
+                continue;
+            }
+            validate_entry_key(key)?;
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            fonts.insert(key.to_owned(), buf);
+        }
+    }
+
+    Ok(VektaArchive {
+        doc,
+        preview_png,
+        assets,
+        fonts,
+    })
+}
+
+/// Decode a native `.vekta` single-file ZIP archive into a [`Document`].
+pub fn load_vekta_bytes(bytes: &[u8]) -> Result<Document, IoError> {
+    Ok(load_vekta_archive(bytes)?.doc)
 }
 
 /// Export a human-readable `.vekta.json` string for inspection or Git diffs.
@@ -131,6 +304,47 @@ mod tests {
         assert_eq!(loaded.title, doc.title);
         assert_eq!(loaded.nodes.len(), doc.nodes.len());
         assert_eq!(loaded.active_roots().len(), doc.active_roots().len());
+    }
+
+    #[test]
+    fn vekta_archive_deduplicates_assets_fonts_and_preserves_preview() {
+        let mut archive = VektaArchive::new(Document::starter());
+        archive.preview_png = Some(b"\x89PNG\r\n\x1a\nfake".to_vec());
+        let k1 = archive.insert_asset("PNG", b"img-bytes");
+        let k2 = archive.insert_asset(".png", b"img-bytes");
+        assert_eq!(k1, k2);
+        assert_eq!(archive.assets.len(), 1);
+        let fk = archive.insert_font("ttf", b"font-bytes");
+
+        let encoded = save_vekta_archive(&archive).expect("encode archive");
+        let decoded = load_vekta_archive(&encoded).expect("decode archive");
+        assert_eq!(decoded.preview_png, archive.preview_png);
+        assert_eq!(
+            decoded.assets.get(&k1).map(Vec::as_slice),
+            Some(b"img-bytes".as_slice())
+        );
+        assert_eq!(
+            decoded.fonts.get(&fk).map(Vec::as_slice),
+            Some(b"font-bytes".as_slice())
+        );
+    }
+
+    #[test]
+    fn archive_rejects_path_traversal_keys() {
+        let mut archive = VektaArchive::new(Document::new("Bad"));
+        archive
+            .assets
+            .insert("../evil.png".to_owned(), b"nope".to_vec());
+        assert!(save_vekta_archive(&archive).is_err());
+    }
+
+    #[test]
+    fn legacy_manifest_without_asset_fields_loads_cleanly() {
+        let json = r#"{"format_version":1,"title":"Old","color_profile":"Srgb"}"#;
+        let m: ArchiveManifest = serde_json::from_str(json).expect("legacy manifest");
+        assert!(!m.has_preview);
+        assert!(m.assets.is_empty());
+        assert!(m.fonts.is_empty());
     }
 
     #[test]
