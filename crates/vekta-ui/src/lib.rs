@@ -572,87 +572,121 @@ impl VektaApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
-            if i.modifiers.command && i.key_pressed(egui::Key::Slash) {
-                self.palette_open = !self.palette_open;
-                self.palette_query.clear();
-            }
-            if i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                if i.modifiers.shift {
-                    self.do_redo();
-                } else {
-                    self.do_undo();
-                }
-            }
-            if !ctx.egui_wants_keyboard_input() {
-                if i.modifiers.command && i.key_pressed(egui::Key::G) {
-                    if i.modifiers.shift {
-                        self.ungroup_selected();
-                    } else {
-                        self.group_selected();
-                    }
-                } else if i.modifiers.command && i.key_pressed(egui::Key::A) {
-                    self.selected = self
-                        .doc
-                        .active_roots()
-                        .iter()
-                        .copied()
-                        .filter(|id| {
-                            self.doc
-                                .nodes
-                                .get(*id)
-                                .is_some_and(|n| n.visible && !n.locked)
-                        })
-                        .collect();
-                    self.status = format!("Selected {} layers", self.selected.len());
-                } else if i.key_pressed(egui::Key::V) {
-                    self.set_tool(Tool::Select);
-                } else if i.key_pressed(egui::Key::F) {
-                    self.set_tool(Tool::Frame);
-                } else if i.key_pressed(egui::Key::R) {
-                    self.set_tool(Tool::Rect);
-                } else if i.key_pressed(egui::Key::O) {
-                    self.set_tool(Tool::Ellipse);
-                } else if i.key_pressed(egui::Key::L) {
-                    if i.modifiers.shift {
-                        self.set_tool(Tool::Arrow);
-                    } else {
-                        self.set_tool(Tool::Line);
-                    }
-                } else if i.key_pressed(egui::Key::P) {
-                    self.set_tool(Tool::Pen);
-                } else if i.key_pressed(egui::Key::T) {
-                    self.set_tool(Tool::Text);
-                } else if i.key_pressed(egui::Key::H) {
-                    self.set_tool(Tool::Hand);
-                } else if i.key_pressed(egui::Key::Enter) && self.pen_draft.is_some() {
-                    self.commit_pen_draft();
-                } else if i.key_pressed(egui::Key::Enter)
-                    && self.editing_text.is_none()
-                    && self.selected.len() == 1
-                {
-                    let sel_id = self.selected[0];
-                    if self
-                        .doc
-                        .nodes
-                        .get(sel_id)
-                        .is_some_and(|n| matches!(n.kind, NodeKind::Text { .. }) && !n.locked)
-                    {
-                        self.begin_text_edit(sel_id);
-                    }
-                } else if i.key_pressed(egui::Key::Escape) {
-                    if self.pen_draft.take().is_some() {
-                        self.drag = DragState::None;
-                        self.tool = Tool::Select;
-                        self.status = "Cancelled Pen path".to_string();
-                    } else {
-                        self.selected.clear();
-                    }
-                } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-                    self.delete_selected();
-                }
-            }
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        let (
+            palette,
+            undo,
+            redo,
+            group,
+            ungroup,
+            select_all,
+            key_v,
+            key_f,
+            key_r,
+            key_o,
+            key_l,
+            key_shift_l,
+            key_p,
+            key_t,
+            key_h,
+            key_enter,
+            key_esc,
+            key_del,
+        ) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            (
+                cmd && i.key_pressed(egui::Key::Slash),
+                cmd && !shift && i.key_pressed(egui::Key::Z),
+                cmd && shift && i.key_pressed(egui::Key::Z),
+                cmd && !shift && i.key_pressed(egui::Key::G),
+                cmd && shift && i.key_pressed(egui::Key::G),
+                cmd && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::V),
+                i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::O),
+                !shift && i.key_pressed(egui::Key::L),
+                shift && i.key_pressed(egui::Key::L),
+                i.key_pressed(egui::Key::P),
+                i.key_pressed(egui::Key::T),
+                i.key_pressed(egui::Key::H),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+            )
         });
+
+        if palette {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+        }
+        if redo {
+            self.do_redo();
+        } else if undo {
+            self.do_undo();
+        }
+        if !wants_kb {
+            if ungroup {
+                self.ungroup_selected();
+            } else if group {
+                self.group_selected();
+            } else if select_all {
+                self.selected = self
+                    .doc
+                    .active_roots()
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.doc
+                            .nodes
+                            .get(*id)
+                            .is_some_and(|n| n.visible && !n.locked)
+                    })
+                    .collect();
+                self.status = format!("Selected {} layers", self.selected.len());
+            } else if key_v {
+                self.set_tool(Tool::Select);
+            } else if key_f {
+                self.set_tool(Tool::Frame);
+            } else if key_r {
+                self.set_tool(Tool::Rect);
+            } else if key_o {
+                self.set_tool(Tool::Ellipse);
+            } else if key_shift_l {
+                self.set_tool(Tool::Arrow);
+            } else if key_l {
+                self.set_tool(Tool::Line);
+            } else if key_p {
+                self.set_tool(Tool::Pen);
+            } else if key_t {
+                self.set_tool(Tool::Text);
+            } else if key_h {
+                self.set_tool(Tool::Hand);
+            } else if key_enter && self.pen_draft.is_some() {
+                self.commit_pen_draft();
+            } else if key_enter && self.editing_text.is_none() && self.selected.len() == 1 {
+                let sel_id = self.selected[0];
+                if self
+                    .doc
+                    .nodes
+                    .get(sel_id)
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Text { .. }) && !n.locked)
+                {
+                    self.begin_text_edit(sel_id);
+                }
+            } else if key_esc {
+                if self.pen_draft.take().is_some() {
+                    self.drag = DragState::None;
+                    self.tool = Tool::Select;
+                    self.status = "Cancelled Pen path".to_string();
+                } else {
+                    self.selected.clear();
+                }
+            } else if key_del {
+                self.delete_selected();
+            }
+        }
     }
 
     fn do_undo(&mut self) {
