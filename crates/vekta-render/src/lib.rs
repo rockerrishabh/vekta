@@ -152,8 +152,9 @@ impl VelloCpuRenderer {
                 * Affine::scale(f64::from(camera.zoom)),
         );
 
+        let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
-            render_node_cpu(&mut ctx, doc, id);
+            render_node_cpu(&mut ctx, doc, id, &mut visited);
         }
 
         // Draw individual selection outlines unclipped on top of the scene.
@@ -400,8 +401,9 @@ impl VelloGpuRenderer {
         let xform = Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
             * Affine::scale(f64::from(camera.zoom));
 
+        let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
-            render_node_gpu(&mut scene, doc, id, xform);
+            render_node_gpu(&mut scene, doc, id, xform, &mut visited);
         }
 
         // Draw individual selection outlines unclipped on top of the scene.
@@ -650,9 +652,17 @@ impl VelloGpuRenderer {
     }
 }
 
-fn render_node_cpu(ctx: &mut vello_cpu::RenderContext, doc: &Document, id: NodeId) {
+fn render_node_cpu(
+    ctx: &mut vello_cpu::RenderContext,
+    doc: &Document,
+    id: NodeId,
+    visited: &mut std::collections::HashSet<NodeId>,
+) {
     use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, Stroke};
 
+    if !visited.insert(id) {
+        return;
+    }
     let Some(node) = doc.nodes.get(id) else {
         return;
     };
@@ -683,7 +693,7 @@ fn render_node_cpu(ctx: &mut vello_cpu::RenderContext, doc: &Document, id: NodeI
                     ctx.push_clip_layer(&clip);
                 }
                 for &child in &node.children {
-                    render_node_cpu(ctx, doc, child);
+                    render_node_cpu(ctx, doc, child, visited);
                 }
                 if *clip_content {
                     ctx.pop_layer();
@@ -697,7 +707,7 @@ fn render_node_cpu(ctx: &mut vello_cpu::RenderContext, doc: &Document, id: NodeI
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_cpu(ctx, doc, child);
+                render_node_cpu(ctx, doc, child, visited);
             }
         }
         NodeKind::Rect {
@@ -805,10 +815,14 @@ fn render_node_gpu(
     doc: &Document,
     id: NodeId,
     xform: vello::kurbo::Affine,
+    visited: &mut std::collections::HashSet<NodeId>,
 ) {
     use vello::kurbo::{Affine, Rect as KRect, Stroke};
     use vello::peniko::Fill as PFill;
 
+    if !visited.insert(id) {
+        return;
+    }
     let Some(node) = doc.nodes.get(id) else {
         return;
     };
@@ -838,7 +852,7 @@ fn render_node_gpu(
                     scene.push_clip_layer(PFill::NonZero, xform, &krect);
                 }
                 for &child in &node.children {
-                    render_node_gpu(scene, doc, child, xform);
+                    render_node_gpu(scene, doc, child, xform, visited);
                 }
                 if *clip_content {
                     scene.pop_layer();
@@ -856,7 +870,7 @@ fn render_node_gpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_gpu(scene, doc, child, xform);
+                render_node_gpu(scene, doc, child, xform, visited);
             }
         }
         NodeKind::Rect {

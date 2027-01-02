@@ -162,7 +162,9 @@ impl VektaApp {
     }
 
     fn prune_selection(&mut self) {
-        self.selected.retain(|id| self.doc.nodes.contains_key(*id));
+        let active = self.doc.active_page;
+        self.selected
+            .retain(|id| active.is_some_and(|p| self.doc.is_on_page(p, *id)));
     }
 
     fn unlocked_selected(&self) -> Vec<NodeId> {
@@ -208,14 +210,24 @@ impl VektaApp {
 
     fn delete_selected(&mut self) {
         self.prune_selection();
-        let ids = self.unlocked_selected();
-        if ids.is_empty() {
+        let unlocked = self.unlocked_selected();
+        if unlocked.is_empty() {
             return;
         }
-        self.selected.retain(|id| !ids.contains(id));
+        // Only send top-most selected ancestors because DeleteNode deletes full subtrees.
+        let ids: Vec<NodeId> = unlocked
+            .iter()
+            .copied()
+            .filter(|&id| {
+                !unlocked
+                    .iter()
+                    .any(|&other| other != id && self.doc.is_ancestor(other, id))
+            })
+            .collect();
         let count = ids.len();
         let cmds = ids
-            .into_iter()
+            .iter()
+            .copied()
             .map(|id| Command::DeleteNode { id })
             .collect();
         let label = if count == 1 {
@@ -224,6 +236,7 @@ impl VektaApp {
             format!("Delete {count} layers")
         };
         if self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
+            self.prune_selection();
             self.status = if count == 1 {
                 "Deleted layer".to_string()
             } else {
@@ -316,7 +329,8 @@ impl VektaApp {
         out
     }
 
-    fn refit_ancestor_groups_in_batch(&mut self, ids: &[NodeId]) {
+    fn append_ancestor_group_refit_cmds(&self, ids: &[NodeId], cmds: &mut Vec<Command>) {
+        // Compute updated group bounds using current live node bounds before restoring originals.
         let mut to_visit: Vec<NodeId> = ids
             .iter()
             .filter_map(|id| self.doc.nodes.get(*id).and_then(|n| n.parent))
@@ -334,8 +348,12 @@ impl VektaApp {
             }
             if matches!(node.kind, NodeKind::Group)
                 && let Some(gb) = self.doc.group_bounds(gid)
+                && !ids.contains(&gid)
             {
-                self.doc.nodes[gid].bounds = gb;
+                cmds.push(Command::SetBounds {
+                    id: gid,
+                    bounds: gb,
+                });
             }
         }
     }
@@ -779,6 +797,9 @@ impl VektaApp {
                 DragState::MoveSelection { items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
                     let mut first_moved = None;
+                    let moved_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+                    let mut group_refit_cmds = Vec::new();
+                    self.append_ancestor_group_refit_cmds(&moved_ids, &mut group_refit_cmds);
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             if first_moved.is_none() {
@@ -794,14 +815,13 @@ impl VektaApp {
                         }
                     }
                     let count = cmds.len();
+                    cmds.extend(group_refit_cmds);
                     let label = if count == 1 {
                         "Move".to_string()
                     } else {
                         format!("Move {count} layers")
                     };
                     if count > 0 && self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
-                        let moved_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-                        self.refit_ancestor_groups_in_batch(&moved_ids);
                         self.status = if count == 1
                             && let Some(id) = first_moved
                             && let Some(node) = self.doc.nodes.get(id)
@@ -815,6 +835,9 @@ impl VektaApp {
                 DragState::Resize { items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
                     let mut first_resized = None;
+                    let resized_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+                    let mut group_refit_cmds = Vec::new();
+                    self.append_ancestor_group_refit_cmds(&resized_ids, &mut group_refit_cmds);
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             if first_resized.is_none() {
@@ -829,14 +852,13 @@ impl VektaApp {
                         }
                     }
                     let count = cmds.len();
+                    cmds.extend(group_refit_cmds);
                     let label = if count == 1 {
                         "Resize".to_string()
                     } else {
                         format!("Resize {count} layers")
                     };
                     if count > 0 && self.bus.execute_batch(&mut self.doc, label, cmds).is_ok() {
-                        let resized_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-                        self.refit_ancestor_groups_in_batch(&resized_ids);
                         self.status = if count == 1
                             && let Some(id) = first_resized
                             && let Some(node) = self.doc.nodes.get(id)
@@ -1138,6 +1160,7 @@ impl eframe::App for VektaApp {
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let was_active = self.doc.active_page == Some(pid);
                             if can_delete_page
                                 && ui.small_button("×").on_hover_text("Delete Page").clicked()
                                 && self
@@ -1149,9 +1172,11 @@ impl eframe::App for VektaApp {
                                     )
                                     .is_ok()
                             {
-                                self.selected.clear();
-                                self.pen_draft = None;
-                                self.drag = DragState::None;
+                                if was_active {
+                                    self.selected.clear();
+                                    self.pen_draft = None;
+                                    self.drag = DragState::None;
+                                }
                                 self.status = "Deleted page".to_string();
                             }
                         });
@@ -1237,7 +1262,7 @@ impl eframe::App for VektaApp {
                                 )
                                 .sense(egui::Sense::click_and_drag()),
                             );
-                            if label_resp.drag_started() {
+                            if label_resp.drag_started() && !locked {
                                 self.dragging_layer = Some(id);
                             }
                             if label_resp.clicked() {
@@ -1320,18 +1345,19 @@ impl eframe::App for VektaApp {
                 });
 
                 if let Some((dragged, new_parent, idx)) = pending_reparent {
-                    if self
-                        .bus
-                        .execute(
-                            &mut self.doc,
-                            "Reorder Layer",
-                            Command::ReparentNode {
-                                id: dragged,
-                                new_parent,
-                                index: idx,
-                            },
-                        )
-                        .is_ok()
+                    if self.doc.nodes.get(dragged).is_some_and(|n| !n.locked)
+                        && self
+                            .bus
+                            .execute(
+                                &mut self.doc,
+                                "Reorder Layer",
+                                Command::ReparentNode {
+                                    id: dragged,
+                                    new_parent,
+                                    index: idx,
+                                },
+                            )
+                            .is_ok()
                     {
                         self.status = "Reordered layer".to_string();
                     }
@@ -1406,10 +1432,48 @@ impl eframe::App for VektaApp {
                                 ui.end_row();
                             });
                             if changed {
-                                let _ = self.bus.execute(
+                                let orig = self.doc.nodes[id].bounds;
+                                let mut cmds = vec![Command::SetBounds { id, bounds: b }];
+                                match self.doc.nodes[id].kind {
+                                    NodeKind::Group => {
+                                        for desc in self.doc.descendants(id) {
+                                            if let Some(dn) = self.doc.nodes.get(desc)
+                                                && !dn.locked
+                                            {
+                                                cmds.push(Command::SetBounds {
+                                                    id: desc,
+                                                    bounds: scale_rect_within(dn.bounds, orig, b),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    NodeKind::Frame { .. } => {
+                                        let dx = b.x - orig.x;
+                                        let dy = b.y - orig.y;
+                                        if dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON {
+                                            for desc in self.doc.descendants(id) {
+                                                if let Some(dn) = self.doc.nodes.get(desc)
+                                                    && !dn.locked
+                                                {
+                                                    cmds.push(Command::SetBounds {
+                                                        id: desc,
+                                                        bounds: Rect::new(
+                                                            dn.bounds.x + dx,
+                                                            dn.bounds.y + dy,
+                                                            dn.bounds.w,
+                                                            dn.bounds.h,
+                                                        ),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                let _ = self.bus.execute_batch(
                                     &mut self.doc,
                                     "Resize/Move",
-                                    Command::SetBounds { id, bounds: b },
+                                    cmds,
                                 );
                             }
                         });

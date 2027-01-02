@@ -96,6 +96,17 @@ impl Rect {
         a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y
     }
 
+    /// Return the overlapping intersection rectangle of `self` and `other`, if any.
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let a = self.normalized();
+        let b = other.normalized();
+        let x0 = a.x.max(b.x);
+        let y0 = a.y.max(b.y);
+        let x1 = (a.x + a.w).min(b.x + b.w);
+        let y1 = (a.y + a.h).min(b.y + b.h);
+        (x1 >= x0 && y1 >= y0).then_some(Self::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
     /// Compute the smallest rectangle enclosing both `self` and `other`.
     pub fn union(self, other: Self) -> Self {
         let a = self.normalized();
@@ -496,7 +507,8 @@ impl Document {
     }
 
     /// Migrate legacy flat documents (where parented nodes sat in `page.roots`)
-    /// into true recursive `parent.children` trees and prune dangling/cyclic links.
+    /// into true recursive `parent.children` trees, validate container kinds and
+    /// same-page ownership, and break any multi-node cycles in `children`.
     pub fn normalize_hierarchy(&mut self) {
         let all_ids: Vec<NodeId> = self.nodes.keys().collect();
         for id in &all_ids {
@@ -504,6 +516,27 @@ impl Document {
                 n.children.retain(|c| *c != *id);
                 let mut seen = HashSet::new();
                 n.children.retain(|c| seen.insert(*c));
+            }
+        }
+        let mut page_of: std::collections::HashMap<NodeId, PageId> =
+            std::collections::HashMap::new();
+        for page_id in self.page_order.clone() {
+            let roots = self
+                .pages
+                .get(page_id)
+                .map(|p| p.roots.clone())
+                .unwrap_or_default();
+            for r in roots {
+                let mut stack = vec![r];
+                while let Some(cur) = stack.pop() {
+                    if page_of.contains_key(&cur) {
+                        continue;
+                    }
+                    page_of.insert(cur, page_id);
+                    if let Some(n) = self.nodes.get(cur) {
+                        stack.extend(n.children.iter().copied());
+                    }
+                }
             }
         }
         for page_id in self.page_order.clone() {
@@ -518,7 +551,12 @@ impl Document {
                     continue;
                 };
                 if let Some(parent_id) = parent_opt {
-                    if self.nodes.contains_key(parent_id)
+                    let valid_container = self.nodes.get(parent_id).is_some_and(|p| {
+                        matches!(p.kind, NodeKind::Frame { .. } | NodeKind::Group)
+                    });
+                    let same_page = page_of.get(&parent_id) == Some(&page_id);
+                    if valid_container
+                        && same_page
                         && parent_id != id
                         && !self.is_ancestor(id, parent_id)
                     {
@@ -539,17 +577,82 @@ impl Document {
                 page.roots = keep_roots;
             }
         }
+        // Walk every page's tree and break any remaining multi-node cycles or shared edges.
         let valid: HashSet<NodeId> = self.nodes.keys().collect();
-        for id in all_ids {
-            if let Some(n) = self.nodes.get_mut(id) {
-                n.children.retain(|c| valid.contains(c));
-                if let Some(p) = n.parent
-                    && !valid.contains(&p)
-                {
-                    n.parent = None;
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        for page_id in self.page_order.clone() {
+            let roots = self
+                .pages
+                .get(page_id)
+                .map(|p| p.roots.clone())
+                .unwrap_or_default();
+            let mut clean_roots = Vec::new();
+            for root in roots {
+                if valid.contains(&root) && visited.insert(root) {
+                    if let Some(n) = self.nodes.get_mut(root) {
+                        n.parent = None;
+                    }
+                    clean_roots.push(root);
+                    self.prune_tree_cycles(root, &valid, &mut visited);
                 }
             }
+            if let Some(page) = self.pages.get_mut(page_id) {
+                page.roots = clean_roots;
+            }
         }
+        for id in all_ids {
+            if !visited.contains(&id)
+                && let Some(n) = self.nodes.get_mut(id)
+            {
+                n.children.clear();
+                n.parent = None;
+            }
+        }
+    }
+
+    fn prune_tree_cycles(
+        &mut self,
+        parent_id: NodeId,
+        valid: &HashSet<NodeId>,
+        visited: &mut HashSet<NodeId>,
+    ) {
+        let children = self
+            .nodes
+            .get(parent_id)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        let mut clean = Vec::new();
+        for child in children {
+            if valid.contains(&child) && visited.insert(child) {
+                if let Some(cnode) = self.nodes.get_mut(child) {
+                    cnode.parent = Some(parent_id);
+                }
+                clean.push(child);
+                self.prune_tree_cycles(child, valid, visited);
+            }
+        }
+        if let Some(pnode) = self.nodes.get_mut(parent_id) {
+            pnode.children = clean;
+        }
+    }
+
+    /// True if `id` is attached (as root or descendant) on `page_id` (cycle-safe).
+    pub fn is_on_page(&self, page_id: PageId, mut id: NodeId) -> bool {
+        let Some(page) = self.pages.get(page_id) else {
+            return false;
+        };
+        let mut visited = HashSet::new();
+        while let Some(node) = self.nodes.get(id) {
+            if !visited.insert(id) {
+                return false;
+            }
+            if let Some(parent) = node.parent {
+                id = parent;
+            } else {
+                return page.roots.contains(&id);
+            }
+        }
+        false
     }
 
     /// True if `ancestor` lies on `node`'s parent chain.
@@ -650,15 +753,26 @@ impl Document {
     /// Figma defaults (click inside `Frame` hits child directly; click inside
     /// `Group` hits the `Group` as a unit; `deep = true` selects innermost leaf).
     pub fn hit_test_mode(&self, x: f32, y: f32, deep: bool) -> Option<NodeId> {
+        let mut visited = HashSet::new();
         for &id in self.active_roots().iter().rev() {
-            if let Some(hit) = self.hit_test_node(id, x, y, deep) {
+            if let Some(hit) = self.hit_test_node(id, x, y, deep, &mut visited) {
                 return Some(hit);
             }
         }
         None
     }
 
-    fn hit_test_node(&self, id: NodeId, x: f32, y: f32, deep: bool) -> Option<NodeId> {
+    fn hit_test_node(
+        &self,
+        id: NodeId,
+        x: f32,
+        y: f32,
+        deep: bool,
+        visited: &mut HashSet<NodeId>,
+    ) -> Option<NodeId> {
+        if !visited.insert(id) {
+            return None;
+        }
         let node = self.nodes.get(id)?;
         if !node.visible || node.locked {
             return None;
@@ -668,7 +782,7 @@ impl Document {
             matches!(node.kind, NodeKind::Frame { clip_content: true }) && !b.contains(x, y);
         if !clipped_out {
             for &child in node.children.iter().rev() {
-                if let Some(hit) = self.hit_test_node(child, x, y, deep) {
+                if let Some(hit) = self.hit_test_node(child, x, y, deep, visited) {
                     if !deep && matches!(node.kind, NodeKind::Group) {
                         return Some(id);
                     }
@@ -703,13 +817,23 @@ impl Document {
     pub fn hit_test_rect(&self, marquee: Rect) -> Vec<NodeId> {
         let target = marquee.normalized();
         let mut out = Vec::new();
+        let mut visited = HashSet::new();
         for &id in self.active_roots() {
-            self.hit_test_rect_node(id, target, &mut out);
+            self.hit_test_rect_node(id, target, &mut visited, &mut out);
         }
         out
     }
 
-    fn hit_test_rect_node(&self, id: NodeId, target: Rect, out: &mut Vec<NodeId>) {
+    fn hit_test_rect_node(
+        &self,
+        id: NodeId,
+        target: Rect,
+        visited: &mut HashSet<NodeId>,
+        out: &mut Vec<NodeId>,
+    ) {
+        if !visited.insert(id) {
+            return;
+        }
         let Some(node) = self.nodes.get(id) else {
             return;
         };
@@ -717,12 +841,10 @@ impl Document {
             return;
         }
         let b = node.bounds.normalized();
-        let clipped_out =
-            matches!(node.kind, NodeKind::Frame { clip_content: true }) && !b.intersects(target);
         if matches!(node.kind, NodeKind::Group) {
             let mut child_hits = Vec::new();
             for &child in &node.children {
-                self.hit_test_rect_node(child, target, &mut child_hits);
+                self.hit_test_rect_node(child, target, visited, &mut child_hits);
             }
             if !child_hits.is_empty() {
                 out.push(id);
@@ -732,9 +854,14 @@ impl Document {
         if b.intersects(target) {
             out.push(id);
         }
-        if !clipped_out {
+        let child_target = if matches!(node.kind, NodeKind::Frame { clip_content: true }) {
+            target.intersect(b)
+        } else {
+            Some(target)
+        };
+        if let Some(ct) = child_target {
             for &child in &node.children {
-                self.hit_test_rect_node(child, target, out);
+                self.hit_test_rect_node(child, ct, visited, out);
             }
         }
     }
@@ -1255,6 +1382,11 @@ impl CommandBus {
                     }
                 }
                 rewrite_tx_stacks(&mut self.undo_stack, &mut self.redo_stack, remap);
+                if let IdRemap::Page(old, new) = remap
+                    && doc.active_page == Some(old)
+                {
+                    doc.active_page = Some(new);
+                }
             }
         }
         let label = tx.label.clone();
@@ -1274,6 +1406,11 @@ impl CommandBus {
                     }
                 }
                 rewrite_tx_stacks(&mut self.undo_stack, &mut self.redo_stack, remap);
+                if let IdRemap::Page(old, new) = remap
+                    && doc.active_page == Some(old)
+                {
+                    doc.active_page = Some(new);
+                }
             }
         }
         let label = tx.label.clone();
@@ -1304,11 +1441,10 @@ fn apply_command(
         }
         Command::DeleteNode { id } => {
             let page_id = doc.active_page.ok_or(CoreError::PageNotFound)?;
-            if !doc.nodes.contains_key(id) {
+            if !doc.is_on_page(page_id, id) {
                 return Err(CoreError::NodeNotFound);
             }
             let parent_opt = doc.nodes[id].parent;
-            // Verify node is actually attached to active page or its parent's children before mutating.
             let attach_index = match parent_opt {
                 None => doc
                     .pages
@@ -1556,12 +1692,12 @@ fn apply_command(
             let page_id = doc.active_page.ok_or(CoreError::PageNotFound)?;
             let mut valid: Vec<NodeId> = Vec::new();
             for id in ids {
-                if doc.nodes.contains_key(id) && !valid.contains(&id) {
+                if doc.is_on_page(page_id, id) && !valid.contains(&id) {
                     valid.push(id);
                 }
             }
             // Drop any node that is a descendant of another selected node.
-            let top_selected: Vec<NodeId> = valid
+            let mut top_selected: Vec<NodeId> = valid
                 .iter()
                 .copied()
                 .filter(|&id| {
@@ -1585,10 +1721,23 @@ fn apply_command(
             } else {
                 None
             };
-            let sibling_len = match insert_parent {
-                None => doc.pages[page_id].roots.len(),
-                Some(p) => doc.nodes[p].children.len(),
+            // Preserve existing back-to-front sibling stacking order.
+            let sibs_snapshot = match insert_parent {
+                None => doc.pages[page_id].roots.clone(),
+                Some(p) => doc.nodes[p].children.clone(),
             };
+            top_selected.sort_by_key(|id| {
+                sibs_snapshot
+                    .iter()
+                    .position(|s| s == id)
+                    .unwrap_or(sibs_snapshot.len())
+            });
+            let insert_at = top_selected
+                .iter()
+                .filter_map(|id| sibs_snapshot.iter().position(|s| s == id))
+                .max()
+                .map(|p| p + 1)
+                .unwrap_or(sibs_snapshot.len());
             let group_node = Node {
                 name: format!("Group {}", doc.nodes.len() + 1),
                 kind: NodeKind::Group,
@@ -1604,19 +1753,21 @@ fn apply_command(
             let group_id = doc.nodes.insert(group_node.clone());
             match insert_parent {
                 None => {
-                    doc.pages[page_id].roots.insert(sibling_len, group_id);
+                    let pos = insert_at.min(doc.pages[page_id].roots.len());
+                    doc.pages[page_id].roots.insert(pos, group_id);
                     patches.push(Patch::InsertRoot {
                         page: page_id,
-                        index: sibling_len,
+                        index: pos,
                         id: group_id,
                         node: group_node,
                     });
                 }
                 Some(parent_id) => {
-                    doc.nodes[parent_id].children.insert(sibling_len, group_id);
+                    let pos = insert_at.min(doc.nodes[parent_id].children.len());
+                    doc.nodes[parent_id].children.insert(pos, group_id);
                     patches.push(Patch::InsertChild {
                         parent: parent_id,
-                        index: sibling_len,
+                        index: pos,
                         id: group_id,
                         node: group_node,
                     });
@@ -1633,12 +1784,12 @@ fn apply_command(
                         .roots
                         .iter()
                         .position(|&r| r == id)
-                        .expect("root exists"),
+                        .ok_or(CoreError::NodeNotFound)?,
                     Some(op) => doc.nodes[op]
                         .children
                         .iter()
                         .position(|&c| c == id)
-                        .expect("child exists"),
+                        .ok_or(CoreError::NodeNotFound)?,
                 };
                 unlink_node(doc, page_id, old_parent, old_index, id);
                 patches.push(Patch::UnlinkNode {
@@ -1665,6 +1816,9 @@ fn apply_command(
         Command::UngroupNodes { ids } => {
             let page_id = doc.active_page.ok_or(CoreError::PageNotFound)?;
             for id in ids {
+                if !doc.is_on_page(page_id, id) {
+                    continue;
+                }
                 let Some(node) = doc.nodes.get(id) else {
                     continue;
                 };
@@ -1730,10 +1884,13 @@ fn apply_command(
             index,
         } => {
             let page_id = doc.active_page.ok_or(CoreError::PageNotFound)?;
-            if !doc.nodes.contains_key(id) {
+            if !doc.is_on_page(page_id, id) {
                 return Err(CoreError::NodeNotFound);
             }
             if let Some(np) = new_parent {
+                if !doc.is_on_page(page_id, np) {
+                    return Err(CoreError::NodeNotFound);
+                }
                 if np == id || doc.is_ancestor(id, np) {
                     return Err(CoreError::CycleDetected);
                 }
@@ -1828,6 +1985,13 @@ fn apply_command(
                 .iter()
                 .position(|&p| p == id)
                 .ok_or(CoreError::PageNotFound)?;
+            // Delete all subtrees belonging to this page so no orphans remain in doc.nodes.
+            let roots = doc.pages[id].roots.clone();
+            for root in roots.into_iter().rev() {
+                if let Some(ridx) = doc.pages[id].roots.iter().position(|&r| r == root) {
+                    delete_subtree(doc, id, root, None, ridx, patches);
+                }
+            }
             let data = doc.pages.remove(id).ok_or(CoreError::PageNotFound)?;
             doc.page_order.remove(index);
             let old_active = doc.active_page;
@@ -3090,5 +3254,249 @@ mod tests {
         let p2_restored = doc.page_order[1];
         assert_eq!(doc.pages[p2_restored].name, "Components");
         assert_eq!(doc.pages[p2_restored].background, blue);
+    }
+
+    #[test]
+    fn undo_delete_active_page_restores_usable_active_page_and_nodes() {
+        let mut doc = Document::starter();
+        let mut bus = CommandBus::new();
+        let p1 = doc.page_order[0];
+        bus.execute(
+            &mut doc,
+            "New Page",
+            Command::CreatePage {
+                name: "Page 2".into(),
+            },
+        )
+        .expect("create p2");
+        let p2 = doc.active_page.expect("p2");
+        bus.execute(
+            &mut doc,
+            "Add Box",
+            Command::CreateNode {
+                node: Node {
+                    name: "Box".into(),
+                    kind: NodeKind::Rect {
+                        corner_radius: 0.0,
+                        corner_smoothing: 0.0,
+                    },
+                    bounds: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    fill: Some(Color::WHITE),
+                    stroke: None,
+                    opacity: 1.0,
+                    visible: true,
+                    locked: false,
+                    parent: None,
+                    children: Vec::new(),
+                },
+            },
+        )
+        .expect("create node on p2");
+        assert_eq!(doc.nodes.len(), 5);
+
+        bus.execute(&mut doc, "Delete p2", Command::DeletePage { id: p2 })
+            .expect("delete active p2");
+        assert_eq!(doc.active_page, Some(p1));
+        assert_eq!(doc.nodes.len(), 4); // no orphan left behind!
+
+        bus.undo(&mut doc).expect("undo delete p2");
+        let restored = doc.active_page.expect("active page restored");
+        assert!(doc.pages.contains_key(restored));
+        assert_eq!(doc.pages[restored].roots.len(), 1);
+        assert_eq!(doc.nodes.len(), 5);
+
+        // Creating a new node on the restored active page must succeed!
+        bus.execute(
+            &mut doc,
+            "Add After Undo",
+            Command::CreateNode {
+                node: Node {
+                    name: "Box 2".into(),
+                    kind: NodeKind::Rect {
+                        corner_radius: 0.0,
+                        corner_smoothing: 0.0,
+                    },
+                    bounds: Rect::new(60.0, 0.0, 40.0, 40.0),
+                    fill: Some(Color::WHITE),
+                    stroke: None,
+                    opacity: 1.0,
+                    visible: true,
+                    locked: false,
+                    parent: None,
+                    children: Vec::new(),
+                },
+            },
+        )
+        .expect("create after undo");
+    }
+
+    #[test]
+    fn group_preserves_stacking_order_and_rejects_off_page_nodes() {
+        let mut doc = Document::starter();
+        let mut bus = CommandBus::new();
+        let frame_id = doc.active_roots()[0];
+        let card = doc.nodes[frame_id].children[0];
+        let orb = doc.nodes[frame_id].children[1];
+        let pill = doc.nodes[frame_id].children[2];
+
+        // Select in reverse order [orb, card]: Group must keep card before orb and pill on top!
+        let gid = bus
+            .execute(
+                &mut doc,
+                "Group",
+                Command::GroupNodes {
+                    ids: vec![orb, card],
+                },
+            )
+            .expect("group")
+            .expect("group id");
+        assert_eq!(doc.nodes[frame_id].children, vec![gid, pill]);
+        assert_eq!(doc.nodes[gid].children, vec![card, orb]);
+
+        // Off-page node must not crash GroupNodes or pass DeleteNode/ReparentNode.
+        bus.execute(
+            &mut doc,
+            "New Page",
+            Command::CreatePage { name: "P2".into() },
+        )
+        .expect("p2");
+        assert!(
+            bus.execute(
+                &mut doc,
+                "Off-page Group",
+                Command::GroupNodes { ids: vec![pill] }
+            )
+            .expect("off-page ignored")
+            .is_none()
+        );
+        assert!(matches!(
+            bus.execute(&mut doc, "Off-page Del", Command::DeleteNode { id: pill }),
+            Err(CoreError::NodeNotFound)
+        ));
+    }
+
+    #[test]
+    fn normalize_hierarchy_breaks_cycles_and_guards_containers_and_pages() {
+        let mut doc = Document::new("Cycle Test");
+        let p1 = doc.active_page.expect("p1");
+        let a = doc.insert_root_node(
+            p1,
+            Node {
+                name: "A".into(),
+                kind: NodeKind::Group,
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+                fill: None,
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        let b = doc.insert_root_node(
+            p1,
+            Node {
+                name: "B".into(),
+                kind: NodeKind::Group,
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+                fill: None,
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        let rect = doc.insert_root_node(
+            p1,
+            Node {
+                name: "Rect".into(),
+                kind: NodeKind::Rect {
+                    corner_radius: 0.0,
+                    corner_smoothing: 0.0,
+                },
+                bounds: Rect::new(0.0, 0.0, 20.0, 20.0),
+                fill: Some(Color::WHITE),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        let orphan_child = doc.insert_root_node(
+            p1,
+            Node {
+                name: "ChildOfRect".into(),
+                kind: NodeKind::Rect {
+                    corner_radius: 0.0,
+                    corner_smoothing: 0.0,
+                },
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+                fill: Some(Color::WHITE),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        doc.nodes[a].children = vec![b];
+        doc.nodes[b].children = vec![a];
+        doc.nodes[orphan_child].parent = Some(rect);
+        doc.normalize_hierarchy();
+
+        // Cycle broken: A->B survives without B->A.
+        assert!(!doc.nodes[b].children.contains(&a));
+        // Child claiming a Rect parent remains a root instead of disappearing.
+        assert!(doc.active_roots().contains(&orphan_child));
+        assert_eq!(doc.nodes[orphan_child].parent, None);
+    }
+
+    #[test]
+    fn marquee_respects_clipped_frame_bounds() {
+        let mut doc = Document::new("Clip Marquee");
+        let p = doc.active_page.expect("page");
+        let frame = doc.insert_root_node(
+            p,
+            Node {
+                name: "Frame".into(),
+                kind: NodeKind::Frame { clip_content: true },
+                bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+                fill: Some(Color::BLACK),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        let outside_child = doc.insert_child_node(
+            frame,
+            Node {
+                name: "Outside".into(),
+                kind: NodeKind::Rect {
+                    corner_radius: 0.0,
+                    corner_smoothing: 0.0,
+                },
+                bounds: Rect::new(150.0, 10.0, 40.0, 40.0),
+                fill: Some(Color::WHITE),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: Some(frame),
+                children: Vec::new(),
+            },
+        );
+        // Marquee spans the frame's right edge and covers the clipped-away child.
+        let hits = doc.hit_test_rect(Rect::new(80.0, 0.0, 120.0, 100.0));
+        assert!(hits.contains(&frame));
+        assert!(!hits.contains(&outside_child));
     }
 }
