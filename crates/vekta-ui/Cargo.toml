@@ -12,6 +12,7 @@ egui = "0.38.1"
 vekta-color = { version = "0.1.0", path = "../vekta-color" }
 vekta-core = { version = "0.1.0", path = "../vekta-core" }
 vekta-render = { version = "0.1.0", path = "../vekta-render" }
+vekta-text = { version = "0.1.0", path = "../vekta-text" }
 vekta-tools = { version = "0.1.0", path = "../vekta-tools" }
 web-time = "1.1.0"
 

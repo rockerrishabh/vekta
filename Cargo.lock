@@ -3932,6 +3932,7 @@ dependencies = [
  "vekta-color",
  "vekta-core",
  "vekta-render",
+ "vekta-text",
  "vekta-tools",
  "web-time",
 ]

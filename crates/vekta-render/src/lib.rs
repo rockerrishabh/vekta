@@ -259,6 +259,8 @@ pub struct RenderOverlays {
     pub marquee_rect: Option<Rect>,
     /// Live Pen tool vector network preview in world coordinates.
     pub pen_preview: Option<PenPreview>,
+    /// Text node currently being edited inline (its canvas glyphs are hidden to avoid ghosting).
+    pub editing_text: Option<NodeId>,
 }
 
 fn handle_positions(r: Rect) -> [(f32, f32); 8] {
@@ -443,6 +445,7 @@ impl VelloCpuRenderer {
                 doc,
                 id,
                 xform,
+                overlays.editing_text,
                 &mut visited,
             );
         }
@@ -702,6 +705,7 @@ impl VelloGpuRenderer {
                 doc,
                 id,
                 xform,
+                overlays.editing_text,
                 &mut visited,
             );
         }
@@ -952,6 +956,7 @@ impl VelloGpuRenderer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node_cpu(
     ctx: &mut vello_cpu::RenderContext,
     resources: &mut vello_cpu::Resources,
@@ -959,6 +964,7 @@ fn render_node_cpu(
     doc: &Document,
     id: NodeId,
     base_xform: vello_cpu::kurbo::Affine,
+    editing_text: Option<NodeId>,
     visited: &mut std::collections::HashSet<NodeId>,
 ) {
     use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, Stroke};
@@ -996,7 +1002,16 @@ fn render_node_cpu(
                     ctx.push_clip_layer(&clip);
                 }
                 for &child in &node.children {
-                    render_node_cpu(ctx, resources, text_cache, doc, child, base_xform, visited);
+                    render_node_cpu(
+                        ctx,
+                        resources,
+                        text_cache,
+                        doc,
+                        child,
+                        base_xform,
+                        editing_text,
+                        visited,
+                    );
                 }
                 if *clip_content {
                     ctx.pop_layer();
@@ -1010,7 +1025,16 @@ fn render_node_cpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_cpu(ctx, resources, text_cache, doc, child, base_xform, visited);
+                render_node_cpu(
+                    ctx,
+                    resources,
+                    text_cache,
+                    doc,
+                    child,
+                    base_xform,
+                    editing_text,
+                    visited,
+                );
             }
         }
         NodeKind::Rect {
@@ -1121,6 +1145,9 @@ fn render_node_cpu(
             align,
             resize_mode,
         } => {
+            if editing_text == Some(id) {
+                return;
+            }
             let Some(fill) = node.fill else {
                 return;
             };
@@ -1183,6 +1210,7 @@ fn render_node_gpu(
     doc: &Document,
     id: NodeId,
     xform: vello::kurbo::Affine,
+    editing_text: Option<NodeId>,
     visited: &mut std::collections::HashSet<NodeId>,
 ) {
     use vello::kurbo::{Affine, Rect as KRect, Stroke};
@@ -1220,7 +1248,7 @@ fn render_node_gpu(
                     scene.push_clip_layer(PFill::NonZero, xform, &krect);
                 }
                 for &child in &node.children {
-                    render_node_gpu(scene, text_cache, doc, child, xform, visited);
+                    render_node_gpu(scene, text_cache, doc, child, xform, editing_text, visited);
                 }
                 if *clip_content {
                     scene.pop_layer();
@@ -1238,7 +1266,7 @@ fn render_node_gpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_gpu(scene, text_cache, doc, child, xform, visited);
+                render_node_gpu(scene, text_cache, doc, child, xform, editing_text, visited);
             }
         }
         NodeKind::Rect {
@@ -1402,6 +1430,9 @@ fn render_node_gpu(
             align,
             resize_mode,
         } => {
+            if editing_text == Some(id) {
+                return;
+            }
             let Some(fill) = node.fill else {
                 return;
             };
@@ -1593,6 +1624,7 @@ mod tests {
                 pending_out_tangent: Vec2::new(10.0, -5.0),
                 snap_close: true,
             }),
+            editing_text: None,
         };
         let rgba = renderer.render_rgba8(&doc, Camera::default(), &overlays, 128, 128);
         assert_eq!(rgba.len(), 128 * 128 * 4);
@@ -1753,6 +1785,20 @@ mod tests {
             renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 200, 80);
         assert_eq!(drawn, cached);
         assert_eq!(renderer.text_cache.entries.len(), 1);
+
+        // Hiding the node while editing inline matches the blank background.
+        let text_id = doc.active_roots()[0];
+        let hidden = renderer.render_rgba8(
+            &doc,
+            Camera::default(),
+            &RenderOverlays {
+                editing_text: Some(text_id),
+                ..RenderOverlays::default()
+            },
+            200,
+            80,
+        );
+        assert_eq!(blank, hidden);
     }
 
     #[test]
