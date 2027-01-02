@@ -1298,6 +1298,8 @@ pub struct DirtyState {
     pub scene_dirty: bool,
     /// True when node geometry, visibility, hierarchy, or active page changed.
     pub spatial_dirty: bool,
+    /// True when nodes were added, removed, re-parented, toggled visibility, or page switched.
+    pub structural_dirty: bool,
     /// Specific node IDs modified since the last [`CommandBus::take_dirty`] call.
     pub dirty_nodes: HashSet<NodeId>,
 }
@@ -1305,27 +1307,70 @@ pub struct DirtyState {
 impl DirtyState {
     /// True if anything changed since the last drain.
     pub fn is_dirty(&self) -> bool {
-        self.scene_dirty || self.spatial_dirty || !self.dirty_nodes.is_empty()
+        self.scene_dirty
+            || self.spatial_dirty
+            || self.structural_dirty
+            || !self.dirty_nodes.is_empty()
     }
 
-    /// Record a mutation affecting `id` (and optionally spatial bounds/hierarchy).
-    pub fn mark_node(&mut self, id: NodeId, spatial: bool) {
+    /// Record a mutation affecting `id` (`spatial` = bounds changed; `structural` = tree/vis changed).
+    pub fn mark_node(&mut self, id: NodeId, spatial: bool, structural: bool) {
         self.scene_dirty = true;
-        self.spatial_dirty |= spatial;
+        self.spatial_dirty |= spatial || structural;
+        self.structural_dirty |= structural;
         self.dirty_nodes.insert(id);
     }
 
-    /// Record a full-scene spatial change (e.g., page switch/delete).
+    /// Record a full-scene spatial change (e.g., page insert/remove/switch).
     pub fn mark_spatial_all(&mut self) {
         self.scene_dirty = true;
         self.spatial_dirty = true;
+        self.structural_dirty = true;
     }
 
     /// Reset all dirty flags after the renderer/index has synced.
     pub fn clear(&mut self) {
         self.scene_dirty = false;
         self.spatial_dirty = false;
+        self.structural_dirty = false;
         self.dirty_nodes.clear();
+    }
+}
+
+/// Exact `[min_x, min_y, max_x, max_y]` bounding box avoiding `origin + size` rounding drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Aabb {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl Aabb {
+    fn from_rect(r: Rect) -> Self {
+        let n = r.normalized();
+        Self {
+            min_x: n.x,
+            min_y: n.y,
+            max_x: n.x + n.w,
+            max_y: n.y + n.h,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
     }
 }
 
@@ -1337,47 +1382,103 @@ enum BvhKind {
 
 #[derive(Debug, Clone)]
 struct BvhNode {
-    bounds: Rect,
+    bounds: Aabb,
+    parent: Option<usize>,
     kind: BvhKind,
 }
 
 /// Pure zero-dependency flat Bounding Volume Hierarchy (BVH) accelerating
-/// point and marquee spatial queries across large pages (`ADR-0004`).
+/// point and marquee spatial queries with O(log N) incremental leaf refits (`ADR-0004`).
 #[derive(Debug, Clone, Default)]
 pub struct SpatialIndex {
     nodes: Vec<BvhNode>,
+    leaf_map: std::collections::HashMap<NodeId, usize>,
     root: Option<usize>,
+    indexed_page: Option<PageId>,
     leaf_count: usize,
 }
 
 impl SpatialIndex {
-    /// Build a BVH over all visible nodes attached to `page_id` (cycle-safe).
+    /// Build a BVH over all visible nodes attached to `page_id` (cycle-safe & iterative).
     pub fn build(doc: &Document, page_id: PageId) -> Self {
-        let mut items: Vec<(NodeId, Rect)> = Vec::new();
+        let mut items: Vec<(NodeId, Aabb)> = Vec::new();
         if let Some(page) = doc.pages.get(page_id) {
             let mut visited = HashSet::new();
-            for &root in &page.roots {
-                Self::collect_visible(doc, root, &mut visited, &mut items);
+            let mut stack: Vec<NodeId> = page.roots.iter().rev().copied().collect();
+            while let Some(id) = stack.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let Some(node) = doc.nodes.get(id) else {
+                    continue;
+                };
+                if !node.visible {
+                    continue;
+                }
+                items.push((id, Aabb::from_rect(node.bounds)));
+                stack.extend(node.children.iter().rev().copied());
             }
         }
         let leaf_count = items.len();
         let mut nodes = Vec::with_capacity(leaf_count.saturating_mul(2));
+        let mut leaf_map = std::collections::HashMap::with_capacity(leaf_count);
         let root = if items.is_empty() {
             None
         } else {
-            Some(Self::build_slice(&mut nodes, &mut items))
+            Some(Self::build_slice(
+                &mut nodes,
+                &mut leaf_map,
+                &mut items,
+                None,
+            ))
         };
         Self {
             nodes,
+            leaf_map,
             root,
+            indexed_page: doc.pages.contains_key(page_id).then_some(page_id),
             leaf_count,
         }
     }
 
-    /// Rebuild only when `dirty` indicates a spatial/hierarchy change.
+    /// Incrementally refit modified leaves in O(log N) when only bounds changed,
+    /// or rebuild cleanly when the page changes or hierarchy/visibility changed.
     pub fn sync(&mut self, doc: &Document, page_id: PageId, dirty: &DirtyState) {
-        if dirty.spatial_dirty {
+        if self.indexed_page != Some(page_id) || dirty.structural_dirty {
             *self = Self::build(doc, page_id);
+            return;
+        }
+        if !dirty.spatial_dirty {
+            return;
+        }
+        let can_refit = dirty
+            .dirty_nodes
+            .iter()
+            .all(|id| self.leaf_map.contains_key(id));
+        if !can_refit {
+            *self = Self::build(doc, page_id);
+            return;
+        }
+        for id in &dirty.dirty_nodes {
+            let Some(&leaf_idx) = self.leaf_map.get(id) else {
+                continue;
+            };
+            let Some(node) = doc.nodes.get(*id) else {
+                *self = Self::build(doc, page_id);
+                return;
+            };
+            self.nodes[leaf_idx].bounds = Aabb::from_rect(node.bounds);
+            let mut cur = self.nodes[leaf_idx].parent;
+            while let Some(pidx) = cur {
+                if let BvhKind::Internal(l, r) = self.nodes[pidx].kind {
+                    let merged = self.nodes[l].bounds.union(self.nodes[r].bounds);
+                    if self.nodes[pidx].bounds == merged {
+                        break;
+                    }
+                    self.nodes[pidx].bounds = merged;
+                }
+                cur = self.nodes[pidx].parent;
+            }
         }
     }
 
@@ -1393,7 +1494,7 @@ impl SpatialIndex {
 
     /// Return all indexed nodes whose bounds intersect `query`.
     pub fn query_rect(&self, query: Rect) -> Vec<NodeId> {
-        let q = query.normalized();
+        let q = Aabb::from_rect(query);
         let mut out = Vec::new();
         if let Some(root) = self.root {
             let mut stack = vec![root];
@@ -1419,63 +1520,51 @@ impl SpatialIndex {
         self.query_rect(Rect::new(x, y, 0.0, 0.0))
     }
 
-    fn collect_visible(
-        doc: &Document,
-        id: NodeId,
-        visited: &mut HashSet<NodeId>,
-        out: &mut Vec<(NodeId, Rect)>,
-    ) {
-        if !visited.insert(id) {
-            return;
-        }
-        let Some(node) = doc.nodes.get(id) else {
-            return;
-        };
-        if !node.visible {
-            return;
-        }
-        out.push((id, node.bounds.normalized()));
-        for &child in &node.children {
-            Self::collect_visible(doc, child, visited, out);
-        }
-    }
-
-    fn build_slice(nodes: &mut Vec<BvhNode>, items: &mut [(NodeId, Rect)]) -> usize {
+    fn build_slice(
+        nodes: &mut Vec<BvhNode>,
+        leaf_map: &mut std::collections::HashMap<NodeId, usize>,
+        items: &mut [(NodeId, Aabb)],
+        parent: Option<usize>,
+    ) -> usize {
         if items.len() == 1 {
             let (id, bounds) = items[0];
             let idx = nodes.len();
             nodes.push(BvhNode {
                 bounds,
+                parent,
                 kind: BvhKind::Leaf(id),
             });
+            leaf_map.insert(id, idx);
             return idx;
         }
         let mut total = items[0].1;
         for (_, r) in &items[1..] {
             total = total.union(*r);
         }
-        let split_x = total.w >= total.h;
+        let split_x = (total.max_x - total.min_x) >= (total.max_y - total.min_y);
         items.sort_by(|a, b| {
             let ca = if split_x {
-                a.1.x + a.1.w * 0.5
+                (a.1.min_x + a.1.max_x) * 0.5
             } else {
-                a.1.y + a.1.h * 0.5
+                (a.1.min_y + a.1.max_y) * 0.5
             };
             let cb = if split_x {
-                b.1.x + b.1.w * 0.5
+                (b.1.min_x + b.1.max_x) * 0.5
             } else {
-                b.1.y + b.1.h * 0.5
+                (b.1.min_y + b.1.max_y) * 0.5
             };
             ca.total_cmp(&cb)
         });
-        let mid = items.len() / 2;
-        let left = Self::build_slice(nodes, &mut items[..mid]);
-        let right = Self::build_slice(nodes, &mut items[mid..]);
         let idx = nodes.len();
         nodes.push(BvhNode {
             bounds: total,
-            kind: BvhKind::Internal(left, right),
+            parent,
+            kind: BvhKind::Internal(0, 0),
         });
+        let mid = items.len() / 2;
+        let left = Self::build_slice(nodes, leaf_map, &mut items[..mid], Some(idx));
+        let right = Self::build_slice(nodes, leaf_map, &mut items[mid..], Some(idx));
+        nodes[idx].kind = BvhKind::Internal(left, right);
         idx
     }
 }
@@ -1483,16 +1572,27 @@ impl SpatialIndex {
 fn record_dirty_for_patches(dirty: &mut DirtyState, patches: &[Patch]) {
     for patch in patches {
         match patch {
-            Patch::InsertRoot { id, .. }
-            | Patch::RemoveRoot { id, .. }
-            | Patch::InsertChild { id, .. }
-            | Patch::RemoveChild { id, .. }
-            | Patch::LinkNode { id, .. }
-            | Patch::UnlinkNode { id, .. }
-            | Patch::SetBounds { id, .. }
-            | Patch::SetVisible { id, .. }
-            | Patch::SetClipContent { id, .. } => dirty.mark_node(*id, true),
-            Patch::SetFill { id, .. }
+            Patch::InsertRoot { id, .. } | Patch::RemoveRoot { id, .. } => {
+                dirty.mark_node(*id, true, true);
+            }
+            Patch::InsertChild { parent, id, .. } | Patch::RemoveChild { parent, id, .. } => {
+                dirty.mark_node(*parent, true, true);
+                dirty.mark_node(*id, true, true);
+            }
+            Patch::LinkNode { parent, id, .. } | Patch::UnlinkNode { parent, id, .. } => {
+                if let Some(p) = parent {
+                    dirty.mark_node(*p, true, true);
+                }
+                dirty.mark_node(*id, true, true);
+            }
+            Patch::SetVisible { id, .. } => {
+                dirty.mark_node(*id, true, true);
+            }
+            Patch::SetBounds { id, .. } => {
+                dirty.mark_node(*id, true, false);
+            }
+            Patch::SetClipContent { id, .. }
+            | Patch::SetFill { id, .. }
             | Patch::SetCornerRadius { id, .. }
             | Patch::SetCornerSmoothing { id, .. }
             | Patch::SetEllipseParams { id, .. }
@@ -1500,12 +1600,15 @@ fn record_dirty_for_patches(dirty: &mut DirtyState, patches: &[Patch]) {
             | Patch::SetStarParams { id, .. }
             | Patch::SetName { id, .. }
             | Patch::SetLocked { id, .. }
-            | Patch::SetStroke { id, .. } => dirty.mark_node(*id, false),
-            Patch::InsertPage { .. }
-            | Patch::RemovePage { .. }
-            | Patch::RenamePage { .. }
-            | Patch::SetPageBackground { .. }
-            | Patch::SetActivePage { .. } => dirty.mark_spatial_all(),
+            | Patch::SetStroke { id, .. } => {
+                dirty.mark_node(*id, false, false);
+            }
+            Patch::InsertPage { .. } | Patch::RemovePage { .. } | Patch::SetActivePage { .. } => {
+                dirty.mark_spatial_all();
+            }
+            Patch::RenamePage { .. } | Patch::SetPageBackground { .. } => {
+                dirty.scene_dirty = true;
+            }
         }
     }
 }
@@ -1576,7 +1679,13 @@ impl CommandBus {
                                     p.apply_remap(remap);
                                 }
                             }
+                            if matches!(remap, IdRemap::Page(..)) {
+                                self.dirty.mark_spatial_all();
+                            }
                         }
+                    }
+                    if !patches.is_empty() {
+                        record_dirty_for_patches(&mut self.dirty, &patches);
                     }
                     return Err(err);
                 }
@@ -3774,6 +3883,22 @@ mod tests {
         let mut bvh = SpatialIndex::default();
         bvh.sync(&doc, page, bus.dirty());
         assert_eq!(bvh.len(), 4);
+        let _ = bus.take_dirty();
+
+        // Single bounds edit sets spatial_dirty but NOT structural_dirty (incremental refit).
+        bus.execute(
+            &mut doc,
+            "Move 2",
+            Command::SetBounds {
+                id: card,
+                bounds: Rect::new(300.0, 200.0, 100.0, 100.0),
+            },
+        )
+        .expect("move 2");
+        assert!(bus.dirty().spatial_dirty);
+        assert!(!bus.dirty().structural_dirty);
+        bvh.sync(&doc, page, bus.dirty());
+        assert!(bvh.query_point(350.0, 250.0).contains(&card));
     }
 
     #[test]
@@ -3826,14 +3951,33 @@ mod tests {
         ) {
             let mut doc = Document::starter();
             let mut bus = CommandBus::new();
-            let initial_pages = doc.page_order.len();
-            let initial_nodes = doc.nodes.len();
-            let initial_bounds: Vec<(String, Rect)> = doc
-                .nodes
-                .values()
-                .map(|n| (n.name.clone(), n.bounds))
-                .collect();
 
+            let snapshot = |d: &Document| {
+                let active_idx = d
+                    .active_page
+                    .and_then(|ap| d.page_order.iter().position(|&p| p == ap));
+                let pages: Vec<(String, Vec<String>)> = d
+                    .page_order
+                    .iter()
+                    .map(|&pid| {
+                        let p = &d.pages[pid];
+                        let roots = p.roots.iter().map(|id| d.nodes[*id].name.clone()).collect();
+                        (p.name.clone(), roots)
+                    })
+                    .collect();
+                let mut nodes: Vec<(String, Rect, bool, bool, Vec<String>)> = d
+                    .nodes
+                    .values()
+                    .map(|n| {
+                        let ch = n.children.iter().map(|id| d.nodes[*id].name.clone()).collect();
+                        (n.name.clone(), n.bounds, n.visible, n.locked, ch)
+                    })
+                    .collect();
+                nodes.sort_by(|a, b| a.0.cmp(&b.0));
+                (active_idx, pages, nodes)
+            };
+
+            let initial_snap = snapshot(&doc);
             let mut executed = 0usize;
             for (step, op) in ops.into_iter().enumerate() {
                 let Some(active) = doc.active_page else { continue };
@@ -3908,35 +4052,18 @@ mod tests {
                 }
             }
 
-            let post_nodes = doc.nodes.len();
-            let post_pages = doc.page_order.len();
-            let post_active_valid = doc
-                .active_page
-                .is_some_and(|p| doc.pages.contains_key(p));
-            proptest::prop_assert!(post_active_valid);
+            let post_snap = snapshot(&doc);
+            proptest::prop_assert!(post_snap.0.is_some());
 
             for _ in 0..executed {
                 bus.undo(&mut doc).expect("undo succeeds");
             }
-            proptest::prop_assert_eq!(doc.page_order.len(), initial_pages);
-            proptest::prop_assert_eq!(doc.nodes.len(), initial_nodes);
-            for (name, bounds) in &initial_bounds {
-                let found = doc
-                    .nodes
-                    .values()
-                    .find(|n| &n.name == name)
-                    .map(|n| n.bounds);
-                proptest::prop_assert_eq!(found, Some(*bounds));
-            }
+            proptest::prop_assert_eq!(snapshot(&doc), initial_snap);
 
             for _ in 0..executed {
                 bus.redo(&mut doc).expect("redo succeeds");
             }
-            proptest::prop_assert_eq!(doc.page_order.len(), post_pages);
-            proptest::prop_assert_eq!(doc.nodes.len(), post_nodes);
-            proptest::prop_assert!(
-                doc.active_page.is_some_and(|p| doc.pages.contains_key(p))
-            );
+            proptest::prop_assert_eq!(snapshot(&doc), post_snap);
         }
     }
 }

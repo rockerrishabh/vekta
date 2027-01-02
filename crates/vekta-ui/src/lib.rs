@@ -927,6 +927,7 @@ impl VektaApp {
             marquee_rect: self.marquee_rect(),
             pen_preview: self.pen_preview(),
         };
+        let _ = self.bus.take_dirty();
 
         let tex_id = match &mut self.backend {
             CanvasBackend::Gpu {
