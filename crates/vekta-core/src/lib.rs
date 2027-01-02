@@ -1792,7 +1792,9 @@ fn record_dirty_for_patches(dirty: &mut DirtyState, patches: &[Patch]) {
             Patch::SetVisible { id, .. } => {
                 dirty.mark_node(*id, true, true);
             }
-            Patch::SetBounds { id, .. } => {
+            Patch::SetBounds { id, .. }
+            | Patch::SetTextContent { id, .. }
+            | Patch::SetTextStyle { id, .. } => {
                 dirty.mark_node(*id, true, false);
             }
             Patch::SetClipContent { id, .. }
@@ -1802,8 +1804,6 @@ fn record_dirty_for_patches(dirty: &mut DirtyState, patches: &[Patch]) {
             | Patch::SetEllipseParams { id, .. }
             | Patch::SetPolygonParams { id, .. }
             | Patch::SetStarParams { id, .. }
-            | Patch::SetTextContent { id, .. }
-            | Patch::SetTextStyle { id, .. }
             | Patch::SetName { id, .. }
             | Patch::SetLocked { id, .. }
             | Patch::SetStroke { id, .. } => {
@@ -3806,6 +3806,8 @@ mod tests {
             },
         )
         .expect("set text");
+        assert!(bus.dirty().spatial_dirty);
+        let _ = bus.take_dirty();
         let new_style = TextStyle {
             font_family: "Inter".into(),
             font_size: 42.0,

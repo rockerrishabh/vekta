@@ -98,7 +98,7 @@ Exhaustive checklist of Figma Design features tracked for **full offline parity*
 
 | Feature | Details | Phase | Status |
 | :--- | :--- | :--- | :--- |
-| Text tool (`T`) & modes | Auto-width, Auto-height, Fixed-size boxes; inline editing with full cursor/selection/word-jump/clipboard/IME | P1 | In Progress |
+| Text tool (`T`) & modes | Auto-width, Auto-height, Fixed-size boxes; inline editing with full cursor/selection/word-jump/clipboard/IME | P1 | Planned |
 | Rich text spans | Mixed font family, weight, size, color, decoration, case, spacing within a single text node | P2 | Planned |
 | Paragraph & box controls | Horizontal/vertical alignment, line height (auto/px/%), letter spacing (px/%), paragraph spacing, paragraph indent, hanging punctuation, list styles (bulleted, numbered, nested) | P2 | Planned |
 | Truncation & vertical trim | Max lines with ellipsis (`...`), cap-height / baseline vertical trim | P2 | Planned |

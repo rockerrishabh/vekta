@@ -22,6 +22,174 @@ fn map_text_align(align: TextAlign) -> TextAlignment {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    content: String,
+    font_family: String,
+    font_size_bits: u32,
+    font_weight_bits: u32,
+    italic: bool,
+    line_height_bits: Option<u32>,
+    letter_spacing_bits: u32,
+    align: u8,
+    resize_mode: u8,
+    layout_width_bits: Option<u32>,
+}
+
+struct CachedGlyphRun {
+    font_blob: vekta_text::parley::fontique::Blob<u8>,
+    font_index: u32,
+    font_size: f32,
+    coords: Vec<i16>,
+    skew_x: Option<f64>,
+    glyphs: Vec<(u32, f32, f32)>,
+}
+
+struct TextLayoutCache {
+    engine: TextEngine,
+    entries: std::collections::HashMap<TextCacheKey, Vec<CachedGlyphRun>>,
+}
+
+impl TextLayoutCache {
+    const MAX_ENTRIES: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            engine: TextEngine::new(),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape(
+        &mut self,
+        content: &str,
+        font_family: &str,
+        font_size: f32,
+        font_weight: f32,
+        italic: bool,
+        line_height: Option<f32>,
+        letter_spacing: f32,
+        align: TextAlign,
+        resize_mode: TextResizeMode,
+        box_width: f32,
+    ) -> &[CachedGlyphRun] {
+        let layout_width = match resize_mode {
+            TextResizeMode::AutoWidth => match align {
+                TextAlign::Center | TextAlign::Right => Some(box_width),
+                TextAlign::Left | TextAlign::Justified => None,
+            },
+            TextResizeMode::AutoHeight | TextResizeMode::Fixed => Some(box_width),
+        };
+        let align_tag = match align {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+            TextAlign::Justified => 3,
+        };
+        let mode_tag = match resize_mode {
+            TextResizeMode::AutoWidth => 0,
+            TextResizeMode::AutoHeight => 1,
+            TextResizeMode::Fixed => 2,
+        };
+        let key = TextCacheKey {
+            content: content.to_owned(),
+            font_family: font_family.to_owned(),
+            font_size_bits: font_size.to_bits(),
+            font_weight_bits: font_weight.to_bits(),
+            italic,
+            line_height_bits: line_height.map(f32::to_bits),
+            letter_spacing_bits: letter_spacing.to_bits(),
+            align: align_tag,
+            resize_mode: mode_tag,
+            layout_width_bits: layout_width.map(f32::to_bits),
+        };
+
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= Self::MAX_ENTRIES {
+                self.entries.clear();
+            }
+            let max_width = match resize_mode {
+                TextResizeMode::AutoWidth => None,
+                TextResizeMode::AutoHeight | TextResizeMode::Fixed => Some(box_width),
+            };
+            let req = TextLayoutRequest {
+                text: content,
+                font_family,
+                font_size,
+                font_weight,
+                italic,
+                line_height,
+                letter_spacing,
+                align: map_text_align(align),
+                max_width,
+            };
+            let layout = self.engine.layout_text(&req);
+            let mut runs = Vec::new();
+            for line in layout.lines() {
+                let mut line_shift_x = 0.0_f32;
+                if matches!(resize_mode, TextResizeMode::AutoWidth)
+                    && matches!(align, TextAlign::Center | TextAlign::Right)
+                {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    for item in line.items() {
+                        if let vekta_text::parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                            let start = gr.offset();
+                            min_x = min_x.min(start);
+                            max_x = max_x.max(start + gr.advance());
+                        }
+                    }
+                    if min_x.is_finite() && max_x >= min_x {
+                        let line_w = max_x - min_x;
+                        line_shift_x = match align {
+                            TextAlign::Center => (box_width - line_w) * 0.5 - min_x,
+                            TextAlign::Right => (box_width - line_w) - min_x,
+                            _ => 0.0,
+                        };
+                    }
+                }
+                for item in line.items() {
+                    if let vekta_text::parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                        let run = glyph_run.run();
+                        let mut run_x = glyph_run.offset() + line_shift_x;
+                        let run_y = glyph_run.baseline();
+                        let glyphs: Vec<(u32, f32, f32)> = glyph_run
+                            .glyphs()
+                            .map(|g| {
+                                let x = run_x + g.x;
+                                let y = run_y - g.y;
+                                run_x += g.advance;
+                                (g.id, x, y)
+                            })
+                            .collect();
+                        let coords: Vec<i16> = run
+                            .normalized_coords()
+                            .iter()
+                            .map(|c| c.to_bits())
+                            .collect();
+                        let skew_x = run
+                            .synthesis()
+                            .skew()
+                            .map(|skew| -f64::from(skew).to_radians().tan());
+                        runs.push(CachedGlyphRun {
+                            font_blob: run.font().data.clone(),
+                            font_index: run.font().index,
+                            font_size: run.font_size(),
+                            coords,
+                            skew_x,
+                            glyphs,
+                        });
+                    }
+                }
+            }
+            self.entries.insert(key.clone(), runs);
+        }
+
+        self.entries.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 /// Viewport pan/zoom camera mapping canvas world coordinates to screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
@@ -135,7 +303,7 @@ pub trait RenderBackend {
 /// non-compute GPUs.
 pub struct VelloCpuRenderer {
     resources: vello_cpu::Resources,
-    text_engine: TextEngine,
+    text_cache: TextLayoutCache,
 }
 
 impl RenderBackend for VelloCpuRenderer {
@@ -173,7 +341,7 @@ impl VelloCpuRenderer {
     pub fn new() -> Self {
         Self {
             resources: vello_cpu::Resources::new(),
-            text_engine: TextEngine::new(),
+            text_cache: TextLayoutCache::new(),
         }
     }
 
@@ -271,7 +439,7 @@ impl VelloCpuRenderer {
             render_node_cpu(
                 &mut ctx,
                 &mut self.resources,
-                &mut self.text_engine,
+                &mut self.text_cache,
                 doc,
                 id,
                 xform,
@@ -453,7 +621,7 @@ impl VelloCpuRenderer {
 /// `Rgba8Unorm` texture suitable for zero-copy embedding inside `vekta-ui`.
 pub struct VelloGpuRenderer {
     renderer: vello::Renderer,
-    text_engine: TextEngine,
+    text_cache: TextLayoutCache,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
     size: (u32, u32),
@@ -474,7 +642,7 @@ impl VelloGpuRenderer {
         .map_err(|e| format!("vello init failed: {e}"))?;
         Ok(Self {
             renderer,
-            text_engine: TextEngine::new(),
+            text_cache: TextLayoutCache::new(),
             texture: None,
             view: None,
             size: (0, 0),
@@ -530,7 +698,7 @@ impl VelloGpuRenderer {
         for &id in doc.active_roots() {
             render_node_gpu(
                 &mut scene,
-                &mut self.text_engine,
+                &mut self.text_cache,
                 doc,
                 id,
                 xform,
@@ -787,7 +955,7 @@ impl VelloGpuRenderer {
 fn render_node_cpu(
     ctx: &mut vello_cpu::RenderContext,
     resources: &mut vello_cpu::Resources,
-    text_engine: &mut TextEngine,
+    text_cache: &mut TextLayoutCache,
     doc: &Document,
     id: NodeId,
     base_xform: vello_cpu::kurbo::Affine,
@@ -828,7 +996,7 @@ fn render_node_cpu(
                     ctx.push_clip_layer(&clip);
                 }
                 for &child in &node.children {
-                    render_node_cpu(ctx, resources, text_engine, doc, child, base_xform, visited);
+                    render_node_cpu(ctx, resources, text_cache, doc, child, base_xform, visited);
                 }
                 if *clip_content {
                     ctx.pop_layer();
@@ -842,7 +1010,7 @@ fn render_node_cpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_cpu(ctx, resources, text_engine, doc, child, base_xform, visited);
+                render_node_cpu(ctx, resources, text_cache, doc, child, base_xform, visited);
             }
         }
         NodeKind::Rect {
@@ -959,22 +1127,18 @@ fn render_node_cpu(
             if content.is_empty() {
                 return;
             }
-            let max_width = match resize_mode {
-                TextResizeMode::AutoWidth => None,
-                TextResizeMode::AutoHeight | TextResizeMode::Fixed => Some(b.w),
-            };
-            let req = TextLayoutRequest {
-                text: content,
+            let runs = text_cache.get_or_shape(
+                content,
                 font_family,
-                font_size: *font_size,
-                font_weight: *font_weight,
-                italic: *italic,
-                line_height: *line_height,
-                letter_spacing: *letter_spacing,
-                align: map_text_align(*align),
-                max_width,
-            };
-            let layout = text_engine.layout_text(&req);
+                *font_size,
+                *font_weight,
+                *italic,
+                *line_height,
+                *letter_spacing,
+                *align,
+                *resize_mode,
+                b.w,
+            );
             let clip_fixed = matches!(resize_mode, TextResizeMode::Fixed);
             if clip_fixed {
                 let mut clip = BezPath::new();
@@ -987,44 +1151,23 @@ fn render_node_cpu(
             }
             ctx.set_paint(vc_color(fill, node.opacity));
             ctx.set_transform(base_xform * Affine::translate((f64::from(b.x), f64::from(b.y))));
-            for line in layout.lines() {
-                for item in line.items() {
-                    if let vekta_text::parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                        let run = glyph_run.run();
-                        let font_data = vello_cpu::peniko::FontData::new(
-                            run.font().data.clone(),
-                            run.font().index,
-                        );
-                        let mut run_x = glyph_run.offset();
-                        let run_y = glyph_run.baseline();
-                        let glyphs: Vec<vello_cpu::Glyph> = glyph_run
-                            .glyphs()
-                            .map(|g| {
-                                let x = run_x + g.x;
-                                let y = run_y - g.y;
-                                run_x += g.advance;
-                                vello_cpu::Glyph { id: g.id, x, y }
-                            })
-                            .collect();
-                        let coords: Vec<i16> = run
-                            .normalized_coords()
-                            .iter()
-                            .map(|c| c.to_bits())
-                            .collect();
-                        let mut builder = ctx
-                            .glyph_run(resources, &font_data)
-                            .font_size(run.font_size())
-                            .hint(false)
-                            .normalized_coords(&coords);
-                        if let Some(skew) = run.synthesis().skew() {
-                            builder = builder.glyph_transform(Affine::skew(
-                                -f64::from(skew).to_radians().tan(),
-                                0.0,
-                            ));
-                        }
-                        let _ = builder.fill_glyphs(glyphs.into_iter());
-                    }
+            for run in runs {
+                let font_data =
+                    vello_cpu::peniko::FontData::new(run.font_blob.clone(), run.font_index);
+                let mut builder = ctx
+                    .glyph_run(resources, &font_data)
+                    .font_size(run.font_size)
+                    .hint(false)
+                    .normalized_coords(&run.coords);
+                if let Some(skew_x) = run.skew_x {
+                    builder = builder.glyph_transform(Affine::skew(skew_x, 0.0));
                 }
+                let glyphs = run
+                    .glyphs
+                    .iter()
+                    .copied()
+                    .map(|(id, x, y)| vello_cpu::Glyph { id, x, y });
+                let _ = builder.fill_glyphs(glyphs);
             }
             ctx.set_transform(base_xform);
             if clip_fixed {
@@ -1036,7 +1179,7 @@ fn render_node_cpu(
 
 fn render_node_gpu(
     scene: &mut vello::Scene,
-    text_engine: &mut TextEngine,
+    text_cache: &mut TextLayoutCache,
     doc: &Document,
     id: NodeId,
     xform: vello::kurbo::Affine,
@@ -1077,7 +1220,7 @@ fn render_node_gpu(
                     scene.push_clip_layer(PFill::NonZero, xform, &krect);
                 }
                 for &child in &node.children {
-                    render_node_gpu(scene, text_engine, doc, child, xform, visited);
+                    render_node_gpu(scene, text_cache, doc, child, xform, visited);
                 }
                 if *clip_content {
                     scene.pop_layer();
@@ -1095,7 +1238,7 @@ fn render_node_gpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_gpu(scene, text_engine, doc, child, xform, visited);
+                render_node_gpu(scene, text_cache, doc, child, xform, visited);
             }
         }
         NodeKind::Rect {
@@ -1265,61 +1408,40 @@ fn render_node_gpu(
             if content.is_empty() {
                 return;
             }
-            let max_width = match resize_mode {
-                TextResizeMode::AutoWidth => None,
-                TextResizeMode::AutoHeight | TextResizeMode::Fixed => Some(b.w),
-            };
-            let req = TextLayoutRequest {
-                text: content,
+            let runs = text_cache.get_or_shape(
+                content,
                 font_family,
-                font_size: *font_size,
-                font_weight: *font_weight,
-                italic: *italic,
-                line_height: *line_height,
-                letter_spacing: *letter_spacing,
-                align: map_text_align(*align),
-                max_width,
-            };
-            let layout = text_engine.layout_text(&req);
+                *font_size,
+                *font_weight,
+                *italic,
+                *line_height,
+                *letter_spacing,
+                *align,
+                *resize_mode,
+                b.w,
+            );
             let clip_fixed = matches!(resize_mode, TextResizeMode::Fixed);
             if clip_fixed {
                 scene.push_clip_layer(PFill::NonZero, xform, &krect);
             }
             let text_xform = xform * Affine::translate((f64::from(b.x), f64::from(b.y)));
             let brush = v_color(fill, node.opacity);
-            for line in layout.lines() {
-                for item in line.items() {
-                    if let vekta_text::parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                        let run = glyph_run.run();
-                        let font_data =
-                            vello::peniko::FontData::new(run.font().data.clone(), run.font().index);
-                        let mut run_x = glyph_run.offset();
-                        let run_y = glyph_run.baseline();
-                        let glyphs = glyph_run.glyphs().map(|g| {
-                            let x = run_x + g.x;
-                            let y = run_y - g.y;
-                            run_x += g.advance;
-                            vello::Glyph { id: g.id, x, y }
-                        });
-                        let glyph_xform = run
-                            .synthesis()
-                            .skew()
-                            .map(|skew| Affine::skew(-f64::from(skew).to_radians().tan(), 0.0));
-                        let coords: Vec<i16> = run
-                            .normalized_coords()
-                            .iter()
-                            .map(|c| c.to_bits())
-                            .collect();
-                        scene
-                            .draw_glyphs(&font_data)
-                            .font_size(run.font_size())
-                            .transform(text_xform)
-                            .glyph_transform(glyph_xform)
-                            .normalized_coords(&coords)
-                            .brush(brush)
-                            .draw(PFill::NonZero, glyphs);
-                    }
-                }
+            for run in runs {
+                let font_data = vello::peniko::FontData::new(run.font_blob.clone(), run.font_index);
+                let glyphs = run
+                    .glyphs
+                    .iter()
+                    .copied()
+                    .map(|(id, x, y)| vello::Glyph { id, x, y });
+                let glyph_xform = run.skew_x.map(|skew_x| Affine::skew(skew_x, 0.0));
+                scene
+                    .draw_glyphs(&font_data)
+                    .font_size(run.font_size)
+                    .transform(text_xform)
+                    .glyph_transform(glyph_xform)
+                    .normalized_coords(&run.coords)
+                    .brush(brush)
+                    .draw(PFill::NonZero, glyphs);
             }
             if clip_fixed {
                 scene.pop_layer();
@@ -1625,5 +1747,66 @@ mod tests {
         let drawn =
             renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 200, 80);
         assert_ne!(blank, drawn, "text node must draw non-background pixels");
+
+        // Second render reuses cached glyph runs with identical pixels.
+        let cached =
+            renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 200, 80);
+        assert_eq!(drawn, cached);
+        assert_eq!(renderer.text_cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn autowidth_center_and_right_alignment_shift_glyphs_within_box() {
+        let mut cache = TextLayoutCache::new();
+        let left_x = cache.get_or_shape(
+            "Hi",
+            "Inter",
+            20.0,
+            400.0,
+            false,
+            None,
+            0.0,
+            TextAlign::Left,
+            TextResizeMode::AutoWidth,
+            240.0,
+        )[0]
+        .glyphs[0]
+            .1;
+        let center_x = cache.get_or_shape(
+            "Hi",
+            "Inter",
+            20.0,
+            400.0,
+            false,
+            None,
+            0.0,
+            TextAlign::Center,
+            TextResizeMode::AutoWidth,
+            240.0,
+        )[0]
+        .glyphs[0]
+            .1;
+        let right_x = cache.get_or_shape(
+            "Hi",
+            "Inter",
+            20.0,
+            400.0,
+            false,
+            None,
+            0.0,
+            TextAlign::Right,
+            TextResizeMode::AutoWidth,
+            240.0,
+        )[0]
+        .glyphs[0]
+            .1;
+        assert!(
+            center_x > left_x + 40.0,
+            "center_x={center_x}, left_x={left_x}"
+        );
+        assert!(
+            right_x > center_x + 40.0,
+            "right_x={right_x}, center_x={center_x}"
+        );
     }
 }
