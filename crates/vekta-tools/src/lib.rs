@@ -1,7 +1,7 @@
 //! Pure interaction tool state definitions for Vekta (zero `egui` dependency).
 
 use vekta_color::Color;
-use vekta_core::{Node, NodeId, NodeKind, Rect};
+use vekta_core::{Node, NodeId, NodeKind, Rect, TextAlign, TextResizeMode};
 use vekta_vector::{
     HandleMirroring, Vec2, VectorNetwork, VectorRegion, VectorSegment, VectorVertex,
 };
@@ -28,6 +28,8 @@ pub enum Tool {
     Arrow,
     /// Pen vector network tool (`P`).
     Pen,
+    /// Text typography tool (`T`).
+    Text,
     /// Hand pan (`H` or `Space`).
     Hand,
 }
@@ -103,6 +105,13 @@ impl Tool {
                 None,
                 Some((Color::from_srgb_u8(129, 140, 248, 255), 2.0)),
             ),
+            Self::Text => {
+                return Some(Self::build_text_node(
+                    bounds,
+                    count,
+                    TextResizeMode::AutoWidth,
+                ));
+            }
             Self::Select | Self::Pen | Self::Hand => return None,
         };
         Some(Node {
@@ -117,6 +126,32 @@ impl Tool {
             parent: None,
             children: Vec::new(),
         })
+    }
+
+    /// Build a new `NodeKind::Text` layer with sensible Figma-like defaults.
+    pub fn build_text_node(bounds: Rect, count: usize, resize_mode: TextResizeMode) -> Node {
+        Node {
+            name: format!("Text {}", count + 1),
+            kind: NodeKind::Text {
+                content: "Text".to_string(),
+                font_family: "Inter".to_string(),
+                font_size: 18.0,
+                font_weight: 400.0,
+                italic: false,
+                line_height: None,
+                letter_spacing: 0.0,
+                align: TextAlign::Left,
+                resize_mode,
+            },
+            bounds,
+            fill: Some(Color::from_srgb_u8(243, 244, 246, 255)),
+            stroke: None,
+            opacity: 1.0,
+            visible: true,
+            locked: false,
+            parent: None,
+            children: Vec::new(),
+        }
     }
 
     /// Build a `Line` or `Arrow` node preserving exact drag direction via `flip_y`.
@@ -580,5 +615,32 @@ mod tests {
                 flip_y: false
             }
         );
+    }
+
+    #[test]
+    fn text_tool_builds_default_and_resized_text_nodes() {
+        let auto = Tool::Text
+            .build_node(Rect::new(10.0, 20.0, 120.0, 32.0), 3)
+            .expect("text node");
+        assert_eq!(auto.name, "Text 4");
+        assert!(matches!(
+            auto.kind,
+            NodeKind::Text {
+                resize_mode: TextResizeMode::AutoWidth,
+                ..
+            }
+        ));
+        let fixed = Tool::build_text_node(
+            Rect::new(0.0, 0.0, 200.0, 80.0),
+            0,
+            TextResizeMode::AutoHeight,
+        );
+        assert!(matches!(
+            fixed.kind,
+            NodeKind::Text {
+                resize_mode: TextResizeMode::AutoHeight,
+                ..
+            }
+        ));
     }
 }

@@ -9,10 +9,23 @@ use std::collections::HashSet;
 
 use eframe::egui;
 use vekta_color::Color;
-use vekta_core::{Command, CommandBus, Document, NodeId, NodeKind, PageId, Rect};
+use vekta_core::{
+    Command, CommandBus, Document, Node, NodeId, NodeKind, PageId, Rect, TextAlign, TextResizeMode,
+    TextStyle,
+};
 use vekta_render::{Camera, PenPreview, RenderOverlays, VelloCpuRenderer, VelloGpuRenderer, wgpu};
+use vekta_text::{DEFAULT_FONT_FAMILY, TextAlignment, TextEngine, TextLayoutRequest};
 use vekta_tools::{DragState, PenDraft, ResizeHandle, Tool, scale_rect_within};
 use web_time::Instant;
+
+fn map_text_align(align: TextAlign) -> TextAlignment {
+    match align {
+        TextAlign::Left => TextAlignment::Left,
+        TextAlign::Center => TextAlignment::Center,
+        TextAlign::Right => TextAlignment::Right,
+        TextAlign::Justified => TextAlignment::Justified,
+    }
+}
 
 /// Editor color theme (`ADR-0009`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +50,7 @@ fn tr(key: &str) -> &'static str {
         "tool.line" => "Line (L)",
         "tool.arrow" => "Arrow (⇧L)",
         "tool.pen" => "Pen (P)",
+        "tool.text" => "Text (T)",
         "tool.hand" => "Hand (H)",
         "action.undo" => "Undo",
         "action.redo" => "Redo",
@@ -76,6 +90,11 @@ pub struct VektaApp {
     renaming_page: Option<PageId>,
     page_name_buf: String,
     pen_draft: Option<PenDraft>,
+    text_engine: TextEngine,
+    font_families: Option<Vec<String>>,
+    editing_text: Option<NodeId>,
+    text_edit_buf: String,
+    text_edit_focus: bool,
     theme: EditorTheme,
     layer_filter: String,
     palette_open: bool,
@@ -108,6 +127,11 @@ impl VektaApp {
             renaming_page: None,
             page_name_buf: String::new(),
             pen_draft: None,
+            text_engine: TextEngine::new(),
+            font_families: None,
+            editing_text: None,
+            text_edit_buf: String::new(),
+            text_edit_focus: false,
             theme: EditorTheme::Dark,
             layer_filter: String::new(),
             palette_open: false,
@@ -176,6 +200,9 @@ impl VektaApp {
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        if self.editing_text.is_some() {
+            self.commit_text_edit();
+        }
         if self.tool == Tool::Pen && tool != Tool::Pen {
             self.pen_draft = None;
             if matches!(self.drag, DragState::PenHandle) {
@@ -183,6 +210,161 @@ impl VektaApp {
             }
         }
         self.tool = tool;
+    }
+
+    fn ensure_font_families(&mut self) -> &[String] {
+        if self.font_families.is_none() {
+            let mut list = self.text_engine.available_families();
+            if let Some(pos) = list
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case(DEFAULT_FONT_FAMILY))
+            {
+                let inter = list.remove(pos);
+                list.insert(0, inter);
+            } else {
+                list.insert(0, DEFAULT_FONT_FAMILY.to_string());
+            }
+            self.font_families = Some(list);
+        }
+        self.font_families.as_deref().unwrap_or(&[])
+    }
+
+    fn measure_text_bounds(
+        &mut self,
+        node: &Node,
+        content: &str,
+        style: &TextStyle,
+    ) -> Option<Rect> {
+        let b = node.bounds.normalized();
+        let max_width = match style.resize_mode {
+            TextResizeMode::AutoWidth => None,
+            TextResizeMode::AutoHeight => Some(b.w),
+            TextResizeMode::Fixed => return None,
+        };
+        let req = TextLayoutRequest {
+            text: content,
+            font_family: &style.font_family,
+            font_size: style.font_size,
+            font_weight: style.font_weight,
+            italic: style.italic,
+            line_height: style.line_height,
+            letter_spacing: style.letter_spacing,
+            align: map_text_align(style.align),
+            max_width,
+        };
+        let (w, h) = self.text_engine.measure_text(&req);
+        let min_h = style
+            .line_height
+            .unwrap_or(style.font_size * 1.2)
+            .max(style.font_size);
+        match style.resize_mode {
+            TextResizeMode::AutoWidth => Some(Rect::new(b.x, b.y, w.max(8.0), h.max(min_h))),
+            TextResizeMode::AutoHeight => Some(Rect::new(b.x, b.y, b.w.max(8.0), h.max(min_h))),
+            TextResizeMode::Fixed => None,
+        }
+    }
+
+    fn begin_text_edit(&mut self, id: NodeId) {
+        let Some(node) = self.doc.nodes.get(id) else {
+            return;
+        };
+        if node.locked {
+            return;
+        }
+        if let NodeKind::Text { content, .. } = &node.kind {
+            self.text_edit_buf = content.clone();
+            self.editing_text = Some(id);
+            self.text_edit_focus = true;
+            self.select_only(id);
+            self.tool = Tool::Select;
+            self.status = "Editing text · Enter newline · Ctrl+Enter/Esc commit".to_string();
+        }
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some(id) = self.editing_text.take() else {
+            return;
+        };
+        self.text_edit_focus = false;
+        let new_content = std::mem::take(&mut self.text_edit_buf);
+        let Some(node) = self.doc.nodes.get(id).cloned() else {
+            return;
+        };
+        if new_content.trim().is_empty() {
+            if self
+                .bus
+                .execute(
+                    &mut self.doc,
+                    "Delete Empty Text",
+                    Command::DeleteNode { id },
+                )
+                .is_ok()
+            {
+                self.prune_selection();
+                self.status = "Removed empty text layer".to_string();
+            }
+            return;
+        }
+        let NodeKind::Text {
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            line_height,
+            letter_spacing,
+            align,
+            resize_mode,
+            ..
+        } = &node.kind
+        else {
+            return;
+        };
+        let style = TextStyle {
+            font_family: font_family.clone(),
+            font_size: *font_size,
+            font_weight: *font_weight,
+            italic: *italic,
+            line_height: *line_height,
+            letter_spacing: *letter_spacing,
+            align: *align,
+            resize_mode: *resize_mode,
+        };
+        let mut cmds = vec![Command::SetTextContent {
+            id,
+            content: new_content.clone(),
+        }];
+        if let Some(new_bounds) = self.measure_text_bounds(&node, &new_content, &style)
+            && new_bounds != node.bounds
+        {
+            cmds.push(Command::SetBounds {
+                id,
+                bounds: new_bounds,
+            });
+        }
+        let _ = self.bus.execute_batch(&mut self.doc, "Edit Text", cmds);
+        self.status = format!("Updated {}", node.name);
+    }
+
+    fn apply_text_style(&mut self, id: NodeId, style: TextStyle) {
+        let Some(node) = self.doc.nodes.get(id).cloned() else {
+            return;
+        };
+        let NodeKind::Text { content, .. } = &node.kind else {
+            return;
+        };
+        let mut cmds = vec![Command::SetTextStyle {
+            id,
+            style: style.clone(),
+        }];
+        if let Some(new_bounds) = self.measure_text_bounds(&node, content, &style)
+            && new_bounds != node.bounds
+        {
+            cmds.push(Command::SetBounds {
+                id,
+                bounds: new_bounds,
+            });
+        }
+        let _ = self.bus.execute_batch(&mut self.doc, "Style Text", cmds);
     }
 
     fn commit_pen_draft(&mut self) {
@@ -408,10 +590,25 @@ impl VektaApp {
                     }
                 } else if i.key_pressed(egui::Key::P) {
                     self.set_tool(Tool::Pen);
+                } else if i.key_pressed(egui::Key::T) {
+                    self.set_tool(Tool::Text);
                 } else if i.key_pressed(egui::Key::H) {
                     self.set_tool(Tool::Hand);
                 } else if i.key_pressed(egui::Key::Enter) && self.pen_draft.is_some() {
                     self.commit_pen_draft();
+                } else if i.key_pressed(egui::Key::Enter)
+                    && self.editing_text.is_none()
+                    && self.selected.len() == 1
+                {
+                    let sel_id = self.selected[0];
+                    if self
+                        .doc
+                        .nodes
+                        .get(sel_id)
+                        .is_some_and(|n| matches!(n.kind, NodeKind::Text { .. }) && !n.locked)
+                    {
+                        self.begin_text_edit(sel_id);
+                    }
                 } else if i.key_pressed(egui::Key::Escape) {
                     if self.pen_draft.take().is_some() {
                         self.drag = DragState::None;
@@ -428,6 +625,9 @@ impl VektaApp {
     }
 
     fn do_undo(&mut self) {
+        if self.editing_text.is_some() {
+            self.commit_text_edit();
+        }
         if let Ok(label) = self.bus.undo(&mut self.doc) {
             self.prune_selection();
             self.status = format!("Undo: {label}");
@@ -435,6 +635,9 @@ impl VektaApp {
     }
 
     fn do_redo(&mut self) {
+        if self.editing_text.is_some() {
+            self.commit_text_edit();
+        }
         if let Ok(label) = self.bus.redo(&mut self.doc) {
             self.prune_selection();
             self.status = format!("Redo: {label}");
@@ -540,6 +743,8 @@ impl VektaApp {
                 if let Some(draft) = self.pen_draft.as_mut() {
                     draft.cursor = Some((wx, wy));
                 }
+            } else if self.tool == Tool::Text {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             } else if self.tool == Tool::Select
                 && matches!(self.drag, DragState::None)
                 && let Some(bounds) = self.doc.selection_bounds(&self.selected)
@@ -657,7 +862,27 @@ impl VektaApp {
             }
         }
 
-        // Single click interaction (select / shift-select / Pen point placement)
+        // Double click text layer to enter inline editor
+        if resp.double_clicked()
+            && self.tool == Tool::Select
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let (wx, wy) = self
+                .camera
+                .screen_to_world((pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp);
+            let deep = ui.ctx().input(|i| i.modifiers.command);
+            if let Some(id) = self.doc.hit_test_mode(wx, wy, deep)
+                && self
+                    .doc
+                    .nodes
+                    .get(id)
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Text { .. }) && !n.locked)
+            {
+                self.begin_text_edit(id);
+            }
+        }
+
+        // Single click interaction (select / shift-select / Pen point placement / Text create)
         if resp.clicked()
             && !matches!(self.drag, DragState::PenHandle)
             && let Some(pos) = resp.interact_pointer_pos()
@@ -688,6 +913,28 @@ impl VektaApp {
                             "Pen: {} point(s) · click start to close · Enter commit · Esc cancel",
                             draft.network.vertices.len()
                         );
+                    }
+                }
+                Tool::Text => {
+                    let style = TextStyle {
+                        font_size: 18.0,
+                        ..TextStyle::default()
+                    };
+                    let mut node = Tool::build_text_node(
+                        Rect::new(wx, wy, 48.0, 24.0),
+                        self.doc.nodes.len(),
+                        TextResizeMode::AutoWidth,
+                    );
+                    if let Some(bounds) = self.measure_text_bounds(&node, "Text", &style) {
+                        node.bounds = bounds;
+                    }
+                    let name = node.name.clone();
+                    if let Ok(Some(id)) = self.bus.execute(
+                        &mut self.doc,
+                        format!("Create {name}"),
+                        Command::CreateNode { node },
+                    ) {
+                        self.begin_text_edit(id);
                     }
                 }
                 _ => {}
@@ -832,12 +1079,14 @@ impl VektaApp {
                         };
                     }
                 }
-                DragState::Resize { items, .. } => {
+                DragState::Resize { handle, items, .. } => {
                     let mut cmds = Vec::with_capacity(items.len());
                     let mut first_resized = None;
                     let resized_ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
                     let mut group_refit_cmds = Vec::new();
                     self.append_ancestor_group_refit_cmds(&resized_ids, &mut group_refit_cmds);
+                    let horizontal_resize =
+                        !matches!(handle, ResizeHandle::North | ResizeHandle::South);
                     for (id, orig) in &items {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             if first_resized.is_none() {
@@ -849,6 +1098,35 @@ impl VektaApp {
                                 id: *id,
                                 bounds: final_bounds,
                             });
+                            // Dragging a side/corner handle switches AutoWidth text to AutoHeight (Figma).
+                            if items.len() == 1
+                                && horizontal_resize
+                                && let NodeKind::Text {
+                                    font_family,
+                                    font_size,
+                                    font_weight,
+                                    italic,
+                                    line_height,
+                                    letter_spacing,
+                                    align,
+                                    resize_mode: TextResizeMode::AutoWidth,
+                                    ..
+                                } = &n.kind
+                            {
+                                cmds.push(Command::SetTextStyle {
+                                    id: *id,
+                                    style: TextStyle {
+                                        font_family: font_family.clone(),
+                                        font_size: *font_size,
+                                        font_weight: *font_weight,
+                                        italic: *italic,
+                                        line_height: *line_height,
+                                        letter_spacing: *letter_spacing,
+                                        align: *align,
+                                        resize_mode: TextResizeMode::AutoHeight,
+                                    },
+                                });
+                            }
                         }
                     }
                     let count = cmds.len();
@@ -887,6 +1165,31 @@ impl VektaApp {
                             cur_wy,
                             self.doc.nodes.len(),
                         )
+                    } else if tool == Tool::Text {
+                        let x = start_wx.min(cur_wx);
+                        let y = start_wy.min(cur_wy);
+                        let raw_w = (cur_wx - start_wx).abs();
+                        let raw_h = (cur_wy - start_wy).abs();
+                        let mode = if raw_w >= 12.0 {
+                            TextResizeMode::AutoHeight
+                        } else {
+                            TextResizeMode::AutoWidth
+                        };
+                        let mut node = Tool::build_text_node(
+                            Rect::new(x, y, raw_w.max(48.0), raw_h.max(24.0)),
+                            self.doc.nodes.len(),
+                            mode,
+                        );
+                        if mode == TextResizeMode::AutoWidth {
+                            let style = TextStyle {
+                                font_size: 18.0,
+                                ..TextStyle::default()
+                            };
+                            if let Some(b) = self.measure_text_bounds(&node, "Text", &style) {
+                                node.bounds = b;
+                            }
+                        }
+                        Some(node)
                     } else {
                         let x = start_wx.min(cur_wx);
                         let y = start_wy.min(cur_wy);
@@ -895,15 +1198,20 @@ impl VektaApp {
                         tool.build_node(Rect::new(x, y, w, h), self.doc.nodes.len())
                     };
                     if let Some(node) = built {
+                        let is_text = matches!(node.kind, NodeKind::Text { .. });
                         let name = node.name.clone();
                         if let Ok(Some(id)) = self.bus.execute(
                             &mut self.doc,
                             format!("Create {name}"),
                             Command::CreateNode { node },
                         ) {
-                            self.select_only(id);
-                            self.tool = Tool::Select;
-                            self.status = format!("Created {name}");
+                            if is_text {
+                                self.begin_text_edit(id);
+                            } else {
+                                self.select_only(id);
+                                self.tool = Tool::Select;
+                                self.status = format!("Created {name}");
+                            }
                         }
                     }
                 }
@@ -926,6 +1234,7 @@ impl VektaApp {
             draft_line: self.draft_line(),
             marquee_rect: self.marquee_rect(),
             pen_preview: self.pen_preview(),
+            editing_text: self.editing_text,
         };
         let _ = self.bus.take_dirty();
 
@@ -995,6 +1304,89 @@ impl VektaApp {
                 egui::Color32::WHITE,
             );
         }
+
+        // Positioned inline egui::TextEdit overlay with native Windows & Web IME support
+        if let Some(edit_id) = self.editing_text {
+            let text_meta = self.doc.nodes.get(edit_id).and_then(|n| {
+                if let NodeKind::Text {
+                    font_size,
+                    align,
+                    resize_mode,
+                    ..
+                } = &n.kind
+                {
+                    let c = n.fill.unwrap_or(Color::WHITE).to_srgb_u8();
+                    Some((
+                        n.bounds.normalized(),
+                        *font_size,
+                        *align,
+                        *resize_mode,
+                        egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((b, font_size, align, resize_mode, color)) = text_meta {
+                let (sx, sy) = self.camera.world_to_screen(b.x, b.y);
+                let pos = egui::pos2(rect.min.x + sx / ppp, rect.min.y + sy / ppp);
+                let box_w = (b.w * self.camera.zoom / ppp).max(40.0);
+                let px_size = (font_size * self.camera.zoom / ppp).max(8.0);
+                let halign = match align {
+                    TextAlign::Center => egui::Align::Center,
+                    TextAlign::Right => egui::Align::Max,
+                    TextAlign::Left | TextAlign::Justified => egui::Align::Min,
+                };
+                let mut should_commit = false;
+                let area_resp = egui::Area::new(egui::Id::unique("vekta_inline_text_editor"))
+                    .fixed_pos(pos)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        let desired_w = match resize_mode {
+                            TextResizeMode::AutoWidth => box_w.max(120.0),
+                            TextResizeMode::AutoHeight | TextResizeMode::Fixed => box_w,
+                        };
+                        let frame = egui::Frame::NONE.stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(99, 102, 241),
+                        ));
+                        let inner = frame.show(ui, |ui| {
+                            let edit = egui::TextEdit::multiline(&mut self.text_edit_buf)
+                                .frame(egui::Frame::NONE)
+                                .font(egui::FontId::proportional(px_size))
+                                .text_color(color)
+                                .align(egui::Align2([halign, egui::Align::TOP]))
+                                .desired_width(desired_w)
+                                .desired_rows(1);
+                            let resp = ui.add(edit);
+                            if self.text_edit_focus {
+                                resp.request_focus();
+                                self.text_edit_focus = false;
+                            }
+                            let (ctrl_enter, escape) = ui.ctx().input(|i| {
+                                (
+                                    i.modifiers.command && i.key_pressed(egui::Key::Enter),
+                                    i.key_pressed(egui::Key::Escape),
+                                )
+                            });
+                            if ctrl_enter || escape {
+                                should_commit = true;
+                            }
+                            resp
+                        });
+                        inner.inner
+                    });
+                let edit_resp = area_resp.inner;
+                if edit_resp.lost_focus() && !self.text_edit_focus {
+                    should_commit = true;
+                }
+                if should_commit {
+                    self.commit_text_edit();
+                }
+            } else {
+                self.editing_text = None;
+            }
+        }
     }
 }
 
@@ -1028,6 +1420,7 @@ impl eframe::App for VektaApp {
                     (Tool::Line, "tool.line"),
                     (Tool::Arrow, "tool.arrow"),
                     (Tool::Pen, "tool.pen"),
+                    (Tool::Text, "tool.text"),
                     (Tool::Hand, "tool.hand"),
                 ] {
                     if ui.selectable_label(self.tool == t, tr(key)).clicked() {
@@ -1233,6 +1626,7 @@ impl eframe::App for VektaApp {
                         let badge = match node.kind {
                             NodeKind::Frame { .. } => "F ",
                             NodeKind::Group => "G ",
+                            NodeKind::Text { .. } => "T ",
                             _ => "",
                         };
                         let parent_opt = node.parent;
@@ -1403,6 +1797,8 @@ impl eframe::App for VektaApp {
                     let shape_kind = node.kind.clone();
                     let is_line_like =
                         matches!(shape_kind, NodeKind::Line { .. } | NodeKind::Arrow { .. });
+                    let is_container =
+                        matches!(shape_kind, NodeKind::Group | NodeKind::Frame { .. });
 
                     if ui.text_edit_singleline(&mut name).lost_focus() {
                         let _ = self.bus.execute(
@@ -1686,13 +2082,168 @@ impl eframe::App for VektaApp {
                                 NodeKind::Group => {
                                     ui.label("Group container (moves & scales children together).");
                                 }
+                                NodeKind::Text {
+                                    content,
+                                    font_family,
+                                    font_size,
+                                    font_weight,
+                                    italic,
+                                    line_height,
+                                    letter_spacing,
+                                    align,
+                                    resize_mode,
+                                } => {
+                                    let mut style = TextStyle {
+                                        font_family,
+                                        font_size,
+                                        font_weight,
+                                        italic,
+                                        line_height,
+                                        letter_spacing,
+                                        align,
+                                        resize_mode,
+                                    };
+                                    let mut style_changed = false;
+                                    let is_missing = self
+                                        .text_engine
+                                        .is_font_missing(&style.font_family);
+                                    if is_missing {
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 158, 11),
+                                                "Missing font (using Inter)",
+                                            );
+                                            if ui.small_button("Use Inter").clicked() {
+                                                style.font_family =
+                                                    DEFAULT_FONT_FAMILY.to_string();
+                                                style_changed = true;
+                                            }
+                                        });
+                                    }
+                                    let families = self.ensure_font_families().to_vec();
+                                    egui::ComboBox::from_label("Font")
+                                        .selected_text(&style.font_family)
+                                        .show_ui(ui, |ui| {
+                                            for fam in &families {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut style.font_family,
+                                                        fam.clone(),
+                                                        fam,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    style_changed = true;
+                                                }
+                                            }
+                                        });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Size");
+                                        style_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut style.font_size)
+                                                    .range(1.0..=1024.0)
+                                                    .speed(0.5),
+                                            )
+                                            .changed();
+                                        style_changed |=
+                                            ui.checkbox(&mut style.italic, "Italic").changed();
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Weight");
+                                        style_changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut style.font_weight,
+                                                    100.0..=900.0,
+                                                )
+                                                .step_by(100.0),
+                                            )
+                                            .changed();
+                                    });
+                                    let mut auto_lh = style.line_height.is_none();
+                                    ui.horizontal(|ui| {
+                                        ui.label("Line H");
+                                        if ui.checkbox(&mut auto_lh, "Auto").changed() {
+                                            style.line_height = if auto_lh {
+                                                None
+                                            } else {
+                                                Some((style.font_size * 1.25).round())
+                                            };
+                                            style_changed = true;
+                                        }
+                                        if let Some(mut lh) = style.line_height
+                                            && ui
+                                                .add(
+                                                    egui::DragValue::new(&mut lh)
+                                                        .range(1.0..=4096.0)
+                                                        .speed(0.5),
+                                                )
+                                                .changed()
+                                        {
+                                            style.line_height = Some(lh);
+                                            style_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Tracking");
+                                        style_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut style.letter_spacing)
+                                                    .range(-50.0..=100.0)
+                                                    .speed(0.2),
+                                            )
+                                            .changed();
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Align");
+                                        for (val, lbl) in [
+                                            (TextAlign::Left, "L"),
+                                            (TextAlign::Center, "C"),
+                                            (TextAlign::Right, "R"),
+                                            (TextAlign::Justified, "J"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(style.align == val, lbl)
+                                                .clicked()
+                                            {
+                                                style.align = val;
+                                                style_changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Box");
+                                        for (val, lbl) in [
+                                            (TextResizeMode::AutoWidth, "Auto W"),
+                                            (TextResizeMode::AutoHeight, "Auto H"),
+                                            (TextResizeMode::Fixed, "Fixed"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(style.resize_mode == val, lbl)
+                                                .clicked()
+                                            {
+                                                style.resize_mode = val;
+                                                style_changed = true;
+                                            }
+                                        }
+                                    });
+                                    let preview_chars = content.chars().count();
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{preview_chars} chars"));
+                                        if ui.button("Edit Text").clicked() {
+                                            self.begin_text_edit(id);
+                                        }
+                                    });
+                                    if style_changed {
+                                        self.apply_text_style(id, style);
+                                    }
+                                }
                                 _ => {}
                             }
                         });
                     ui.separator();
-                    if matches!(shape_kind, NodeKind::Group | NodeKind::Frame { .. })
-                        && ui.button("Ungroup (Ctrl+Shift+G)").clicked()
-                    {
+                    if is_container && ui.button("Ungroup (Ctrl+Shift+G)").clicked() {
                         self.ungroup_selected();
                     }
                     if ui.button(tr("action.delete")).clicked() {
@@ -1862,6 +2413,7 @@ impl eframe::App for VektaApp {
                         ("New Rectangle", 2),
                         ("New Frame", 3),
                         ("Pen Tool (P)", 4),
+                        ("Text Tool (T)", 8),
                         ("Select All (Ctrl+A)", 5),
                         ("Undo", 6),
                         ("Redo", 7),
@@ -1905,6 +2457,7 @@ impl eframe::App for VektaApp {
                                     }
                                 }
                                 4 => self.set_tool(Tool::Pen),
+                                8 => self.set_tool(Tool::Text),
                                 5 => {
                                     self.selected = self
                                         .doc
