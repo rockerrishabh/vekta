@@ -100,6 +100,10 @@ fn handle_positions(r: Rect) -> [(f32, f32); 8] {
 }
 
 /// Unified raster rendering backend trait (`ADR-0003`).
+///
+/// The GPU path (`VelloGpuRenderer`) is embedded inside `vekta-ui` via
+/// zero-copy `egui-wgpu` native texture handles (`register_native_texture` /
+/// `update_egui_texture_from_wgpu_texture`), fulfilling `ADR-0002`.
 pub trait RenderBackend {
     /// Human-readable backend name shown in editor chrome and diagnostics.
     fn name(&self) -> &'static str;
@@ -187,12 +191,16 @@ impl VelloCpuRenderer {
         }
         let width = width_f.max(1.0) as u32;
         let height = height_f.max(1.0) as u32;
-        let camera = Camera {
-            pan_x: -r.x * scale,
-            pan_y: -r.y * scale,
-            zoom: scale,
-        };
-        let mut rgba = self.render_rgba8(doc, camera, &RenderOverlays::default(), width, height);
+        let xform = vello_cpu::kurbo::Affine::scale(f64::from(scale))
+            * vello_cpu::kurbo::Affine::translate((-f64::from(r.x), -f64::from(r.y)));
+        let mut rgba = self.render_rgba8_with_xform(
+            doc,
+            xform,
+            1.0 / f64::from(scale),
+            &RenderOverlays::default(),
+            width,
+            height,
+        );
         unpremultiply_rgba8(&mut rgba);
         encode_png_rgba8(&rgba, width, height)
     }
@@ -206,8 +214,30 @@ impl VelloCpuRenderer {
         width: u32,
         height: u32,
     ) -> Vec<u8> {
+        use vello_cpu::kurbo::Affine;
+        let xform = Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
+            * Affine::scale(f64::from(camera.zoom));
+        self.render_rgba8_with_xform(
+            doc,
+            xform,
+            1.0 / f64::from(camera.zoom),
+            overlays,
+            width,
+            height,
+        )
+    }
+
+    fn render_rgba8_with_xform(
+        &mut self,
+        doc: &Document,
+        xform: vello_cpu::kurbo::Affine,
+        inv_zoom: f64,
+        overlays: &RenderOverlays,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
         use vello_cpu::color::AlphaColor;
-        use vello_cpu::kurbo::{Affine, BezPath, Circle, Rect as KRect, Stroke};
+        use vello_cpu::kurbo::{BezPath, Circle, Rect as KRect, Stroke};
         use vello_cpu::{Pixmap, RenderContext};
 
         let w = width.clamp(1, u16::MAX as u32) as u16;
@@ -222,11 +252,7 @@ impl VelloCpuRenderer {
         ctx.set_paint(vc_color(bg, 1.0));
         ctx.fill_rect(&KRect::new(0.0, 0.0, f64::from(w), f64::from(h)));
 
-        let inv_zoom = 1.0 / f64::from(camera.zoom);
-        ctx.set_transform(
-            Affine::translate((f64::from(camera.pan_x), f64::from(camera.pan_y)))
-                * Affine::scale(f64::from(camera.zoom)),
-        );
+        ctx.set_transform(xform);
 
         let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
