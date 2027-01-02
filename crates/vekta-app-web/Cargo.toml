@@ -6,13 +6,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-[dependencies]
-eframe = "0.38.1"
-vekta-ui = { version = "0.1.0", path = "../vekta-ui" }
-
 [lints]
 workspace = true
 
 [target.wasm32-unknown-unknown.dependencies]
+eframe = "0.38.1"
+vekta-ui = { version = "0.1.0", path = "../vekta-ui" }
 wasm-bindgen-futures = "0.4.82"
 web-sys = { version = "0.3.109", features = ["Window", "Document", "HtmlCanvasElement", "Element"] }
