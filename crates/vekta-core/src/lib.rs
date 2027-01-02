@@ -102,7 +102,7 @@ fn default_full_sweep() -> f32 {
 }
 
 /// Node geometry/kind.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum NodeKind {
     /// Frame container (artboard).
     Frame {
@@ -148,13 +148,19 @@ pub enum NodeKind {
     },
     /// Straight line segment spanning node bounds diagonal.
     Line {
-        /// If true, draws from bottom-left to top-right instead of top-left to bottom-right.
+        /// If true, starts at the right edge instead of left.
+        #[serde(default)]
+        flip_x: bool,
+        /// If true, starts at the bottom edge instead of top.
         #[serde(default)]
         flip_y: bool,
     },
     /// Directional arrow segment with terminal arrowhead.
     Arrow {
-        /// If true, draws from bottom-left to top-right instead of top-left to bottom-right.
+        /// If true, starts at the right edge instead of left.
+        #[serde(default)]
+        flip_x: bool,
+        /// If true, starts at the bottom edge instead of top.
         #[serde(default)]
         flip_y: bool,
     },
@@ -163,6 +169,137 @@ pub enum NodeKind {
         /// Graph geometry.
         network: VectorNetwork,
     },
+}
+
+impl<'de> Deserialize<'de> for NodeKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        enum NodeKindTagged {
+            Frame {
+                clip_content: bool,
+            },
+            Rect {
+                corner_radius: f32,
+                corner_smoothing: f32,
+            },
+            Ellipse {
+                #[serde(default)]
+                start_angle: f32,
+                #[serde(default = "default_full_sweep")]
+                sweep_angle: f32,
+                #[serde(default)]
+                inner_ratio: f32,
+            },
+            Polygon {
+                sides: u32,
+                #[serde(default)]
+                corner_radius: f32,
+            },
+            Star {
+                points: u32,
+                inner_ratio: f32,
+                #[serde(default)]
+                corner_radius: f32,
+            },
+            Line {
+                #[serde(default)]
+                flip_x: bool,
+                #[serde(default)]
+                flip_y: bool,
+            },
+            Arrow {
+                #[serde(default)]
+                flip_x: bool,
+                #[serde(default)]
+                flip_y: bool,
+            },
+            Vector {
+                network: VectorNetwork,
+            },
+        }
+
+        struct NodeKindVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for NodeKindVisitor {
+            type Value = NodeKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a NodeKind map or legacy \"Ellipse\" unit variant")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v == "Ellipse" {
+                    Ok(NodeKind::Ellipse {
+                        start_angle: 0.0,
+                        sweep_angle: 360.0,
+                        inner_ratio: 0.0,
+                    })
+                } else {
+                    Err(E::unknown_variant(
+                        v,
+                        &[
+                            "Frame", "Rect", "Ellipse", "Polygon", "Star", "Line", "Arrow",
+                            "Vector",
+                        ],
+                    ))
+                }
+            }
+
+            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let tagged =
+                    NodeKindTagged::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(match tagged {
+                    NodeKindTagged::Frame { clip_content } => NodeKind::Frame { clip_content },
+                    NodeKindTagged::Rect {
+                        corner_radius,
+                        corner_smoothing,
+                    } => NodeKind::Rect {
+                        corner_radius,
+                        corner_smoothing,
+                    },
+                    NodeKindTagged::Ellipse {
+                        start_angle,
+                        sweep_angle,
+                        inner_ratio,
+                    } => NodeKind::Ellipse {
+                        start_angle,
+                        sweep_angle,
+                        inner_ratio,
+                    },
+                    NodeKindTagged::Polygon {
+                        sides,
+                        corner_radius,
+                    } => NodeKind::Polygon {
+                        sides,
+                        corner_radius,
+                    },
+                    NodeKindTagged::Star {
+                        points,
+                        inner_ratio,
+                        corner_radius,
+                    } => NodeKind::Star {
+                        points,
+                        inner_ratio,
+                        corner_radius,
+                    },
+                    NodeKindTagged::Line { flip_x, flip_y } => NodeKind::Line { flip_x, flip_y },
+                    NodeKindTagged::Arrow { flip_x, flip_y } => NodeKind::Arrow { flip_x, flip_y },
+                    NodeKindTagged::Vector { network } => NodeKind::Vector { network },
+                })
+            }
+        }
+
+        deserializer.deserialize_any(NodeKindVisitor)
+    }
 }
 
 /// Single drawable node in the arena scene graph.
@@ -345,13 +482,19 @@ impl Document {
                 && node.visible
                 && !node.locked
             {
-                let pad = match node.kind {
-                    NodeKind::Line { .. } | NodeKind::Arrow { .. } => 6.0,
-                    _ => 0.0,
-                };
                 let b = node.bounds.normalized();
-                let hit = Rect::new(b.x - pad, b.y - pad, b.w + pad * 2.0, b.h + pad * 2.0);
-                if hit.contains(x, y) {
+                let hit = match node.kind {
+                    NodeKind::Line { flip_x, flip_y } | NodeKind::Arrow { flip_x, flip_y } => {
+                        let sx = if flip_x { b.x + b.w } else { b.x };
+                        let sy = if flip_y { b.y + b.h } else { b.y };
+                        let ex = if flip_x { b.x } else { b.x + b.w };
+                        let ey = if flip_y { b.y } else { b.y + b.h };
+                        let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
+                        point_to_segment_dist(x, y, (sx, sy), (ex, ey)) <= 6.0 + sw * 0.5
+                    }
+                    _ => b.contains(x, y),
+                };
+                if hit {
                     return Some(id);
                 }
             }
@@ -476,6 +619,13 @@ pub enum Command {
         id: NodeId,
         /// New lock flag.
         locked: bool,
+    },
+    /// Update stroke color (preserving width or defaulting to `2.0`).
+    SetStrokeColor {
+        /// Target node ID.
+        id: NodeId,
+        /// New stroke color.
+        color: Color,
     },
     /// Update stroke width (preserving stroke color or defaulting to translucent white).
     SetStrokeWidth {
@@ -947,6 +1097,17 @@ fn apply_command(
             }
             Ok(None)
         }
+        Command::SetStrokeColor { id, color } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            let old = node.stroke;
+            let width = old.map(|(_, w)| w).unwrap_or(2.0);
+            let new = Some((color, width));
+            if old != new {
+                node.stroke = new;
+                patches.push(Patch::SetStroke { id, old, new });
+            }
+            Ok(None)
+        }
         Command::SetStrokeWidth { id, width } => {
             let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
             let old = node.stroke;
@@ -1213,6 +1374,20 @@ fn apply_inverse_patch(doc: &mut Document, patch: &mut Patch) -> Option<(NodeId,
             None
         }
     }
+}
+
+fn point_to_segment_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq > f32::EPSILON {
+        (((px - a.0) * abx + (py - a.1) * aby) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a.0 + abx * t;
+    let cy = a.1 + aby * t;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
 #[cfg(test)]
@@ -1608,7 +1783,10 @@ mod tests {
                 Command::CreateNode {
                     node: Node {
                         name: "Line".into(),
-                        kind: NodeKind::Line { flip_y: false },
+                        kind: NodeKind::Line {
+                            flip_x: false,
+                            flip_y: false,
+                        },
                         bounds: Rect::new(20.0, 200.0, 100.0, 0.0),
                         fill: None,
                         stroke: Some((Color::WHITE, 2.0)),
@@ -1623,5 +1801,33 @@ mod tests {
             .expect("create line")
             .expect("line id");
         assert_eq!(doc.hit_test(60.0, 203.0), Some(line));
+
+        // Diagonal line should not capture clicks far away in its bounding box.
+        let diag = bus
+            .execute(
+                &mut doc,
+                "Add Diag",
+                Command::CreateNode {
+                    node: Node {
+                        name: "Diag".into(),
+                        kind: NodeKind::Arrow {
+                            flip_x: true,
+                            flip_y: false,
+                        },
+                        bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+                        fill: None,
+                        stroke: Some((Color::WHITE, 2.0)),
+                        opacity: 1.0,
+                        visible: true,
+                        locked: false,
+                        parent: None,
+                        children: Vec::new(),
+                    },
+                },
+            )
+            .expect("create diag")
+            .expect("diag id");
+        assert_eq!(doc.hit_test(50.0, 50.0), Some(diag));
+        assert_eq!(doc.hit_test(5.0, 5.0), None);
     }
 }

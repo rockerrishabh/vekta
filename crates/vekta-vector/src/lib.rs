@@ -424,30 +424,26 @@ fn rounded_polyline_closed(pts: &[Point], radius: f64) -> BezPath {
     path
 }
 
-/// Build a line segment spanning the diagonal of `(width, height)`.
-pub fn line_path(width: f32, height: f32, flip_y: bool) -> BezPath {
+/// Build a line segment spanning node bounds with exact start→end orientation.
+pub fn line_path(width: f32, height: f32, flip_x: bool, flip_y: bool) -> BezPath {
     let w = f64::from(width.max(0.0));
     let h = f64::from(height.max(0.0));
+    let sx = if flip_x { w } else { 0.0 };
+    let sy = if flip_y { h } else { 0.0 };
+    let ex = if flip_x { 0.0 } else { w };
+    let ey = if flip_y { 0.0 } else { h };
     let mut path = BezPath::new();
-    if flip_y {
-        path.move_to((0.0, h));
-        path.line_to((w, 0.0));
-    } else {
-        path.move_to((0.0, 0.0));
-        path.line_to((w, h));
-    }
+    path.move_to((sx, sy));
+    path.line_to((ex, ey));
     path
 }
 
 /// Build a stroked line with a symmetric V-shaped arrowhead at its endpoint.
-pub fn arrow_path(width: f32, height: f32, flip_y: bool, head_size: f32) -> BezPath {
+pub fn arrow_path(width: f32, height: f32, flip_x: bool, flip_y: bool, head_size: f32) -> BezPath {
     let w = f64::from(width.max(0.0));
     let h = f64::from(height.max(0.0));
-    let (start, end) = if flip_y {
-        (Point::new(0.0, h), Point::new(w, 0.0))
-    } else {
-        (Point::new(0.0, 0.0), Point::new(w, h))
-    };
+    let start = Point::new(if flip_x { w } else { 0.0 }, if flip_y { h } else { 0.0 });
+    let end = Point::new(if flip_x { 0.0 } else { w }, if flip_y { 0.0 } else { h });
     let mut path = BezPath::new();
     path.move_to(start);
     path.line_to(end);
@@ -576,7 +572,10 @@ mod tests {
                 .any(|el| matches!(el, kurbo::PathEl::ClosePath))
         );
 
-        let arrow = arrow_path(100.0, 0.0, false, 12.0);
+        let arrow = arrow_path(100.0, 0.0, true, false, 12.0);
         assert!(arrow.elements().len() >= 4);
+        // Leftward arrow puts head wings near x=0 (release endpoint), not x=100.
+        let head_tip = arrow.elements()[1];
+        assert!(matches!(head_tip, kurbo::PathEl::LineTo(p) if p.x.abs() < 1e-6));
     }
 }

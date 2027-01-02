@@ -595,8 +595,20 @@ impl VektaApp {
                     start_wy,
                 } => {
                     ui.ctx().set_cursor_icon(Self::handle_cursor_icon(*handle));
-                    let new_group =
-                        handle.apply_delta(*orig_group, wx - *start_wx, wy - *start_wy, 4.0);
+                    let is_single_line = items.len() == 1
+                        && self.doc.nodes.get(items[0].0).is_some_and(|n| {
+                            matches!(n.kind, NodeKind::Line { .. } | NodeKind::Arrow { .. })
+                        });
+                    let min_size = if is_single_line { 0.0 } else { 4.0 };
+                    let mut new_group =
+                        handle.apply_delta(*orig_group, wx - *start_wx, wy - *start_wy, min_size);
+                    if is_single_line && orig_group.h.abs() <= f32::EPSILON {
+                        new_group.y = orig_group.y;
+                        new_group.h = 0.0;
+                    } else if is_single_line && orig_group.w.abs() <= f32::EPSILON {
+                        new_group.x = orig_group.x;
+                        new_group.w = 0.0;
+                    }
                     for (id, orig) in items.iter() {
                         if let Some(n) = self.doc.nodes.get_mut(*id) {
                             n.bounds = if items.len() == 1 {
@@ -1023,7 +1035,20 @@ impl eframe::App for VektaApp {
                         f32::from(fill_c[3]) / 255.0,
                     ];
                     let mut stroke_w = node.stroke.map(|(_, w)| w).unwrap_or(0.0);
+                    let stroke_c = node
+                        .stroke
+                        .map(|(c, _)| c)
+                        .unwrap_or(Color::WHITE)
+                        .to_srgb_u8();
+                    let mut stroke_rgba = [
+                        f32::from(stroke_c[0]) / 255.0,
+                        f32::from(stroke_c[1]) / 255.0,
+                        f32::from(stroke_c[2]) / 255.0,
+                        f32::from(stroke_c[3]) / 255.0,
+                    ];
                     let shape_kind = node.kind.clone();
+                    let is_line_like =
+                        matches!(shape_kind, NodeKind::Line { .. } | NodeKind::Arrow { .. });
 
                     if ui.text_edit_singleline(&mut name).lost_focus() {
                         let _ = self.bus.execute(
@@ -1064,25 +1089,48 @@ impl eframe::App for VektaApp {
                     egui::CollapsingHeader::new(tr("section.appearance"))
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Fill");
-                                if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
-                                    let c = Color::from_srgb_u8(
-                                        (rgba[0] * 255.0).round() as u8,
-                                        (rgba[1] * 255.0).round() as u8,
-                                        (rgba[2] * 255.0).round() as u8,
-                                        (rgba[3] * 255.0).round() as u8,
-                                    );
-                                    let _ = self.bus.execute(
-                                        &mut self.doc,
-                                        "Set Fill",
-                                        Command::SetFill {
-                                            id,
-                                            fill: Some(c),
-                                        },
-                                    );
-                                }
-                            });
+                            if !is_line_like {
+                                ui.horizontal(|ui| {
+                                    ui.label("Fill");
+                                    if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                                        let c = Color::from_srgb_u8(
+                                            (rgba[0] * 255.0).round() as u8,
+                                            (rgba[1] * 255.0).round() as u8,
+                                            (rgba[2] * 255.0).round() as u8,
+                                            (rgba[3] * 255.0).round() as u8,
+                                        );
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Fill",
+                                            Command::SetFill {
+                                                id,
+                                                fill: Some(c),
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                            if is_line_like || stroke_w > 0.0 {
+                                ui.horizontal(|ui| {
+                                    ui.label("Stroke Color");
+                                    if ui
+                                        .color_edit_button_rgba_unmultiplied(&mut stroke_rgba)
+                                        .changed()
+                                    {
+                                        let c = Color::from_srgb_u8(
+                                            (stroke_rgba[0] * 255.0).round() as u8,
+                                            (stroke_rgba[1] * 255.0).round() as u8,
+                                            (stroke_rgba[2] * 255.0).round() as u8,
+                                            (stroke_rgba[3] * 255.0).round() as u8,
+                                        );
+                                        let _ = self.bus.execute(
+                                            &mut self.doc,
+                                            "Set Stroke Color",
+                                            Command::SetStrokeColor { id, color: c },
+                                        );
+                                    }
+                                });
+                            }
                             if ui
                                 .add(egui::Slider::new(&mut stroke_w, 0.0..=24.0).text("Stroke"))
                                 .changed()
@@ -1154,7 +1202,7 @@ impl eframe::App for VektaApp {
                                         .changed();
                                     ch |= ui
                                         .add(
-                                            egui::Slider::new(&mut inner_ratio, 0.0..=0.95)
+                                            egui::Slider::new(&mut inner_ratio, 0.0..=0.99)
                                                 .text("Ratio"),
                                         )
                                         .changed();
@@ -1177,7 +1225,7 @@ impl eframe::App for VektaApp {
                                 } => {
                                     let mut ch = false;
                                     ch |= ui
-                                        .add(egui::Slider::new(&mut sides, 3..=24).text("Sides"))
+                                        .add(egui::Slider::new(&mut sides, 3..=60).text("Sides"))
                                         .changed();
                                     ch |= ui
                                         .add(
@@ -1204,11 +1252,11 @@ impl eframe::App for VektaApp {
                                 } => {
                                     let mut ch = false;
                                     ch |= ui
-                                        .add(egui::Slider::new(&mut points, 3..=24).text("Points"))
+                                        .add(egui::Slider::new(&mut points, 3..=60).text("Points"))
                                         .changed();
                                     ch |= ui
                                         .add(
-                                            egui::Slider::new(&mut inner_ratio, 0.1..=0.95)
+                                            egui::Slider::new(&mut inner_ratio, 0.05..=0.95)
                                                 .text("Ratio"),
                                         )
                                         .changed();

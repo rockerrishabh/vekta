@@ -87,13 +87,19 @@ impl Tool {
             ),
             Self::Line => (
                 format!("Line {}", count + 1),
-                NodeKind::Line { flip_y: false },
+                NodeKind::Line {
+                    flip_x: false,
+                    flip_y: false,
+                },
                 None,
                 Some((Color::from_srgb_u8(226, 232, 240, 255), 2.0)),
             ),
             Self::Arrow => (
                 format!("Arrow {}", count + 1),
-                NodeKind::Arrow { flip_y: false },
+                NodeKind::Arrow {
+                    flip_x: false,
+                    flip_y: false,
+                },
                 None,
                 Some((Color::from_srgb_u8(129, 140, 248, 255), 2.0)),
             ),
@@ -126,7 +132,8 @@ impl Tool {
         let y = start_wy.min(cur_wy);
         let w = (cur_wx - start_wx).abs();
         let h = (cur_wy - start_wy).abs();
-        let flip_y = (cur_wx >= start_wx) != (cur_wy >= start_wy);
+        let flip_x = cur_wx < start_wx;
+        let flip_y = cur_wy < start_wy;
         let (final_w, final_h) = if w < 1.0 && h < 1.0 {
             (120.0, 0.0)
         } else {
@@ -135,12 +142,12 @@ impl Tool {
         let (name, kind, color) = match self {
             Self::Line => (
                 format!("Line {}", count + 1),
-                NodeKind::Line { flip_y },
+                NodeKind::Line { flip_x, flip_y },
                 Color::from_srgb_u8(226, 232, 240, 255),
             ),
             Self::Arrow => (
                 format!("Arrow {}", count + 1),
-                NodeKind::Arrow { flip_y },
+                NodeKind::Arrow { flip_x, flip_y },
                 Color::from_srgb_u8(129, 140, 248, 255),
             ),
             _ => return None,
@@ -543,12 +550,35 @@ mod tests {
             .build_line_node(100.0, 200.0, 260.0, 120.0, 0)
             .expect("arrow");
         assert_eq!(node.bounds, Rect::new(100.0, 120.0, 160.0, 80.0));
-        assert_eq!(node.kind, NodeKind::Arrow { flip_y: true });
+        assert_eq!(
+            node.kind,
+            NodeKind::Arrow {
+                flip_x: false,
+                flip_y: true
+            }
+        );
+
+        let left_arrow = Tool::Arrow
+            .build_line_node(260.0, 120.0, 100.0, 120.0, 2)
+            .expect("left arrow");
+        assert_eq!(
+            left_arrow.kind,
+            NodeKind::Arrow {
+                flip_x: true,
+                flip_y: false
+            }
+        );
 
         let horiz = Tool::Line
             .build_line_node(10.0, 50.0, 110.0, 50.0, 1)
             .expect("line");
         assert_eq!(horiz.bounds, Rect::new(10.0, 50.0, 100.0, 0.0));
-        assert_eq!(horiz.kind, NodeKind::Line { flip_y: false });
+        assert_eq!(
+            horiz.kind,
+            NodeKind::Line {
+                flip_x: false,
+                flip_y: false
+            }
+        );
     }
 }

@@ -143,4 +143,39 @@ mod tests {
     fn sha256_is_64_hex_chars() {
         assert_eq!(sha256_hex(b"vekta").len(), 64);
     }
+
+    #[test]
+    fn legacy_ellipse_deserializes_in_json_and_cbor() {
+        use vekta_core::{Node, NodeKind};
+
+        let legacy_json = r#"{
+            "name": "Old Orb",
+            "kind": "Ellipse",
+            "bounds": { "x": 10.0, "y": 20.0, "w": 80.0, "h": 80.0 },
+            "fill": null,
+            "stroke": null,
+            "opacity": 1.0,
+            "visible": true,
+            "locked": false,
+            "parent": null,
+            "children": []
+        }"#;
+        let from_json: Node = serde_json::from_str(legacy_json).expect("legacy JSON ellipse");
+        assert_eq!(
+            from_json.kind,
+            NodeKind::Ellipse {
+                start_angle: 0.0,
+                sweep_angle: 360.0,
+                inner_ratio: 0.0,
+            }
+        );
+
+        let legacy_val: serde_json::Value =
+            serde_json::from_str(legacy_json).expect("parse legacy value");
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&legacy_val, &mut cbor_bytes).expect("encode legacy CBOR");
+        let from_cbor: Node =
+            ciborium::from_reader(cbor_bytes.as_slice()).expect("legacy CBOR ellipse");
+        assert_eq!(from_cbor.kind, from_json.kind);
+    }
 }

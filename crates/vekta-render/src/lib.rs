@@ -245,8 +245,8 @@ impl VelloCpuRenderer {
                         ctx.stroke_path(&path);
                     }
                 }
-                NodeKind::Line { flip_y } => {
-                    let mut path = line_path(b.w, b.h, *flip_y);
+                NodeKind::Line { flip_x, flip_y } => {
+                    let mut path = line_path(b.w, b.h, *flip_x, *flip_y);
                     path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
                     if let Some((sc, sw)) = node.stroke {
                         ctx.set_paint(vc_color(sc, node.opacity));
@@ -254,9 +254,9 @@ impl VelloCpuRenderer {
                         ctx.stroke_path(&path);
                     }
                 }
-                NodeKind::Arrow { flip_y } => {
+                NodeKind::Arrow { flip_x, flip_y } => {
                     let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
-                    let mut path = arrow_path(b.w, b.h, *flip_y, (sw * 5.0).max(10.0));
+                    let mut path = arrow_path(b.w, b.h, *flip_x, *flip_y, (sw * 5.0).max(10.0));
                     path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
                     if let Some((sc, sw)) = node.stroke {
                         ctx.set_paint(vc_color(sc, node.opacity));
@@ -649,8 +649,8 @@ impl VelloGpuRenderer {
                         );
                     }
                 }
-                NodeKind::Line { flip_y } => {
-                    let mut path = line_path(b.w, b.h, *flip_y);
+                NodeKind::Line { flip_x, flip_y } => {
+                    let mut path = line_path(b.w, b.h, *flip_x, *flip_y);
                     path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
                     if let Some((sc, sw)) = node.stroke {
                         scene.stroke(
@@ -662,9 +662,9 @@ impl VelloGpuRenderer {
                         );
                     }
                 }
-                NodeKind::Arrow { flip_y } => {
+                NodeKind::Arrow { flip_x, flip_y } => {
                     let sw = node.stroke.map(|(_, w)| w).unwrap_or(2.0);
-                    let mut path = arrow_path(b.w, b.h, *flip_y, (sw * 5.0).max(10.0));
+                    let mut path = arrow_path(b.w, b.h, *flip_x, *flip_y, (sw * 5.0).max(10.0));
                     path.apply_affine(Affine::translate((f64::from(b.x), f64::from(b.y))));
                     if let Some((sc, sw)) = node.stroke {
                         scene.stroke(
