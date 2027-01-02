@@ -54,7 +54,7 @@ Vekta uses the **Full GitHub Day-1 Suite** from the very first commit to keep op
    - `cargo deny check` (enforces `MIT`/`Apache-2.0`/compatible licenses, bans duplicate/unsound crates, checks advisories)
    - `cargo audit` (vulnerability DB check)
 6. **Commit / PR Title Lint**: Validates Conventional Commit format on squash-merge PR title
-7. **Cloudflare Pages Preview**: Automatic preview URL posted on PRs touching web/docs
+7. **Site Build Validation**: `deploy-vps.yml` builds and validates `dist/` (`web-site/` + `mdBook`) on PRs without exposing SSH secrets
 
 ### 4.2 Scheduled Security & Health Workflows
 - **CodeQL** (weekly + on PRs touching workflow/build/security-sensitive paths)
@@ -65,9 +65,8 @@ Vekta uses the **Full GitHub Day-1 Suite** from the very first commit to keep op
 - Builds `vekta-app-web` (release WASM + `wasm-opt`) → `/app`
 - Builds `mdBook` → `/docs`
 - Builds `rustdoc` → `/docs/api`
-- Copies static landing page → `/`
-- Copies Cloudflare `_headers` (with COOP/COEP scoped to `/app/*`) & `_redirects`
-- Publishes combined `dist/` artifact to **Cloudflare Pages** (`vekta.rockerrishabh.me`)
+- Copies static landing page & `/app/` placeholder (or built `vekta-app-web`) into `dist/`
+- Syncs `dist/` atomically over SSH + `rsync` to the custom VPS (`/var/www/vekta/releases/<sha>` → `current`), served by **Nginx + Certbot** at `vekta.rockerrishabh.me`
 
 ---
 

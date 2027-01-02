@@ -1,0 +1,142 @@
+name: Deploy Site (VPS / Nginx)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-vps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build dist/ (Landing + mdBook + Web Editor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install mdBook
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: mdbook
+
+      - name: Check for Phase 1 Web Editor crate
+        id: web
+        run: |
+          if [ -f "crates/vekta-app-web/Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No crates/vekta-app-web yet — keeping /app/ placeholder page."
+          fi
+
+      - name: Install Rust & Trunk (Phase 1+)
+        if: steps.web.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Install trunk & wasm-opt (Phase 1+)
+        if: steps.web.outputs.exists == 'true'
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: trunk,wasm-opt
+
+      - name: Assemble dist/ bundle
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          cp -R web-site/* dist/
+          mdbook build docs/book --dest-dir "$PWD/dist/docs"
+
+          if [ "${{ steps.web.outputs.exists }}" = "true" ]; then
+            rm -rf dist/app
+            (cd crates/vekta-app-web && trunk build --release --public-url /app/ --dist "$GITHUB_WORKSPACE/dist/app")
+            cargo doc --workspace --no-deps
+            mkdir -p dist/docs/api
+            cp -R target/doc/* dist/docs/api/
+          fi
+
+          ls -la dist dist/app dist/docs
+
+      - name: Upload dist/ artifact (for deploy job)
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vekta-site-dist
+          path: dist/
+          retention-days: 3
+
+  deploy:
+    name: Deploy to VPS via SSH + rsync (main only)
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check VPS secrets
+        id: vps
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -n "$VPS_HOST" ] && [ -n "$VPS_USER" ] && [ -n "$VPS_SSH_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::VPS_HOST / VPS_USER / VPS_SSH_KEY secrets are not set yet — skipping VPS upload. dist/ built cleanly."
+          fi
+
+      - name: Download dist/ artifact
+        if: steps.vps.outputs.configured == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vekta-site-dist
+          path: dist/
+
+      - name: Deploy atomically with rsync over SSH
+        if: steps.vps.outputs.configured == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_WEB_ROOT: ${{ secrets.VPS_WEB_ROOT || '/var/www/vekta' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+
+          if [ -n "$VPS_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$VPS_PORT" "$VPS_HOST" >> ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+
+          RELEASE_ID="${{ github.sha }}"
+          REMOTE_DIR="${VPS_WEB_ROOT}/releases/${RELEASE_ID}"
+          SSH_OPTS=(-i ~/.ssh/id_deploy -p "$VPS_PORT" -o StrictHostKeyChecking=yes)
+
+          ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "mkdir -p '${REMOTE_DIR}'"
+          rsync -az --delete \
+            -e "ssh -i ~/.ssh/id_deploy -p ${VPS_PORT} -o StrictHostKeyChecking=yes" \
+            dist/ "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/"
+
+          # Atomic symlink swap + keep the 5 most recent releases
+          ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "
+            set -euo pipefail
+            ln -sfn '${REMOTE_DIR}' '${VPS_WEB_ROOT}/current'
+            ls -1dt '${VPS_WEB_ROOT}/releases/'* | tail -n +6 | xargs -r rm -rf
+          "
+          rm -f ~/.ssh/id_deploy
+          echo "Deployed ${RELEASE_ID} -> ${VPS_WEB_ROOT}/current"

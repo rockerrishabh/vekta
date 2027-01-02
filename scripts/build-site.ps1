@@ -1,4 +1,4 @@
-# Assemble the combined Cloudflare Pages `dist/` bundle locally.
+# Assemble the combined static `dist/` bundle locally for VPS / Nginx deployment.
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -9,10 +9,10 @@ if (Test-Path $dist) {
 }
 New-Item -ItemType Directory -Path $dist | Out-Null
 
-# 1. Landing page, /app stub, _headers, _redirects
+# 1. Landing page and /app placeholder
 Copy-Item -Path (Join-Path $root 'web-site\*') -Destination $dist -Recurse -Force
 
 # 2. Build mdBook into dist/docs
 mdbook build (Join-Path $root 'docs\book') --dest-dir (Join-Path $dist 'docs')
 
-Write-Host "Assembled Cloudflare Pages bundle at $dist"
+Write-Host "Assembled VPS static bundle at $dist"

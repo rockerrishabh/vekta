@@ -38,7 +38,7 @@ Vekta is built for designers and developers who want the power and speed of a mo
 | [docs/ROADMAP.md](./docs/ROADMAP.md) | Phased delivery roadmap from Phase 0 Spikes through v1.0 and Linux/macOS expansion |
 | [docs/AI_AGENT.md](./docs/AI_AGENT.md) | BYOK multi-provider AI agent design, command-bus tool schema, vision feedback loop, desktop MCP server, key storage, and Web CORS strategy |
 | [docs/GITHUB_WORKFLOW.md](./docs/GITHUB_WORKFLOW.md) | Day-1 GitHub setup: Projects v2, milestones, labels, templates, branch protection, CI, security audits, Conventional Commits, automated releases, Windows packaging |
-| [docs/HOSTING_AND_DOCS.md](./docs/HOSTING_AND_DOCS.md) | Cloudflare Pages hosting on `vekta.rockerrishabh.me`, path routing (`/` `/app` `/docs`), COOP/COEP headers, `mdBook` + `rustdoc` pipeline |
+| [docs/HOSTING_AND_DOCS.md](./docs/HOSTING_AND_DOCS.md) | Custom VPS (Nginx + Certbot) hosting on `vekta.rockerrishabh.me`, path routing (`/` `/app/` `/docs/`), atomic SSH/`rsync` deploys, `mdBook` + `rustdoc` pipeline |
 | [docs/TOOLCHAIN.md](./docs/TOOLCHAIN.md) | Strict `cargo add` / `cargo install` conventions, required CLI tools, linting, security, and verification commands |
 | [docs/adr/](./docs/adr/README.md) | Architecture Decision Records capturing every locked decision and open Phase 0 spike |
 
@@ -46,11 +46,11 @@ Vekta is built for designers and developers who want the power and speed of a mo
 
 ## Planned Public URLs
 
-Hosted on Cloudflare Pages under a single-level subdomain of `rockerrishabh.me` (covered by Cloudflare Free Universal SSL):
+Hosted on a custom VPS (**Nginx + Certbot**, deployed via GitHub Actions SSH + `rsync`):
 
 - **Landing**: `https://vekta.rockerrishabh.me/`
-- **Web Editor (WASM)**: `https://vekta.rockerrishabh.me/app`
-- **Docs (`mdBook` + `rustdoc`)**: `https://vekta.rockerrishabh.me/docs`
+- **Web Editor (WASM)**: `https://vekta.rockerrishabh.me/app/`
+- **Docs (`mdBook` + `rustdoc`)**: `https://vekta.rockerrishabh.me/docs/`
 
 ---
 

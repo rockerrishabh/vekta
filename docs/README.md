@@ -26,7 +26,7 @@ Welcome to Vekta's blueprint and engineering documentation hub. Return to the re
 | Document | Summary |
 | :--- | :--- |
 | [GITHUB_WORKFLOW.md](./GITHUB_WORKFLOW.md) | Day-1 GitHub setup: Projects v2, milestones, labels, templates, branch protection, CI, security audits, Conventional Commits, automated releases, Windows packaging |
-| [HOSTING_AND_DOCS.md](./HOSTING_AND_DOCS.md) | Cloudflare Pages hosting on `vekta.rockerrishabh.me` (`/` `/app` `/docs`), scoped COOP/COEP `_headers`, `mdBook` + `rustdoc` pipeline |
+| [HOSTING_AND_DOCS.md](./HOSTING_AND_DOCS.md) | Custom VPS (Nginx + Certbot) hosting on `vekta.rockerrishabh.me` (`/` `/app/` `/docs/`), atomic SSH/`rsync` deploys, `mdBook` + `rustdoc` pipeline |
 | [TOOLCHAIN.md](./TOOLCHAIN.md) | Strict `cargo add` / `cargo install` policy, verified baseline tools, and verification commands |
 
 ---

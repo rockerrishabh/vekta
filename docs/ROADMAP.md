@@ -20,7 +20,7 @@ flowchart LR
 
 - [x] Initialize Git repo (SHA-256), dual `MIT OR Apache-2.0` license, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub Issue/PR templates, labels, Milestones, Discussions, Private Vulnerability Reporting
 - [x] Set up CI (`ci.yml` SHA-pinned Actions, Dependabot)
-- [x] Set up Cloudflare Pages / `mdBook` skeleton for `vekta.rockerrishabh.me` (`/` landing, `/app` stub, `/docs` `mdBook`, `_headers`, `_redirects`)
+- [x] Set up hosting & `mdBook` skeleton for `vekta.rockerrishabh.me` (`/` landing, `/app/` stub, `/docs/` `mdBook`; migrated to Nginx + Certbot VPS)
 - [x] Execute **Track A (Renderer + Text)** & **Track B (UI Shell)** spikes ([SPIKE_RESULTS.md](./SPIKE_RESULTS.md), tag `spike/phase-0-results`)
 - [x] Accept `ADR-0002` (`egui`/`eframe 0.38.1` + 5 guardrails) and `ADR-0003` (`vello 0.12.1` + custom WGSL + `vello_cpu 0.5.0` + `parley 0.14.0`, aligned on `wgpu 30`)
 
