@@ -3900,6 +3900,7 @@ dependencies = [
  "png",
  "vekta-color",
  "vekta-core",
+ "vekta-text",
  "vekta-vector",
  "vello",
  "vello_cpu 0.5.0",

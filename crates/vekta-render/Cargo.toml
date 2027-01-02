@@ -10,6 +10,7 @@ authors.workspace = true
 png = "0.18.1"
 vekta-color = { version = "0.1.0", path = "../vekta-color" }
 vekta-core = { version = "0.1.0", path = "../vekta-core" }
+vekta-text = { version = "0.1.0", path = "../vekta-text" }
 vekta-vector = { version = "0.1.0", path = "../vekta-vector" }
 vello = "0.12.1"
 vello_cpu = "0.5.0"

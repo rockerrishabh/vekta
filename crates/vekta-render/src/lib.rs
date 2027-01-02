@@ -6,11 +6,21 @@
 pub use wgpu;
 
 use vekta_color::Color;
-use vekta_core::{Document, NodeId, NodeKind, Rect};
+use vekta_core::{Document, NodeId, NodeKind, Rect, TextAlign, TextResizeMode};
+use vekta_text::{TextAlignment, TextEngine, TextLayoutRequest};
 use vekta_vector::{
     Vec2, VectorNetwork, arrow_path, ellipse_arc_path, line_path, polygon_path, squircle_rect_path,
     star_path,
 };
+
+fn map_text_align(align: TextAlign) -> TextAlignment {
+    match align {
+        TextAlign::Left => TextAlignment::Left,
+        TextAlign::Center => TextAlignment::Center,
+        TextAlign::Right => TextAlignment::Right,
+        TextAlign::Justified => TextAlignment::Justified,
+    }
+}
 
 /// Viewport pan/zoom camera mapping canvas world coordinates to screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +135,7 @@ pub trait RenderBackend {
 /// non-compute GPUs.
 pub struct VelloCpuRenderer {
     resources: vello_cpu::Resources,
+    text_engine: TextEngine,
 }
 
 impl RenderBackend for VelloCpuRenderer {
@@ -162,6 +173,7 @@ impl VelloCpuRenderer {
     pub fn new() -> Self {
         Self {
             resources: vello_cpu::Resources::new(),
+            text_engine: TextEngine::new(),
         }
     }
 
@@ -256,8 +268,17 @@ impl VelloCpuRenderer {
 
         let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
-            render_node_cpu(&mut ctx, doc, id, &mut visited);
+            render_node_cpu(
+                &mut ctx,
+                &mut self.resources,
+                &mut self.text_engine,
+                doc,
+                id,
+                xform,
+                &mut visited,
+            );
         }
+        ctx.set_transform(xform);
 
         // Draw individual selection outlines unclipped on top of the scene.
         for &id in &overlays.selected {
@@ -432,6 +453,7 @@ impl VelloCpuRenderer {
 /// `Rgba8Unorm` texture suitable for zero-copy embedding inside `vekta-ui`.
 pub struct VelloGpuRenderer {
     renderer: vello::Renderer,
+    text_engine: TextEngine,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
     size: (u32, u32),
@@ -452,6 +474,7 @@ impl VelloGpuRenderer {
         .map_err(|e| format!("vello init failed: {e}"))?;
         Ok(Self {
             renderer,
+            text_engine: TextEngine::new(),
             texture: None,
             view: None,
             size: (0, 0),
@@ -505,7 +528,14 @@ impl VelloGpuRenderer {
 
         let mut visited = std::collections::HashSet::new();
         for &id in doc.active_roots() {
-            render_node_gpu(&mut scene, doc, id, xform, &mut visited);
+            render_node_gpu(
+                &mut scene,
+                &mut self.text_engine,
+                doc,
+                id,
+                xform,
+                &mut visited,
+            );
         }
 
         // Draw individual selection outlines unclipped on top of the scene.
@@ -756,8 +786,11 @@ impl VelloGpuRenderer {
 
 fn render_node_cpu(
     ctx: &mut vello_cpu::RenderContext,
+    resources: &mut vello_cpu::Resources,
+    text_engine: &mut TextEngine,
     doc: &Document,
     id: NodeId,
+    base_xform: vello_cpu::kurbo::Affine,
     visited: &mut std::collections::HashSet<NodeId>,
 ) {
     use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, Stroke};
@@ -795,7 +828,7 @@ fn render_node_cpu(
                     ctx.push_clip_layer(&clip);
                 }
                 for &child in &node.children {
-                    render_node_cpu(ctx, doc, child, visited);
+                    render_node_cpu(ctx, resources, text_engine, doc, child, base_xform, visited);
                 }
                 if *clip_content {
                     ctx.pop_layer();
@@ -809,7 +842,7 @@ fn render_node_cpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_cpu(ctx, doc, child, visited);
+                render_node_cpu(ctx, resources, text_engine, doc, child, base_xform, visited);
             }
         }
         NodeKind::Rect {
@@ -909,11 +942,101 @@ fn render_node_cpu(
                 ctx.stroke_path(&path);
             }
         }
+        NodeKind::Text {
+            content,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            line_height,
+            letter_spacing,
+            align,
+            resize_mode,
+        } => {
+            let Some(fill) = node.fill else {
+                return;
+            };
+            if content.is_empty() {
+                return;
+            }
+            let max_width = match resize_mode {
+                TextResizeMode::AutoWidth => None,
+                TextResizeMode::AutoHeight | TextResizeMode::Fixed => Some(b.w),
+            };
+            let req = TextLayoutRequest {
+                text: content,
+                font_family,
+                font_size: *font_size,
+                font_weight: *font_weight,
+                italic: *italic,
+                line_height: *line_height,
+                letter_spacing: *letter_spacing,
+                align: map_text_align(*align),
+                max_width,
+            };
+            let layout = text_engine.layout_text(&req);
+            let clip_fixed = matches!(resize_mode, TextResizeMode::Fixed);
+            if clip_fixed {
+                let mut clip = BezPath::new();
+                clip.move_to((krect.x0, krect.y0));
+                clip.line_to((krect.x1, krect.y0));
+                clip.line_to((krect.x1, krect.y1));
+                clip.line_to((krect.x0, krect.y1));
+                clip.close_path();
+                ctx.push_clip_layer(&clip);
+            }
+            ctx.set_paint(vc_color(fill, node.opacity));
+            ctx.set_transform(base_xform * Affine::translate((f64::from(b.x), f64::from(b.y))));
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let vekta_text::parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                        let run = glyph_run.run();
+                        let font_data = vello_cpu::peniko::FontData::new(
+                            run.font().data.clone(),
+                            run.font().index,
+                        );
+                        let mut run_x = glyph_run.offset();
+                        let run_y = glyph_run.baseline();
+                        let glyphs: Vec<vello_cpu::Glyph> = glyph_run
+                            .glyphs()
+                            .map(|g| {
+                                let x = run_x + g.x;
+                                let y = run_y - g.y;
+                                run_x += g.advance;
+                                vello_cpu::Glyph { id: g.id, x, y }
+                            })
+                            .collect();
+                        let coords: Vec<i16> = run
+                            .normalized_coords()
+                            .iter()
+                            .map(|c| c.to_bits())
+                            .collect();
+                        let mut builder = ctx
+                            .glyph_run(resources, &font_data)
+                            .font_size(run.font_size())
+                            .hint(false)
+                            .normalized_coords(&coords);
+                        if let Some(skew) = run.synthesis().skew() {
+                            builder = builder.glyph_transform(Affine::skew(
+                                -f64::from(skew).to_radians().tan(),
+                                0.0,
+                            ));
+                        }
+                        let _ = builder.fill_glyphs(glyphs.into_iter());
+                    }
+                }
+            }
+            ctx.set_transform(base_xform);
+            if clip_fixed {
+                ctx.pop_layer();
+            }
+        }
     }
 }
 
 fn render_node_gpu(
     scene: &mut vello::Scene,
+    text_engine: &mut TextEngine,
     doc: &Document,
     id: NodeId,
     xform: vello::kurbo::Affine,
@@ -954,7 +1077,7 @@ fn render_node_gpu(
                     scene.push_clip_layer(PFill::NonZero, xform, &krect);
                 }
                 for &child in &node.children {
-                    render_node_gpu(scene, doc, child, xform, visited);
+                    render_node_gpu(scene, text_engine, doc, child, xform, visited);
                 }
                 if *clip_content {
                     scene.pop_layer();
@@ -972,7 +1095,7 @@ fn render_node_gpu(
         }
         NodeKind::Group => {
             for &child in &node.children {
-                render_node_gpu(scene, doc, child, xform, visited);
+                render_node_gpu(scene, text_engine, doc, child, xform, visited);
             }
         }
         NodeKind::Rect {
@@ -1123,6 +1246,83 @@ fn render_node_gpu(
                     None,
                     &path,
                 );
+            }
+        }
+        NodeKind::Text {
+            content,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            line_height,
+            letter_spacing,
+            align,
+            resize_mode,
+        } => {
+            let Some(fill) = node.fill else {
+                return;
+            };
+            if content.is_empty() {
+                return;
+            }
+            let max_width = match resize_mode {
+                TextResizeMode::AutoWidth => None,
+                TextResizeMode::AutoHeight | TextResizeMode::Fixed => Some(b.w),
+            };
+            let req = TextLayoutRequest {
+                text: content,
+                font_family,
+                font_size: *font_size,
+                font_weight: *font_weight,
+                italic: *italic,
+                line_height: *line_height,
+                letter_spacing: *letter_spacing,
+                align: map_text_align(*align),
+                max_width,
+            };
+            let layout = text_engine.layout_text(&req);
+            let clip_fixed = matches!(resize_mode, TextResizeMode::Fixed);
+            if clip_fixed {
+                scene.push_clip_layer(PFill::NonZero, xform, &krect);
+            }
+            let text_xform = xform * Affine::translate((f64::from(b.x), f64::from(b.y)));
+            let brush = v_color(fill, node.opacity);
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let vekta_text::parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                        let run = glyph_run.run();
+                        let font_data =
+                            vello::peniko::FontData::new(run.font().data.clone(), run.font().index);
+                        let mut run_x = glyph_run.offset();
+                        let run_y = glyph_run.baseline();
+                        let glyphs = glyph_run.glyphs().map(|g| {
+                            let x = run_x + g.x;
+                            let y = run_y - g.y;
+                            run_x += g.advance;
+                            vello::Glyph { id: g.id, x, y }
+                        });
+                        let glyph_xform = run
+                            .synthesis()
+                            .skew()
+                            .map(|skew| Affine::skew(-f64::from(skew).to_radians().tan(), 0.0));
+                        let coords: Vec<i16> = run
+                            .normalized_coords()
+                            .iter()
+                            .map(|c| c.to_bits())
+                            .collect();
+                        scene
+                            .draw_glyphs(&font_data)
+                            .font_size(run.font_size())
+                            .transform(text_xform)
+                            .glyph_transform(glyph_xform)
+                            .normalized_coords(&coords)
+                            .brush(brush)
+                            .draw(PFill::NonZero, glyphs);
+                    }
+                }
+            }
+            if clip_fixed {
+                scene.pop_layer();
             }
         }
     }
@@ -1387,5 +1587,43 @@ mod tests {
             16,
         );
         assert_eq!(px.len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn cpu_renderer_draws_text_node_pixels() {
+        let mut doc = Document::new("Text Render");
+        let page = doc.active_page.expect("page");
+        let mut renderer = VelloCpuRenderer::new();
+        let blank =
+            renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 200, 80);
+
+        doc.insert_root_node(
+            page,
+            vekta_core::Node {
+                name: "Greeting".into(),
+                kind: NodeKind::Text {
+                    content: "Hello Vekta".into(),
+                    font_family: "Inter".into(),
+                    font_size: 28.0,
+                    font_weight: 700.0,
+                    italic: false,
+                    line_height: None,
+                    letter_spacing: 0.0,
+                    align: TextAlign::Left,
+                    resize_mode: TextResizeMode::AutoWidth,
+                },
+                bounds: Rect::new(10.0, 12.0, 180.0, 48.0),
+                fill: Some(Color::from_srgb_u8(255, 255, 255, 255)),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        let drawn =
+            renderer.render_rgba8(&doc, Camera::default(), &RenderOverlays::default(), 200, 80);
+        assert_ne!(blank, drawn, "text node must draw non-background pixels");
     }
 }

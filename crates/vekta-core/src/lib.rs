@@ -123,6 +123,88 @@ fn default_full_sweep() -> f32 {
     360.0
 }
 
+fn default_font_family() -> String {
+    "Inter".to_string()
+}
+
+fn default_font_size() -> f32 {
+    16.0
+}
+
+fn default_font_weight() -> f32 {
+    400.0
+}
+
+/// Horizontal text paragraph alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextAlign {
+    /// Align text to the left edge.
+    #[default]
+    Left,
+    /// Center-align text within its bounds.
+    Center,
+    /// Align text to the right edge.
+    Right,
+    /// Justify wrapped lines across bounds width.
+    Justified,
+}
+
+/// Text box auto-resizing behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextResizeMode {
+    /// Grow width and height to fit content (single line unless explicit newlines).
+    #[default]
+    AutoWidth,
+    /// Wrap at node width and grow height to fit content.
+    AutoHeight,
+    /// Fixed width and height box.
+    Fixed,
+}
+
+/// Typography style properties used by [`Command::SetTextStyle`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextStyle {
+    /// Requested font family name (falls back to bundled `"Inter"` if missing).
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    /// Font size in logical pixels (`> 0.0`).
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    /// Font weight (`100.0..=900.0`).
+    #[serde(default = "default_font_weight")]
+    pub font_weight: f32,
+    /// Italic style (or synthesized oblique when no italic face is present).
+    #[serde(default)]
+    pub italic: bool,
+    /// Explicit line height in logical pixels (`None` = auto font metrics).
+    #[serde(default)]
+    pub line_height: Option<f32>,
+    /// Extra tracking between characters in logical pixels.
+    #[serde(default)]
+    pub letter_spacing: f32,
+    /// Horizontal paragraph alignment.
+    #[serde(default)]
+    pub align: TextAlign,
+    /// Auto-sizing mode.
+    #[serde(default)]
+    pub resize_mode: TextResizeMode,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_family: default_font_family(),
+            font_size: default_font_size(),
+            font_weight: default_font_weight(),
+            italic: false,
+            line_height: None,
+            letter_spacing: 0.0,
+            align: TextAlign::Left,
+            resize_mode: TextResizeMode::AutoWidth,
+        }
+    }
+}
+
 /// Node geometry/kind.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum NodeKind {
@@ -193,6 +275,36 @@ pub enum NodeKind {
         /// Graph geometry.
         network: VectorNetwork,
     },
+    /// Editable typography layer shaped with `parley` (`ADR-0003`, `ADR-0009`).
+    Text {
+        /// UTF-8 paragraph text content.
+        #[serde(default)]
+        content: String,
+        /// Requested font family name (falls back to bundled `"Inter"` if missing).
+        #[serde(default = "default_font_family")]
+        font_family: String,
+        /// Font size in logical pixels (`> 0.0`).
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+        /// Font weight (`100.0..=900.0`).
+        #[serde(default = "default_font_weight")]
+        font_weight: f32,
+        /// Italic style (or synthesized oblique when no italic face is present).
+        #[serde(default)]
+        italic: bool,
+        /// Explicit line height in logical pixels (`None` = auto font metrics).
+        #[serde(default)]
+        line_height: Option<f32>,
+        /// Extra tracking between characters in logical pixels.
+        #[serde(default)]
+        letter_spacing: f32,
+        /// Horizontal paragraph alignment.
+        #[serde(default)]
+        align: TextAlign,
+        /// Auto-sizing mode.
+        #[serde(default)]
+        resize_mode: TextResizeMode,
+    },
 }
 
 impl<'de> Deserialize<'de> for NodeKind {
@@ -244,6 +356,26 @@ impl<'de> Deserialize<'de> for NodeKind {
             Vector {
                 network: VectorNetwork,
             },
+            Text {
+                #[serde(default)]
+                content: String,
+                #[serde(default = "default_font_family")]
+                font_family: String,
+                #[serde(default = "default_font_size")]
+                font_size: f32,
+                #[serde(default = "default_font_weight")]
+                font_weight: f32,
+                #[serde(default)]
+                italic: bool,
+                #[serde(default)]
+                line_height: Option<f32>,
+                #[serde(default)]
+                letter_spacing: f32,
+                #[serde(default)]
+                align: TextAlign,
+                #[serde(default)]
+                resize_mode: TextResizeMode,
+            },
         }
 
         struct NodeKindVisitor;
@@ -270,7 +402,7 @@ impl<'de> Deserialize<'de> for NodeKind {
                         v,
                         &[
                             "Frame", "Group", "Rect", "Ellipse", "Polygon", "Star", "Line",
-                            "Arrow", "Vector",
+                            "Arrow", "Vector", "Text",
                         ],
                     )),
                 }
@@ -320,6 +452,27 @@ impl<'de> Deserialize<'de> for NodeKind {
                     NodeKindTagged::Line { flip_x, flip_y } => NodeKind::Line { flip_x, flip_y },
                     NodeKindTagged::Arrow { flip_x, flip_y } => NodeKind::Arrow { flip_x, flip_y },
                     NodeKindTagged::Vector { network } => NodeKind::Vector { network },
+                    NodeKindTagged::Text {
+                        content,
+                        font_family,
+                        font_size,
+                        font_weight,
+                        italic,
+                        line_height,
+                        letter_spacing,
+                        align,
+                        resize_mode,
+                    } => NodeKind::Text {
+                        content,
+                        font_family,
+                        font_size,
+                        font_weight,
+                        italic,
+                        line_height,
+                        letter_spacing,
+                        align,
+                        resize_mode,
+                    },
                 })
             }
         }
@@ -473,6 +626,31 @@ impl Document {
                 },
                 bounds: Rect::new(190.0, 365.0, 210.0, 48.0),
                 fill: Some(Color::from_srgb_u8(16, 185, 129, 255)),
+                stroke: None,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                parent: Some(frame_id),
+                children: Vec::new(),
+            },
+        );
+        doc.insert_child_node(
+            frame_id,
+            Node {
+                name: "Title".to_string(),
+                kind: NodeKind::Text {
+                    content: "Vekta Design".to_string(),
+                    font_family: default_font_family(),
+                    font_size: 26.0,
+                    font_weight: 700.0,
+                    italic: false,
+                    line_height: None,
+                    letter_spacing: -0.4,
+                    align: TextAlign::Left,
+                    resize_mode: TextResizeMode::AutoWidth,
+                },
+                bounds: Rect::new(190.0, 106.0, 260.0, 34.0),
+                fill: Some(Color::from_srgb_u8(243, 244, 246, 255)),
                 stroke: None,
                 opacity: 1.0,
                 visible: true,
@@ -949,6 +1127,20 @@ pub enum Command {
         /// Corner radius in px.
         corner_radius: f32,
     },
+    /// Update UTF-8 text content on a `Text` node.
+    SetTextContent {
+        /// Target text node ID.
+        id: NodeId,
+        /// New paragraph text.
+        content: String,
+    },
+    /// Update typography properties on a `Text` node.
+    SetTextStyle {
+        /// Target text node ID.
+        id: NodeId,
+        /// New typography style.
+        style: TextStyle,
+    },
     /// Rename a node.
     SetName {
         /// Target node ID.
@@ -1151,6 +1343,16 @@ enum Patch {
         old: (u32, f32, f32),
         new: (u32, f32, f32),
     },
+    SetTextContent {
+        id: NodeId,
+        old: String,
+        new: String,
+    },
+    SetTextStyle {
+        id: NodeId,
+        old: TextStyle,
+        new: TextStyle,
+    },
     SetName {
         id: NodeId,
         old: String,
@@ -1220,6 +1422,8 @@ impl Patch {
             | Self::SetEllipseParams { id, .. }
             | Self::SetPolygonParams { id, .. }
             | Self::SetStarParams { id, .. }
+            | Self::SetTextContent { id, .. }
+            | Self::SetTextStyle { id, .. }
             | Self::SetName { id, .. }
             | Self::SetVisible { id, .. }
             | Self::SetLocked { id, .. }
@@ -1598,6 +1802,8 @@ fn record_dirty_for_patches(dirty: &mut DirtyState, patches: &[Patch]) {
             | Patch::SetEllipseParams { id, .. }
             | Patch::SetPolygonParams { id, .. }
             | Patch::SetStarParams { id, .. }
+            | Patch::SetTextContent { id, .. }
+            | Patch::SetTextStyle { id, .. }
             | Patch::SetName { id, .. }
             | Patch::SetLocked { id, .. }
             | Patch::SetStroke { id, .. } => {
@@ -1951,6 +2157,87 @@ fn apply_command(
                     *ir = new.1;
                     *r = new.2;
                     patches.push(Patch::SetStarParams { id, old, new });
+                }
+            }
+            Ok(None)
+        }
+        Command::SetTextContent { id, content } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            if let NodeKind::Text { content: c, .. } = &mut node.kind
+                && *c != content
+            {
+                let old = std::mem::replace(c, content.clone());
+                patches.push(Patch::SetTextContent {
+                    id,
+                    old,
+                    new: content,
+                });
+            }
+            Ok(None)
+        }
+        Command::SetTextStyle { id, style } => {
+            let node = doc.nodes.get_mut(id).ok_or(CoreError::NodeNotFound)?;
+            if let NodeKind::Text {
+                font_family,
+                font_size,
+                font_weight,
+                italic,
+                line_height,
+                letter_spacing,
+                align,
+                resize_mode,
+                ..
+            } = &mut node.kind
+            {
+                let old = TextStyle {
+                    font_family: font_family.clone(),
+                    font_size: *font_size,
+                    font_weight: *font_weight,
+                    italic: *italic,
+                    line_height: *line_height,
+                    letter_spacing: *letter_spacing,
+                    align: *align,
+                    resize_mode: *resize_mode,
+                };
+                let sanitized = TextStyle {
+                    font_family: style.font_family,
+                    font_size: if style.font_size.is_finite() && style.font_size > 0.0 {
+                        style.font_size.clamp(1.0, 1024.0)
+                    } else {
+                        old.font_size
+                    },
+                    font_weight: if style.font_weight.is_finite() {
+                        style.font_weight.clamp(100.0, 900.0)
+                    } else {
+                        old.font_weight
+                    },
+                    italic: style.italic,
+                    line_height: style
+                        .line_height
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(1.0, 4096.0)),
+                    letter_spacing: if style.letter_spacing.is_finite() {
+                        style.letter_spacing.clamp(-200.0, 200.0)
+                    } else {
+                        0.0
+                    },
+                    align: style.align,
+                    resize_mode: style.resize_mode,
+                };
+                if old != sanitized {
+                    *font_family = sanitized.font_family.clone();
+                    *font_size = sanitized.font_size;
+                    *font_weight = sanitized.font_weight;
+                    *italic = sanitized.italic;
+                    *line_height = sanitized.line_height;
+                    *letter_spacing = sanitized.letter_spacing;
+                    *align = sanitized.align;
+                    *resize_mode = sanitized.resize_mode;
+                    patches.push(Patch::SetTextStyle {
+                        id,
+                        old,
+                        new: sanitized,
+                    });
                 }
             }
             Ok(None)
@@ -2732,6 +3019,39 @@ fn apply_forward_patch(doc: &mut Document, patch: &mut Patch) -> Option<IdRemap>
             }
             None
         }
+        Patch::SetTextContent { id, new, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Text { content, .. } = &mut n.kind
+            {
+                *content = new.clone();
+            }
+            None
+        }
+        Patch::SetTextStyle { id, new, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Text {
+                    font_family,
+                    font_size,
+                    font_weight,
+                    italic,
+                    line_height,
+                    letter_spacing,
+                    align,
+                    resize_mode,
+                    ..
+                } = &mut n.kind
+            {
+                *font_family = new.font_family.clone();
+                *font_size = new.font_size;
+                *font_weight = new.font_weight;
+                *italic = new.italic;
+                *line_height = new.line_height;
+                *letter_spacing = new.letter_spacing;
+                *align = new.align;
+                *resize_mode = new.resize_mode;
+            }
+            None
+        }
         Patch::SetName { id, new, .. } => {
             if let Some(n) = doc.nodes.get_mut(*id) {
                 n.name = new.clone();
@@ -2932,6 +3252,39 @@ fn apply_inverse_patch(doc: &mut Document, patch: &mut Patch) -> Option<IdRemap>
                 *points = old.0;
                 *inner_ratio = old.1;
                 *corner_radius = old.2;
+            }
+            None
+        }
+        Patch::SetTextContent { id, old, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Text { content, .. } = &mut n.kind
+            {
+                *content = old.clone();
+            }
+            None
+        }
+        Patch::SetTextStyle { id, old, .. } => {
+            if let Some(n) = doc.nodes.get_mut(*id)
+                && let NodeKind::Text {
+                    font_family,
+                    font_size,
+                    font_weight,
+                    italic,
+                    line_height,
+                    letter_spacing,
+                    align,
+                    resize_mode,
+                    ..
+                } = &mut n.kind
+            {
+                *font_family = old.font_family.clone();
+                *font_size = old.font_size;
+                *font_weight = old.font_weight;
+                *italic = old.italic;
+                *line_height = old.line_height;
+                *letter_spacing = old.letter_spacing;
+                *align = old.align;
+                *resize_mode = old.resize_mode;
             }
             None
         }
@@ -3148,7 +3501,7 @@ mod tests {
             .expect("move");
         bus.execute(&mut doc, "Delete", Command::DeleteNode { id })
             .expect("delete");
-        assert_eq!(doc.nodes[frame_id].children.len(), 2);
+        assert_eq!(doc.nodes[frame_id].children.len(), 3);
 
         bus.undo(&mut doc).expect("undo delete");
         let restored_id = doc.nodes[frame_id].children[0];
@@ -3426,11 +3779,94 @@ mod tests {
         let doc = Document::starter();
         assert_eq!(doc.active_roots().len(), 1);
         let frame_id = doc.active_roots()[0];
-        assert_eq!(doc.nodes[frame_id].children.len(), 3);
+        assert_eq!(doc.nodes[frame_id].children.len(), 4);
         let rows = doc.page_layer_rows(doc.active_page.expect("page"), &HashSet::new());
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         assert_eq!(rows[0], (frame_id, 0, true));
         assert_eq!(rows[1].1, 1);
+        assert!(matches!(
+            doc.nodes[doc.nodes[frame_id].children[3]].kind,
+            NodeKind::Text { .. }
+        ));
+    }
+
+    #[test]
+    fn text_content_and_style_commands_undo_redo() {
+        let mut doc = Document::starter();
+        let mut bus = CommandBus::new();
+        let frame_id = doc.active_roots()[0];
+        let title_id = doc.nodes[frame_id].children[3];
+
+        bus.execute(
+            &mut doc,
+            "Edit Text",
+            Command::SetTextContent {
+                id: title_id,
+                content: "Hello Parley".into(),
+            },
+        )
+        .expect("set text");
+        let new_style = TextStyle {
+            font_family: "Inter".into(),
+            font_size: 42.0,
+            font_weight: 500.0,
+            italic: true,
+            line_height: Some(48.0),
+            letter_spacing: 1.5,
+            align: TextAlign::Center,
+            resize_mode: TextResizeMode::AutoHeight,
+        };
+        bus.execute(
+            &mut doc,
+            "Style Text",
+            Command::SetTextStyle {
+                id: title_id,
+                style: new_style.clone(),
+            },
+        )
+        .expect("set style");
+
+        if let NodeKind::Text {
+            content,
+            font_size,
+            italic,
+            align,
+            resize_mode,
+            ..
+        } = &doc.nodes[title_id].kind
+        {
+            assert_eq!(content, "Hello Parley");
+            assert_eq!(*font_size, 42.0);
+            assert!(*italic);
+            assert_eq!(*align, TextAlign::Center);
+            assert_eq!(*resize_mode, TextResizeMode::AutoHeight);
+        } else {
+            panic!("expected text node");
+        }
+
+        bus.undo(&mut doc).expect("undo style");
+        bus.undo(&mut doc).expect("undo content");
+        if let NodeKind::Text {
+            content, font_size, ..
+        } = &doc.nodes[title_id].kind
+        {
+            assert_eq!(content, "Vekta Design");
+            assert_eq!(*font_size, 26.0);
+        }
+
+        bus.redo(&mut doc).expect("redo content");
+        bus.redo(&mut doc).expect("redo style");
+        if let NodeKind::Text {
+            content,
+            font_size,
+            italic,
+            ..
+        } = &doc.nodes[title_id].kind
+        {
+            assert_eq!(content, "Hello Parley");
+            assert_eq!(*font_size, 42.0);
+            assert!(*italic);
+        }
     }
 
     #[test]
@@ -3470,14 +3906,14 @@ mod tests {
 
         // Undo brings back Group and Orb, then Card.
         bus.undo(&mut doc).expect("undo orb");
-        assert_eq!(doc.nodes.len(), 4); // frame + pill + group + orb
+        assert_eq!(doc.nodes.len(), 5); // frame + pill + title + group + orb
         bus.undo(&mut doc).expect("undo card");
-        assert_eq!(doc.nodes.len(), 5);
+        assert_eq!(doc.nodes.len(), 6);
 
         // Undo group restores original flat Frame children.
         bus.undo(&mut doc).expect("undo group");
-        assert_eq!(doc.nodes.len(), 4);
-        assert_eq!(doc.nodes[frame_id].children.len(), 3);
+        assert_eq!(doc.nodes.len(), 5);
+        assert_eq!(doc.nodes[frame_id].children.len(), 4);
     }
 
     #[test]
@@ -3536,8 +3972,8 @@ mod tests {
         bus.undo(&mut doc).expect("undo delete frame");
         assert_eq!(doc.active_roots().len(), 1);
         let restored_frame = doc.active_roots()[0];
-        assert_eq!(doc.nodes[restored_frame].children.len(), 3);
-        assert_eq!(doc.nodes.len(), 4);
+        assert_eq!(doc.nodes[restored_frame].children.len(), 4);
+        assert_eq!(doc.nodes.len(), 5);
 
         bus.redo(&mut doc).expect("redo delete frame");
         assert!(doc.nodes.is_empty());
@@ -3636,18 +4072,18 @@ mod tests {
             },
         )
         .expect("create node on p2");
-        assert_eq!(doc.nodes.len(), 5);
+        assert_eq!(doc.nodes.len(), 6);
 
         bus.execute(&mut doc, "Delete p2", Command::DeletePage { id: p2 })
             .expect("delete active p2");
         assert_eq!(doc.active_page, Some(p1));
-        assert_eq!(doc.nodes.len(), 4); // no orphan left behind!
+        assert_eq!(doc.nodes.len(), 5); // no orphan left behind!
 
         bus.undo(&mut doc).expect("undo delete p2");
         let restored = doc.active_page.expect("active page restored");
         assert!(doc.pages.contains_key(restored));
         assert_eq!(doc.pages[restored].roots.len(), 1);
-        assert_eq!(doc.nodes.len(), 5);
+        assert_eq!(doc.nodes.len(), 6);
 
         // Creating a new node on the restored active page must succeed!
         bus.execute(
@@ -3682,8 +4118,9 @@ mod tests {
         let card = doc.nodes[frame_id].children[0];
         let orb = doc.nodes[frame_id].children[1];
         let pill = doc.nodes[frame_id].children[2];
+        let title = doc.nodes[frame_id].children[3];
 
-        // Select in reverse order [orb, card]: Group must keep card before orb and pill on top!
+        // Select in reverse order [orb, card]: Group must keep card before orb and pill/title on top!
         let gid = bus
             .execute(
                 &mut doc,
@@ -3694,7 +4131,7 @@ mod tests {
             )
             .expect("group")
             .expect("group id");
-        assert_eq!(doc.nodes[frame_id].children, vec![gid, pill]);
+        assert_eq!(doc.nodes[frame_id].children, vec![gid, pill, title]);
         assert_eq!(doc.nodes[gid].children, vec![card, orb]);
 
         // Off-page node must not crash GroupNodes or pass DeleteNode/ReparentNode.
@@ -3882,7 +4319,7 @@ mod tests {
         let page = doc.active_page.expect("page");
         let mut bvh = SpatialIndex::default();
         bvh.sync(&doc, page, bus.dirty());
-        assert_eq!(bvh.len(), 4);
+        assert_eq!(bvh.len(), 5);
         let _ = bus.take_dirty();
 
         // Single bounds edit sets spatial_dirty but NOT structural_dirty (incremental refit).
